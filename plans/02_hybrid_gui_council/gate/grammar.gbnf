@@ -1,0 +1,17 @@
+root ::= outbound-request
+
+outbound-request ::= "{" ws "\"problem_class\"" ws ":" ws problem-class ws "," ws "\"abstract_setup\"" ws ":" ws abstract-setup-string ws "," ws "\"question\"" ws ":" ws question-string ws "," ws "\"constraints\"" ws ":" ws constraint-array ws "}"
+
+problem-class ::= "\"algorithm\"" | "\"debugging\"" | "\"build_system\"" | "\"hardware_design\"" | "\"math\"" | "\"performance\"" | "\"api_usage\"" | "\"architecture\"" | "\"tooling\"" | "\"other\""
+
+abstract-setup-string ::= "\"" abstract-char{0,1200} "\""
+question-string ::= "\"" question-char{0,600} "\""
+constraint-string ::= "\"" constraint-char{0,200} "\""
+
+constraint-array ::= "[" ws "]" | "[" ws constraint-string ws ("," ws constraint-string ws){0,7} "]"
+
+abstract-char ::= [^"\\]
+question-char ::= [^"\\]
+constraint-char ::= [^"\\]
+
+ws ::= [ \t\n\r]*

@@ -1,0 +1,8 @@
+flm list --filter installed:
+Models:
+  - qwen3.5:4b
+  - qwen3.5:9b
+
+Executables: llama-bench missing; llama-server missing; llama-cvector-generator missing; cvector-generator missing.
+GGUF model directory: models/ missing.
+Inventory only; no download or benchmark was started.

@@ -1,0 +1,7 @@
+# Optional control-direction bake-in
+
+A control vector adds a scaled direction at selected transformer layers during forward evaluation. In simplified notation, if the residual stream at layer `l` is `h_l`, applying a vector can be viewed as `h_l' = h_l + s v_l` at the supported intervention point. This is not generally the same as adding a global parameter update to the model.
+
+A tempting approximation is to add `s*v` to a residual output bias (or an equivalent bias/offset tensor) so the offset is present on every forward pass. That equivalence is architecture- and intervention-point-dependent: normalization, gating, residual order, position/token dependence, and layer selection can make a single stored bias differ from runtime control-vector injection. The cvector file is not itself a baked GGUF weight delta.
+
+Possible tooling includes a custom GGUF tensor editor/converter or a purpose-built llama.cpp utility if the local build provides one. Confirm tensor names, dimensions, quantization, and metadata handling against that exact tool. Editing quantized tensors may require dequantize/requantize and can change unrelated values or invalidate metadata. Preserve an untouched copy, validate loadability and output behavior, and compare against runtime vector behavior. These bake-in steps are exploratory; no universally supported llama.cpp bake-in command or exact mathematical equivalence is assumed here. Prefer runtime `--control-vector-scaled` unless an architecture-specific procedure has been tested.

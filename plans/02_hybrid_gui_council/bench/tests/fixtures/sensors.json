@@ -1,0 +1,32 @@
+{
+  "k10temp-pci-00c3": {
+    "Adapter": "PCI adapter",
+    "Tctl": {
+      "temp1_input": 78.625
+    },
+    "Tccd1": {
+      "temp3_input": 74.5
+    }
+  },
+  "amdgpu-pci-0500": {
+    "Adapter": "PCI adapter",
+    "vddgfx": {
+      "in0_input": 0.75
+    },
+    "edge": {
+      "temp1_input": 80.0
+    },
+    "junction": {
+      "temp2_input": 86.0
+    },
+    "mem": {
+      "temp3_input": 79.0
+    }
+  },
+  "nvme-pci-0100": {
+    "Adapter": "PCI adapter",
+    "Composite": {
+      "temp1_input": 41.85
+    }
+  }
+}

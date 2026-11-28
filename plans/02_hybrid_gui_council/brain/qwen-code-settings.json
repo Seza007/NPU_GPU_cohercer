@@ -1,0 +1,8 @@
+{
+  "modelProviders": {
+    "openai": [
+      { "id": "local-llama", "name": "Local llama-server", "baseUrl": "http://127.0.0.1:8080/v1", "envKey": "LOCAL_LLM_API_KEY", "models": [{ "id": "qwen3.6-35b-a3b-iq3", "name": "Qwen local brain" }] }
+    ]
+  },
+  "model": "local-llama:qwen3.6-35b-a3b-iq3"
+}

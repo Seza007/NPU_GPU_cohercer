@@ -1,0 +1,91 @@
+# Council Option B hybrid runtime configuration (Inkling-2-Mini + FLM v1.0.14).
+# Single source of truth for plan.md Phases 0-4. Backward-compatible alongside common/config.toml.
+
+[brain]
+runtime = "llama_cpp"                        # "llama_cpp" | "flm" (mutually exclusive via systemd Conflicts=)
+base_url = "http://127.0.0.1:8080/v1"
+model = "inkling-2-mini-ud-q3-k-xl"
+gguf_path = "/models/Inkling-2-Mini-UD-Q3_K_XL.gguf"
+mmproj_path = "/models/mmproj-F16.gguf"
+llama_server_bin = "~/llama.cpp/build/bin/llama-server"
+pinned_commit = ""                           # Set to verified commit >= b12611 containing PR #32735
+ctx_size = 16384                             # 16384 w/ -ub 256 OR 32768 w/ -ub 128 (both 0.75 GiB bias)
+ubatch_size = 256
+batch_size = 256
+kv_type_k = "q8_0"
+kv_type_v = "q8_0"
+ngl = 99
+flash_attn = true
+fused_indexed_bias_fa = false                # Set true only after PR #32740 GPU/Vulkan kernel merges
+cpu_moe_offload = false                      # True enables -ot "exps=CPU" for UD-IQ4_XS / UD-Q4_K_XL
+use_mlock = false                            # Never pin mmap experts in RAM
+max_action_tokens = 60                       # Caps Inkling +38% verbosity so decode fits <= 8 s p50
+slot_save_path = "~/.local/share/admin-agent/slots"
+slice = "agent-inference.slice"
+oom_score_adjust = 300                       # Positive: agent yields before browser/compositor
+
+[flm]
+base_url = "http://127.0.0.1:52625/v1"
+bin = "/usr/local/bin/flm"
+brain_model = "inkling-2:mini"               # FastFlowLM/Inkling-2-Mini-NPU2 (16.09 GiB, FLM >= v1.0.14)
+ctx_size = 16384
+mod_model = "lfm2.5-it:1.2b"                 # Fixed tag (0.94 GiB); replaces stale lfm2.5:1.2b
+embed_model = "embed-gemma:300m"             # Fixed tag (0.61 GiB); replaces stale embedding-gemma:300m
+slice = "agent-inference.slice"
+oom_score_adjust = 300
+require_zero_egress = true                   # Enforced via IPAddressDeny=any + observed IPAccounting=yes
+pinned_binary_sha256 = ""
+pinned_model_sha256 = ""
+mit_rebuild_verified = false                 # Must be true before permanent production adoption past Phase 3
+
+[mod]
+mode = "on_demand_separate"                  # "on_demand_separate" | "isolated_slot"
+flm_url = "http://127.0.0.1:52625/v1"
+flm_model = "lfm2.5-it:1.2b"
+cpu_fallback_url = "http://127.0.0.1:8081/v1"
+cpu_fallback_model = "lfm2.5-it-1.2b-cpu"    # Used when FLM is brain so 2 amdxdna contexts never contend
+cpu_fallback_gguf = "~/.local/share/admin-agent/models/lfm2.5-it-1.2b.gguf"
+timeout_sec = 30.0
+
+[gui]
+capture_backend = "auto"                     # "auto" | "grim" | "scrot" | "mock"
+input_backend = "auto"                       # "auto" | "ydotool" | "xdotool" | "mock"
+target_width = 1920
+target_height = 1080
+fallback_720p_roi = false                    # Playbook F1: 720p (~576 tok) + 480x480 ROI (~144 tok)
+max_steps = 25
+max_action_tokens = 60
+p50_step_budget_sec = 8.0
+p95_step_budget_sec = 12.0
+min_decode_tok_s = 10.0
+max_temp_c = 88.0
+max_major_faults_per_s = 1.0
+allowed_windows = []                         # User populates task-allowed window titles/classes
+
+[parity]
+golden_path = "parity/golden_q8_50.json"
+min_click_agreement = 0.98                   # >= 49/50 identical UI target elements vs UD-Q8_K_XL
+max_tool_regressions = 0                     # Across 60 runs of brain/toolcall_harness.py
+canary_drift_multiplier = 1.25               # Block updates raising embedding rel-L2 > 1.25x baseline
+
+[limits]
+min_disk_free_gib_seq = 45.0                 # Sequential download -> test -> delete peak = 44.55 GiB
+min_disk_free_gib_conc = 75.0                # Concurrent Phase 1 artifacts + 8 GiB swap = 73.32 GiB
+min_gtt_gib = 18.0
+min_mem_available_gib = 2.0
+power_cap_w = 25
+slice_memory_high = "16.5G"
+slice_memory_max = "17.5G"
+
+[cloud]
+base_url = "https://api.example.invalid/v1"
+model = "frontier-model"
+api_key_env = "ADMIN_AGENT_CLOUD_KEY"
+
+[paths]
+state_dir = "~/.local/share/admin-agent"
+project_state = "~/.local/share/admin-agent/project_state.md"
+audit_log = "~/.local/share/admin-agent/outbound_audit.jsonl"
+gui_audit_log = "~/.local/share/admin-agent/gui_audit.jsonl"
+denylist = "~/.config/admin-agent/denylist.txt"
+rag_index = "~/.local/share/admin-agent/rag.sqlite"

@@ -1,0 +1,23 @@
+
+== Vulkan heap ==
+setup/verify.sh: line 28:    20 Segmentation fault         (core dumped) vulkaninfo > "$TMP_DIR/vulkaninfo.txt" 2> /dev/null
+PASS vulkan_heap: 1 heap(s), max 22.76 GiB (24435138560 bytes), need >= 19.00 GiB
+
+== ttm kernel command line ==
+WARN ttm_cmdline: parameters absent; Vulkan heap already meets >= 19.00 GiB
+
+== zram and disk swap ==
+PASS zram_swap: /dev/zram0 priority 100
+FAIL disk_swap: no swap at priority 10
+
+== user slice cap ==
+FAIL slice_memory_max: systemctl show failed for user-1000.slice
+
+== NPU / FLM ==
+[Linux]  Kernel: 7.2.11-arch1-1
+[31m[ERROR]  No NPU device found.[0m
+[32m[Linux]  Memlock Limit: infinity[0m
+[32m[Linux]  NPU platform: aie2p[0m
+FAIL flm_validate: flm validate failed
+
+PHASE 0: FAIL

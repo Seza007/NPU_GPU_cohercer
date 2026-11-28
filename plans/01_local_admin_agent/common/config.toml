@@ -1,0 +1,24 @@
+# Single source of truth for endpoints/paths. Placeholders; user edits locally.
+[brain]            # llama-server on iGPU (Vulkan), OpenAI-compatible
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen3.6-35b-a3b-iq3"
+gguf_path = "/models/Qwen3.6-35B-A3B-IQ3_XXS.gguf"
+ctx_size = 32768
+slot_save_path = "~/.local/share/admin-agent/slots"
+
+[npu]              # FastFlowLM via Lemonade, OpenAI-compatible
+base_url = "http://127.0.0.1:52625/v1"
+mod_model = "lfm2.5:1.2b"
+embed_model = "embedding-gemma:300m"
+
+[cloud]            # advisor; only ever receives a sanitized OutboundRequest
+base_url = "https://api.example.invalid/v1"
+model = "frontier-model"
+api_key_env = "ADMIN_AGENT_CLOUD_KEY"
+
+[paths]
+state_dir = "~/.local/share/admin-agent"
+project_state = "~/.local/share/admin-agent/project_state.md"
+audit_log = "~/.local/share/admin-agent/outbound_audit.jsonl"
+denylist = "~/.config/admin-agent/denylist.txt"   # user fills locally; never committed
+rag_index = "~/.local/share/admin-agent/rag.sqlite"

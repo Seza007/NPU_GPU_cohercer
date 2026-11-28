@@ -1,0 +1,8 @@
+# Example denylist. Copy to the path in common/config.toml [paths].denylist
+# and replace with your own invented/synthetic terms. Never commit real data.
+
+FakeProject
+MegaChip
+Acme-Corp
+skylark-repo
+client-orange

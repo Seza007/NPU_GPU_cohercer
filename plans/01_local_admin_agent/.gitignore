@@ -1,0 +1,19 @@
+# Local run output and hardware measurements
+**/results/
+**/slots/
+*.slot
+slot-*.bin
+
+# Local indexes and user privacy data
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+**/denylist.txt
+**/denylist.local*
+**/denylist.real*
+**/queries.local*
+**/queries.real*
+**/local-queries*
+**/real-queries*
+**/real_queries*

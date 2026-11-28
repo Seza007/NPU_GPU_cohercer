@@ -1,0 +1,2 @@
+some unrelated startup output
+nothing here looks like a timing

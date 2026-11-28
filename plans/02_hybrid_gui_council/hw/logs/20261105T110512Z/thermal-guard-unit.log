@@ -1,0 +1,7 @@
+THERMAL WARNING: k10temp:Tctl 96.0C >= 88C
+THERMAL ABORT: k10temp:Tctl 96.0C (temperature >= 95C)
+.
+----------------------------------------------------------------------
+Ran 1 test in 0.424s
+
+OK

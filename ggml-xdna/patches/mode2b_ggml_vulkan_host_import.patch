@@ -1,0 +1,386 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -385,6 +385,8 @@
+ class vk_perf_logger;
+ static void ggml_vk_destroy_buffer(vk_buffer& buf);
+ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx);
++static bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer);
++static vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t size);
+ 
+ static constexpr uint32_t mul_mat_vec_max_cols = 8;
+ static constexpr uint32_t p021_max_gqa_ratio = 8;
+@@ -1114,6 +1116,11 @@
+ 
+         ggml_vk_destroy_buffer(sync_staging);
+ 
++        for (auto & entry : pinned_memory) {
++            ggml_vk_destroy_buffer(std::get<2>(entry));
++        }
++        pinned_memory.clear();
++
+         if (compute_queue) compute_queue->cmd_pool.destroy(device);
+         if (transfer_queue) transfer_queue->cmd_pool.destroy(device);
+ 
+@@ -8070,6 +8077,73 @@
+     }
+ }
+ 
++static bool ggml_vk_is_xdna_host_buffer(ggml_backend_buffer_t buffer) {
++    if (buffer == nullptr || buffer->buft == nullptr) {
++        return false;
++    }
++    if (!ggml_backend_buffer_is_host(buffer) || ggml_backend_buffer_is_vk(buffer)) {
++        return false;
++    }
++    const char * bname = ggml_backend_buft_name(buffer->buft);
++    return bname != nullptr && std::strcmp(bname, "XDNA_Host") == 0;
++}
++
++static bool ggml_vk_import_xdna_host_buffer(vk_device & device, ggml_backend_buffer_t buffer) {
++    if (!device->uma || !device->external_memory_host || !ggml_vk_is_xdna_host_buffer(buffer)) {
++        return false;
++    }
++    void * base = ggml_backend_buffer_get_base(buffer);
++    const size_t size = ggml_backend_buffer_get_size(buffer);
++    if (base == nullptr || size == 0) {
++        return false;
++    }
++
++    const size_t align = std::max<size_t>(4096, device->min_imported_host_pointer_alignment);
++    const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(base);
++    const uintptr_t aligned_addr = raw_addr & ~static_cast<uintptr_t>(align - 1);
++    const size_t head_pad = static_cast<size_t>(raw_addr - aligned_addr);
++    const size_t aligned_size = ((size + head_pad + align - 1) / align) * align;
++    void * aligned_ptr = reinterpret_cast<void *>(aligned_addr);
++
++    {
++        std::shared_lock<std::shared_mutex> guard(device->pinned_memory_mutex);
++        const uint8_t * req_start = static_cast<const uint8_t *>(aligned_ptr);
++        const uint8_t * req_end = req_start + aligned_size;
++        for (size_t i = 0; i < device->pinned_memory.size(); i++) {
++            const uint8_t * addr = static_cast<const uint8_t *>(std::get<0>(device->pinned_memory[i]));
++            const uint8_t * endr = addr + std::get<1>(device->pinned_memory[i]);
++            if (req_start >= addr && req_end <= endr) {
++                return true;
++            }
++        }
++    }
++
++    vk_buffer imported = ggml_vk_buffer_from_host_ptr(device, aligned_ptr, aligned_size);
++    if (!imported) {
++        return false;
++    }
++
++    std::lock_guard<std::shared_mutex> guard(device->pinned_memory_mutex);
++    const uint8_t * req_start = static_cast<const uint8_t *>(aligned_ptr);
++    const uint8_t * req_end = req_start + aligned_size;
++    for (size_t i = device->pinned_memory.size(); i > 0; --i) {
++        const size_t idx = i - 1;
++        const uint8_t * addr = static_cast<const uint8_t *>(std::get<0>(device->pinned_memory[idx]));
++        const uint8_t * endr = addr + std::get<1>(device->pinned_memory[idx]);
++        if (req_start >= addr && req_end <= endr) {
++            ggml_vk_destroy_buffer(imported);
++            return true;
++        }
++        if (req_start < endr && addr < req_end) {
++            ggml_vk_destroy_buffer(std::get<2>(device->pinned_memory[idx]));
++            device->pinned_memory.erase(device->pinned_memory.begin() + idx);
++        }
++    }
++
++    device->pinned_memory.push_back(std::make_tuple(aligned_ptr, aligned_size, std::move(imported)));
++    return true;
++}
++
+ static vk_subbuffer ggml_vk_tensor_subbuffer(
+     const ggml_backend_vk_context * ctx, const ggml_tensor * tensor, bool allow_misalign = false) {
+ 
+@@ -8079,6 +8153,7 @@
+         ggml_vk_host_get(ctx->device, tensor->data, buffer, offset);
+     }
+     if (!buffer) {
++        GGML_ASSERT(tensor->buffer != nullptr && ggml_backend_buffer_is_vk(tensor->buffer));
+         auto buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+         buffer = buf_ctx->dev_buffer;
+         offset = vk_tensor_offset(tensor) + tensor->view_offs;
+@@ -9167,9 +9242,9 @@
+     const uint64_t r2 = ne12 / ne02;
+     const uint64_t r3 = ne13 / ne03;
+ 
+-    ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
+-    ggml_backend_vk_buffer_context * src0_buf_ctx = (ggml_backend_vk_buffer_context *)src0->buffer->context;
+-    ggml_backend_vk_buffer_context * src1_buf_ctx = (ggml_backend_vk_buffer_context *)src1->buffer->context;
++    ggml_backend_vk_buffer_context * dst_buf_ctx = ggml_backend_buffer_is_vk(dst->buffer) ? (ggml_backend_vk_buffer_context *)dst->buffer->context : nullptr;
++    ggml_backend_vk_buffer_context * src0_buf_ctx = ggml_backend_buffer_is_vk(src0->buffer) ? (ggml_backend_vk_buffer_context *)src0->buffer->context : nullptr;
++    ggml_backend_vk_buffer_context * src1_buf_ctx = ggml_backend_buffer_is_vk(src1->buffer) ? (ggml_backend_vk_buffer_context *)src1->buffer->context : nullptr;
+ 
+     vk_buffer d_Qx = nullptr;
+     size_t qx_buf_offset = 0;
+@@ -9303,6 +9378,7 @@
+         }
+     }
+ 
++    GGML_ASSERT(dst_buf_ctx != nullptr);
+     vk_buffer d_D = dst_buf_ctx->dev_buffer;
+     const uint64_t d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+     GGML_ASSERT(d_D != nullptr);
+@@ -9312,11 +9388,13 @@
+     vk_buffer d_Y;
+     uint64_t y_buf_offset = 0;
+     if (!src0_uma) {
++        GGML_ASSERT(src0_buf_ctx != nullptr);
+         d_Qx = src0_buf_ctx->dev_buffer;
+         qx_buf_offset = vk_tensor_offset(src0) + src0->view_offs;
+         GGML_ASSERT(d_Qx != nullptr);
+     }
+     if (!src1_uma) {
++        GGML_ASSERT(src1_buf_ctx != nullptr);
+         d_Qy = src1_buf_ctx->dev_buffer;
+         qy_buf_offset = vk_tensor_offset(src1) + src1->view_offs;
+         GGML_ASSERT(d_Qy != nullptr);
+@@ -10079,10 +10157,10 @@
+ 
+     const uint64_t n_as = ne02;
+ 
+-    ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
+-    ggml_backend_vk_buffer_context * src0_buf_ctx = (ggml_backend_vk_buffer_context *)src0->buffer->context;
+-    ggml_backend_vk_buffer_context * src1_buf_ctx = (ggml_backend_vk_buffer_context *)src1->buffer->context;
+-    ggml_backend_vk_buffer_context * ids_buf_ctx = (ggml_backend_vk_buffer_context *)ids->buffer->context;
++    ggml_backend_vk_buffer_context * dst_buf_ctx = ggml_backend_buffer_is_vk(dst->buffer) ? (ggml_backend_vk_buffer_context *)dst->buffer->context : nullptr;
++    ggml_backend_vk_buffer_context * src0_buf_ctx = ggml_backend_buffer_is_vk(src0->buffer) ? (ggml_backend_vk_buffer_context *)src0->buffer->context : nullptr;
++    ggml_backend_vk_buffer_context * src1_buf_ctx = ggml_backend_buffer_is_vk(src1->buffer) ? (ggml_backend_vk_buffer_context *)src1->buffer->context : nullptr;
++    ggml_backend_vk_buffer_context * ids_buf_ctx = ggml_backend_buffer_is_vk(ids->buffer) ? (ggml_backend_vk_buffer_context *)ids->buffer->context : nullptr;
+ 
+     vk_buffer d_Qx = nullptr;
+     size_t qx_buf_offset = 0;
+@@ -10253,6 +10331,7 @@
+         ggml_pipeline_request_descriptor_sets(ctx, count_experts, 1);
+     }
+ 
++    GGML_ASSERT(dst_buf_ctx != nullptr);
+     vk_buffer d_D = dst_buf_ctx->dev_buffer;
+     const uint64_t d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+     GGML_ASSERT(d_D != nullptr);
+@@ -10261,16 +10340,19 @@
+     vk_buffer d_Y;
+     uint64_t y_buf_offset = 0;
+     if (!src0_uma) {
++        GGML_ASSERT(src0_buf_ctx != nullptr);
+         d_Qx = src0_buf_ctx->dev_buffer;
+         qx_buf_offset = vk_tensor_offset(src0) + src0->view_offs;
+         GGML_ASSERT(d_Qx != nullptr);
+     }
+     if (!src1_uma) {
++        GGML_ASSERT(src1_buf_ctx != nullptr);
+         d_Qy = src1_buf_ctx->dev_buffer;
+         qy_buf_offset = vk_tensor_offset(src1) + src1->view_offs;
+         GGML_ASSERT(d_Qy != nullptr);
+     }
+     if (!ids_uma) {
++        GGML_ASSERT(ids_buf_ctx != nullptr);
+         d_ids = ids_buf_ctx->dev_buffer;
+         ids_buf_offset = vk_tensor_offset(ids) + ids->view_offs;
+         GGML_ASSERT(d_ids != nullptr);
+@@ -12389,7 +12471,7 @@
+     bool uma[MAX_PARAMETER_COUNT];
+ 
+     for (uint32_t i = 0; i < num_tensors; ++i) {
+-        buf_ctx[i] = (ggml_backend_vk_buffer_context *)tensors[i]->buffer->context;
++        buf_ctx[i] = ggml_backend_buffer_is_vk(tensors[i]->buffer) ? (ggml_backend_vk_buffer_context *)tensors[i]->buffer->context : nullptr;
+         buf[i] = nullptr;
+         offset[i] = 0;
+         uma[i] = false;
+@@ -12399,6 +12481,7 @@
+             uma[i] = buf[i] != nullptr;
+         }
+         if (!uma[i]) {
++            GGML_ASSERT(buf_ctx[i] != nullptr);
+             buf[i] = buf_ctx[i]->dev_buffer;
+             offset[i] = vk_tensor_offset(tensors[i]) + tensors[i]->view_offs;
+         }
+@@ -13238,7 +13321,7 @@
+                 offset[i] = 0;
+                 continue;
+             }
+-            buf_ctx[i] = (ggml_backend_vk_buffer_context *)tensors[i]->buffer->context;
++            buf_ctx[i] = ggml_backend_buffer_is_vk(tensors[i]->buffer) ? (ggml_backend_vk_buffer_context *)tensors[i]->buffer->context : nullptr;
+             buf[i] = nullptr;
+             offset[i] = 0;
+             uma[i] = false;
+@@ -13248,6 +13331,7 @@
+                 uma[i] = buf[i] != nullptr;
+             }
+             if (!uma[i]) {
++                GGML_ASSERT(buf_ctx[i] != nullptr);
+                 buf[i] = buf_ctx[i]->dev_buffer;
+                 offset[i] = vk_tensor_offset(tensors[i]) + tensors[i]->view_offs;
+             }
+@@ -15229,15 +15313,35 @@
+             if (unsynced_nodes.size() == 0) {
+                 return false;
+             }
+-            auto n_base = vk_tensor_offset(node) + node->view_offs;
++            auto const resolve_vk_buf = [&](const ggml_tensor * t, vk_buffer & out_buf, size_t & out_base) -> bool {
++                if (t == nullptr || t->buffer == nullptr) {
++                    return false;
++                }
++                if (ggml_backend_buffer_is_vk(t->buffer)) {
++                    ggml_backend_vk_buffer_context * t_buf_ctx = (ggml_backend_vk_buffer_context *)t->buffer->context;
++                    out_buf = t_buf_ctx->dev_buffer;
++                    out_base = vk_tensor_offset(t) + t->view_offs;
++                    return out_buf != nullptr;
++                }
++                if (ctx->device->uma) {
++                    ggml_vk_host_get(ctx->device, t->data, out_buf, out_base);
++                    return out_buf != nullptr;
++                }
++                return false;
++            };
++            vk_buffer a_buf = nullptr;
++            size_t n_base = 0;
++            if (!resolve_vk_buf(node, a_buf, n_base)) {
++                return false;
++            }
+             auto n_size = ggml_nbytes(node);
+-            ggml_backend_vk_buffer_context * a_buf_ctx = (ggml_backend_vk_buffer_context *)node->buffer->context;
+-            vk_buffer a_buf = a_buf_ctx->dev_buffer;
+             for (auto &other : unsynced_nodes) {
+-                ggml_backend_vk_buffer_context * o_buf_ctx = (ggml_backend_vk_buffer_context *)other->buffer->context;
+-                vk_buffer o_buf = o_buf_ctx->dev_buffer;
++                vk_buffer o_buf = nullptr;
++                size_t o_base = 0;
++                if (!resolve_vk_buf(other, o_buf, o_base)) {
++                    continue;
++                }
+                 if (a_buf == o_buf) {
+-                    auto o_base = vk_tensor_offset(other) + other->view_offs;
+                     auto o_size = ggml_nbytes(other);
+ 
+                     if ((o_base <= n_base && n_base < o_base + o_size) ||
+@@ -16823,6 +16927,20 @@
+ // by ggml-alloc. If the fusion src is being applied in a way that's elementwise
+ // with the destination, then it's OK for them to overlap if they are exactly equal.
+ static bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b, bool elementwise) {
++    if (!a || !b || !a->buffer || !b->buffer || !ggml_backend_buffer_is_vk(a->buffer) || !ggml_backend_buffer_is_vk(b->buffer)) {
++        if (a && b && a->data && b->data && ggml_backend_buffer_is_host(a->buffer) && ggml_backend_buffer_is_host(b->buffer)) {
++            const uintptr_t a_base = reinterpret_cast<uintptr_t>(a->data);
++            const size_t a_size = ggml_nbytes(a);
++            const uintptr_t b_base = reinterpret_cast<uintptr_t>(b->data);
++            const size_t b_size = ggml_nbytes(b);
++            if (elementwise && a_base == b_base && a_size == b_size) {
++                return false;
++            }
++            return (b_base <= a_base && a_base < b_base + b_size) ||
++                   (a_base <= b_base && b_base < a_base + a_size);
++        }
++        return false;
++    }
+     ggml_backend_vk_buffer_context * a_buf_ctx = (ggml_backend_vk_buffer_context *)a->buffer->context;
+     vk_buffer a_buf = a_buf_ctx->dev_buffer;
+     ggml_backend_vk_buffer_context * b_buf_ctx = (ggml_backend_vk_buffer_context *)b->buffer->context;
+@@ -16971,6 +17089,37 @@
+         last_node -= 1;
+     }
+ 
++    // Mode 2b: Import any XDNA_Host buffer ranges via VK_EXT_external_memory_host into pinned_memory
++    if (ctx->device->uma && ctx->device->external_memory_host) {
++        std::vector<ggml_backend_buffer_t> seen_xdna_bufs;
++        auto const try_import = [&](const ggml_tensor * t) {
++            if (t == nullptr || t->buffer == nullptr || !ggml_vk_is_xdna_host_buffer(t->buffer)) {
++                return;
++            }
++            for (ggml_backend_buffer_t b : seen_xdna_bufs) {
++                if (b == t->buffer) {
++                    return;
++                }
++            }
++            seen_xdna_bufs.push_back(t->buffer);
++            ggml_vk_import_xdna_host_buffer(ctx->device, t->buffer);
++        };
++        for (int i = 0; i < cgraph->n_nodes; i++) {
++            const ggml_tensor * n = cgraph->nodes[i];
++            if (!n) {
++                continue;
++            }
++            try_import(n);
++            try_import(n->view_src);
++            for (int j = 0; j < GGML_MAX_SRC; j++) {
++                try_import(n->src[j]);
++                if (n->src[j]) {
++                    try_import(n->src[j]->view_src);
++                }
++            }
++        }
++    }
++
+     // Reserve tensor context space for all nodes
+     ctx->tensor_ctxs.resize(cgraph->n_nodes);
+ 
+@@ -18513,11 +18662,19 @@
+ }
+ 
+ static bool ggml_backend_vk_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
++    if (buft == nullptr) {
++        return false;
++    }
++    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
+     if (buft->iface.get_name != ggml_backend_vk_buffer_type_name) {
++        const char * bname = ggml_backend_buft_name(buft);
++        if (bname != nullptr && std::strcmp(bname, "XDNA_Host") == 0) {
++            const vk_device & device = ggml_vk_get_device(ctx->device);
++            return device->uma && device->external_memory_host && (getenv("GGML_VK_DISABLE_XDNA_IMPORT") == nullptr);
++        }
+         return false;
+     }
+ 
+-    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
+     ggml_backend_vk_buffer_type_context * buft_ctx = (ggml_backend_vk_buffer_type_context *)buft->context;
+ 
+     return buft_ctx->device->idx == ctx->device;
+@@ -18640,6 +18797,14 @@
+     } catch (vk::SystemError& e) {
+         GGML_LOG_WARN("ggml_vulkan: Failed ggml_vk_create_buffer (%s)\n", e.what());
+     }
++    if (!buf) {
++        try {
++            const vk::MemoryPropertyFlags fallback_flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
++            buf = ggml_vk_create_buffer(device, size, { fallback_flags }, ptr);
++        } catch (vk::SystemError& e) {
++            GGML_LOG_WARN("ggml_vulkan: Failed fallback ggml_vk_create_buffer (%s)\n", e.what());
++        }
++    }
+ 
+     return buf;
+ }
+@@ -18962,7 +19127,7 @@
+ 
+     const bool is_gpu = tensor->buffer != nullptr && ggml_backend_buffer_is_vk(tensor->buffer);
+ 
+-    if (is_gpu) {
++    if (is_gpu && ggml_backend_buffer_is_vk(tensor->buffer)) {
+         const size_t tensor_size = ggml_nbytes(tensor);
+         tensor_data = malloc(tensor_size);
+ 
+@@ -19045,10 +19210,10 @@
+             cloned_mallocs.push_back(src_buffer);
+ 
+             srci_clone->data = src_buffer;
+-            if (ggml_backend_buffer_is_host(srci->buffer)) {
++            if (srci->buffer != nullptr && ggml_backend_buffer_is_host(srci->buffer)) {
+                 memcpy(srci_clone->data, srci->data, srci_size);
+                 memcpy(srci_clone->nb, srci->nb, sizeof(size_t) * GGML_MAX_DIMS);
+-            } else if (ggml_backend_buffer_is_vk(srci->buffer)) {
++            } else if (srci->buffer != nullptr && ggml_backend_buffer_is_vk(srci->buffer)) {
+                 ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)srci->buffer->context;
+                 vk_buffer& buffer_gpu = buf_ctx->dev_buffer;
+                 uint64_t offset = vk_tensor_offset(srci) + srci->view_offs;
+@@ -19494,7 +19659,7 @@
+ 
+     void * tensor_data = tensor->data;
+ 
+-    if (ggml_backend_buffer_is_vk(tensor->buffer)) {
++    if (tensor->buffer != nullptr && ggml_backend_buffer_is_vk(tensor->buffer)) {
+         size_t tensor_size = ggml_nbytes(tensor);
+         tensor_data = malloc(tensor_size);
+ 

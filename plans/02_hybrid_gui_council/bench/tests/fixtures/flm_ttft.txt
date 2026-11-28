@@ -1,0 +1,4 @@
+[flm] prompt tokens: 8192
+[flm] TTFT: 32.8 s
+[flm] decode: 128 tokens in 6.6 s
+[flm] average: 19.4 tokens/s

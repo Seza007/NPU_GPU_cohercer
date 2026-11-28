@@ -1,0 +1,57 @@
+# Local run output and hardware measurements
+**/results/
+**/slots/
+*.slot
+slot-*.bin
+
+# Local indexes and user privacy data
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+**/denylist.txt
+**/denylist.local*
+**/denylist.real*
+**/queries.local*
+**/queries.real*
+**/local-queries*
+**/real-queries*
+**/real_queries*
+
+# ggml-xdna CMake build artifacts & Python bytecode (R-10)
+ggml-xdna/build/
+**/__pycache__/
+*.pyc
+
+# AI agent configs, notes, drafts, council reviews & generated docs
+.commandcode/
+**/.commandcode/
+.claude/
+**/.claude/
+CLAUDE.md
+CLAUDE.local.md
+.codex/
+**/.codex/
+AGENTS.md
+AGENTS.local.md
+.gemini/
+**/.gemini/
+GEMINI.md
+.agents/
+**/.agents/
+.cursor/
+.cursorrules
+.windsurf/
+.aider*
+.t3/
+.antigravity/
+drafts/
+plans/02_hybrid_gui_council/council/
+obsidian-vault/
+plan_ggml_xdna.md
+
+# Local editor settings, temporary fault-test directories & dist archives
+.vscode/
+**/.fault-*/
+**/dist/
+

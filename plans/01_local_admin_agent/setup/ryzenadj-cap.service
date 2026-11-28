@@ -1,0 +1,12 @@
+# Phase 0: cap the Ryzen AI 7 350 package at 25 W.
+# 25000 mW = 25 W for sustained (stapm/slow) and short-term (fast) boost.
+# Bump only --fast-limit if the chassis tolerates a brief 30 W burst:
+#   --fast-limit=30000 keeps the sustained cap at 25 W.
+[Unit]
+Description=Cap Ryzen package power at 25 W with ryzenadj
+After=multi-user.target
+ConditionPathExists=/usr/bin/ryzenadj
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ryzenadj --stapm-limit=25000 --fast-limit=25000 --slow-limit=25000

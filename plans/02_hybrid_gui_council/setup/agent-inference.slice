@@ -1,0 +1,13 @@
+[Unit]
+Description=Local Computer-Use Agent Inference Slice (Isolated from user-1000.slice)
+Before=slices.target
+
+[Slice]
+# Unified 22.76 GiB DDR5 host RAM budget:
+# - Inference slice soft throttle at 16.5 GiB (MemoryHigh) and hard cap at 17.5 GiB (MemoryMax)
+# - Reserves >= 4.0 GiB (target 4.5-5.5 GiB) for OS, compositor, Firefox, and editor in user-1000.slice
+# - Paired with OOMScoreAdjust=+300 on inference services so desktop survives OOM pressure
+# - File-backed mmap eviction remains allowed (no MemorySwapMax=0) and is monitored at <1 major fault/s
+MemoryAccounting=yes
+MemoryHigh=16.5G
+MemoryMax=17.5G

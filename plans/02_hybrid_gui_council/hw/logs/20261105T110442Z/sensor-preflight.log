@@ -1,0 +1,4 @@
+nvme nvme:Composite 42.9C
+nvme nvme:Sensor 1 42.9C
+gpu amdgpu:edge 52.0C
+cpu k10temp:Tctl 78.8C

@@ -1,0 +1,6 @@
+# Synthetic fixtures only; replace locally with your own names.
+ZEPHYR-9
+Bluefin Analytics
+Quartz Finch IP
+Mistral Loom
+Cinder Bay

@@ -1,0 +1,38 @@
+[
+  {
+    "build_commit": "b6123",
+    "build_number": 6123,
+    "cuda": false,
+    "backend": "Vulkan",
+    "model_filename": "/models/qwen3.5-4b-instruct-q4_k_m.gguf",
+    "model_size": 2497000000,
+    "model_type": "4B Q4_K - Medium",
+    "n_batch": 2048,
+    "n_gpu_layers": 99,
+    "n_threads": 8,
+    "n_prompt": 8192,
+    "n_gen": 0,
+    "avg_ns": 13421234567.0,
+    "stddev_ns": 98123456.0,
+    "avg_ts": 610.44,
+    "stddev_ts": 0.45
+  },
+  {
+    "build_commit": "b6123",
+    "build_number": 6123,
+    "cuda": false,
+    "backend": "Vulkan",
+    "model_filename": "/models/qwen3.5-4b-instruct-q4_k_m.gguf",
+    "model_size": 2497000000,
+    "model_type": "4B Q4_K - Medium",
+    "n_batch": 2048,
+    "n_gpu_layers": 99,
+    "n_threads": 8,
+    "n_prompt": 0,
+    "n_gen": 128,
+    "avg_ns": 6870000000.0,
+    "stddev_ns": 41000000.0,
+    "avg_ts": 18.63,
+    "stddev_ts": 0.11
+  }
+]

@@ -1,0 +1,9 @@
+timestamp,sensor,category,temp_c,crit_c
+2026-11-05T11:08:55+00:00,nvme:Composite,nvme,41.85,87.85
+2026-11-05T11:08:55+00:00,nvme:Sensor 1,nvme,41.85,
+2026-11-05T11:08:55+00:00,amdgpu:edge,gpu,53.0,
+2026-11-05T11:08:55+00:00,k10temp:Tctl,cpu,78.75,
+2026-11-05T11:08:57+00:00,nvme:Composite,nvme,41.85,87.85
+2026-11-05T11:08:57+00:00,nvme:Sensor 1,nvme,41.85,
+2026-11-05T11:08:57+00:00,amdgpu:edge,gpu,51.0,
+2026-11-05T11:08:57+00:00,k10temp:Tctl,cpu,79.875,

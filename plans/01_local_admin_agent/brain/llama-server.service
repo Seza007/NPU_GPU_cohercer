@@ -1,0 +1,13 @@
+[Unit]
+Description=Local Admin Agent llama.cpp server
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/llama-server --model {gguf_path} --host {host} --port {port} --ctx-size {ctx_size} --jinja -ngl 99 -fa on -ctk q8_0 -ctv q4_0 --mlock --slot-save-path {slot_save_path}
+Restart=on-failure
+MemorySwapMax=0
+OOMScoreAdjust=-900
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=default.target

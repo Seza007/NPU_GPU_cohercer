@@ -1,0 +1,33 @@
+# Enabled command roots and their exact accepted subcommands/flags.
+# Anything not listed here is denied. Wrappers, interpreters (python3 -m / -c,
+# perl, awk, busybox ...) and make are never listed: they need approval.
+
+[security]
+# Executables are resolved only in these absolute directories, never the
+# inherited PATH. Relative or empty entries are ignored; an empty result falls
+# back to the built-in default.
+trusted_path = "/usr/bin:/bin:/usr/local/bin"
+
+[commands.ls]
+enabled = true
+flags = ["-l", "-a", "-h", "-la", "-al", "--help", "--version"]
+
+[commands.cat]
+enabled = true
+flags = ["--help", "--version"]
+
+[commands.rg]
+enabled = true
+flags = ["--help", "--version", "--hidden", "--files", "--line-number", "--no-heading"]
+
+# make always needs approval. Exact target names listed here may run without
+# approval; the default is none. Bare `make`, flags, variables and any other
+# target need approval, because Makefile recipes and $(shell) run arbitrary code.
+[commands.make]
+enabled = true
+targets = []
+
+[commands.git]
+enabled = true
+subcommands = ["status", "diff", "log"]
+flags = ["--short", "--stat", "-5"]
