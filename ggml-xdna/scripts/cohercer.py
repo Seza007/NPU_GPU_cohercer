@@ -6,6 +6,7 @@ Subcommands:
   install     Build libggml-xdna.so, run CTest, and optionally install IRON/profiles.
   ctx-budget  Compute exact GTT/UMA memory budgets and safe context tiers from GGUF metadata.
   serve       Launch unmodified llama-server with Vulkan0 + XDNA0 Mode 2a NPU offload.
+  harness     Configure open-source CLI/coding agent harnesses (e.g. OpenCode).
   status      Inspect running server health, memory pressure, and NPU telemetry.
   stop        Gracefully stop a running server so ggml-xdna flushes stats.json.
   chat        OpenAI-compatible /v1/chat/completions client (single-shot or REPL).
@@ -34,7 +35,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-COHERCER_VERSION = "1.0.1"
+COHERCER_VERSION = "1.0.2"
 
 PRESETS: dict[str, dict[str, Any]] = {
     "27b": {
@@ -376,7 +377,7 @@ def _read_int(path: Path) -> int | None:
 
 
 def read_proc_meminfo(path: str | Path = "/proc/meminfo") -> dict[str, int]:
-    """Read MemTotal and MemAvailable (in bytes) from /proc/meminfo."""
+    """Read MemTotal, MemAvailable, SwapTotal, SwapFree, and pinned metrics (in bytes) from /proc/meminfo."""
     out: dict[str, int] = {}
     p = Path(path)
     if not p.is_file():
@@ -386,7 +387,7 @@ def read_proc_meminfo(path: str | Path = "/proc/meminfo") -> dict[str, int]:
             if ":" not in line:
                 continue
             key, _, rest = line.partition(":")
-            if key in ("MemTotal", "MemAvailable", "Unevictable", "Mlocked"):
+            if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree", "Unevictable", "Mlocked"):
                 parts = rest.strip().split()
                 if parts and parts[0].isdigit():
                     unit = parts[1].lower() if len(parts) > 1 else "kb"
@@ -740,10 +741,14 @@ def check_serve_memory_preflight(
     kv_type: str,
     mem_available_bytes: int | None = None,
     gtt_total_bytes: int | None = None,
+    swap_free_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Verify live MemAvailable and GTT headroom before launching llama-server."""
     if mem_available_bytes is None:
-        mem_available_bytes = read_proc_meminfo().get("MemAvailable")
+        meminfo = read_proc_meminfo()
+        mem_available_bytes = meminfo.get("MemAvailable")
+        if swap_free_bytes is None:
+            swap_free_bytes = meminfo.get("SwapFree")
     if gtt_total_bytes is None:
         gtt_total_bytes = read_gpu_memory_info().get("gtt_total_bytes")
 
@@ -774,13 +779,18 @@ def check_serve_memory_preflight(
 
     uma_safe_limit = (mem_available_bytes - 768 * _MIB) if mem_available_bytes is not None else None
     if uma_safe_limit is not None and uma_total_bytes > uma_safe_limit:
+        swap_hint = ""
+        if swap_free_bytes is not None and swap_free_bytes >= 4 * _GIB:
+            swap_hint = (
+                f" SwapFree: {_fmt_gib(swap_free_bytes)} — pass --force to allow swapping idle desktop pages."
+            )
         raise CohercerError(
             f"Preflight OOM check failed: estimated UMA {_fmt_gib(uma_total_bytes)} exceeds "
             f"safe live MemAvailable headroom {_fmt_gib(uma_safe_limit)} "
             f"(free RAM {_fmt_gib(mem_available_bytes)} - 768 MiB guard). "
             f"Proceeding risks Linux OOM-killing active desktop/IDE processes. "
             f"Try './cohercer serve --preset 9b --ctx 32768', close heavy apps, "
-            f"lower --ctx, or pass --force to override."
+            f"lower --ctx, or pass --force to override.{swap_hint}"
         )
 
     return {
@@ -794,6 +804,7 @@ def check_serve_memory_preflight(
         "gtt_limit_bytes": gtt_limit,
         "uma_total_bytes": uma_total_bytes,
         "mem_available_bytes": mem_available_bytes,
+        "swap_free_bytes": swap_free_bytes,
         "uma_safe_limit_bytes": uma_safe_limit,
     }
 
@@ -814,6 +825,7 @@ def build_serve_command(
     alias: str | None = None,
     profile: str = "auto",
     reasoning: str | None = None,
+    reasoning_format: str | None = "deepseek",
     ubatch: int = 512,
     batch: int = 2048,
     parallel: int = 1,
@@ -848,6 +860,8 @@ def build_serve_command(
         argv.extend(["--alias", alias])
     if reasoning:
         argv.extend(["--reasoning", reasoning])
+    if reasoning_format:
+        argv.extend(["--reasoning-format", reasoning_format])
     if extra_args:
         for item in extra_args:
             if item == "--mlock":
@@ -869,6 +883,156 @@ def build_serve_command(
         "env": env,
         "stats_out": str(stats_out),
     }
+
+
+def build_opencode_provider_config(
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    ctx_27b: int = 32768,
+    ctx_9b: int = 32768,
+    output_limit: int = 8192,
+) -> dict[str, Any]:
+    """Build an OpenCode v2 ProviderConfig mapping OpenAI-compatible requests to local cohercer."""
+    base_url = f"http://{host}:{int(port)}/v1"
+    return {
+        "name": "cohercer (NPU+iGPU llama.cpp)",
+        "npm": "@ai-sdk/openai-compatible",
+        "options": {
+            "baseURL": base_url,
+            "apiKey": "cohercer-local",
+            "timeout": False,
+            "headerTimeout": False,
+        },
+        "models": {
+            "qwen3.8-27b": {
+                "name": "Qwen 3.8 27B (XDNA2 NPU + Vulkan iGPU)",
+                "reasoning": True,
+                "tool_call": True,
+                "interleaved": {"field": "reasoning_content"},
+                "limit": {"context": int(ctx_27b), "output": int(output_limit)},
+                "modalities": {"input": ["text"], "output": ["text"]},
+            },
+            "qwen3.5-9b": {
+                "name": "Qwen 3.5 9B (XDNA2 NPU + Vulkan iGPU)",
+                "reasoning": True,
+                "tool_call": True,
+                "interleaved": {"field": "reasoning_content"},
+                "limit": {"context": int(ctx_9b), "output": int(output_limit)},
+                "modalities": {"input": ["text"], "output": ["text"]},
+            },
+        },
+    }
+
+
+def _strip_jsonc_comments(raw: str) -> str:
+    """Strip // and /* */ comments plus trailing commas outside JSON strings for JSONC parsing."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    in_string = False
+    while i < n:
+        ch = raw[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] not in ("\n", "\r"):
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                i += 1
+            i = min(i + 2, n)
+            continue
+        out.append(ch)
+        i += 1
+    no_comments = "".join(out)
+    # Remove trailing commas before } or ] outside strings safely.
+    cleaned: list[str] = []
+    in_string = False
+    j = 0
+    m = len(no_comments)
+    while j < m:
+        ch = no_comments[j]
+        if in_string:
+            cleaned.append(ch)
+            if ch == "\\" and j + 1 < m:
+                cleaned.append(no_comments[j + 1])
+                j += 2
+                continue
+            if ch == '"':
+                in_string = False
+            j += 1
+            continue
+        if ch == '"':
+            in_string = True
+            cleaned.append(ch)
+            j += 1
+            continue
+        if ch == ",":
+            k = j + 1
+            while k < m and no_comments[k] in (" ", "\t", "\r", "\n"):
+                k += 1
+            if k < m and no_comments[k] in ("}", "]"):
+                j += 1
+                continue
+        cleaned.append(ch)
+        j += 1
+    return "".join(cleaned)
+
+
+def write_opencode_config(
+    config_path: str | Path,
+    provider_cfg: dict[str, Any],
+    set_default_model: str | None = None,
+) -> Path:
+    """Merge the cohercer provider block into an OpenCode JSON/JSONC config file cleanly."""
+    cfg_file = Path(config_path).expanduser()
+    data: dict[str, Any] = {}
+    if cfg_file.is_file():
+        raw = cfg_file.read_text(encoding="utf-8", errors="replace").strip()
+        if raw:
+            try:
+                parsed = json.loads(_strip_jsonc_comments(raw))
+            except json.JSONDecodeError as exc:
+                raise CohercerError(f"Failed to parse existing OpenCode config {cfg_file}: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise CohercerError(f"Expected JSON object in {cfg_file}, found {type(parsed).__name__}")
+            data = parsed
+
+    if "$schema" not in data:
+        data["$schema"] = "https://opencode.ai/config.json"
+
+    providers = data.get("provider")
+    if providers is None:
+        providers = {}
+        data["provider"] = providers
+    elif not isinstance(providers, dict):
+        raise CohercerError(f"Expected 'provider' object in {cfg_file}")
+
+    providers["cohercer"] = provider_cfg
+    if set_default_model:
+        data["model"] = (
+            set_default_model if "/" in set_default_model else f"cohercer/{set_default_model}"
+        )
+
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return cfg_file
 
 
 def build_chat_payload(
@@ -1443,6 +1607,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         alias=alias,
         profile=profile,
         reasoning=args.reasoning,
+        reasoning_format=args.reasoning_format,
         ubatch=args.ubatch,
         batch=args.batch,
         parallel=args.parallel,
@@ -1461,6 +1626,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "ngl": ngl,
             "ctx": ctx,
             "kv_type": kv_type,
+            "reasoning_format": args.reasoning_format,
             "host": args.host,
             "port": args.port,
             "alias": alias,
@@ -1847,6 +2013,76 @@ def cmd_chat(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Subcommand: harness (OpenCode integration)
+# ---------------------------------------------------------------------------
+def _discover_opencode_binary() -> Path | None:
+    which_hit = shutil.which("opencode")
+    if which_hit:
+        return Path(which_hit)
+    local_bin = Path.home() / ".opencode" / "bin" / "opencode"
+    if local_bin.is_file():
+        return local_bin
+    return None
+
+
+def cmd_harness_opencode(args: argparse.Namespace) -> int:
+    provider_cfg = build_opencode_provider_config(
+        host=args.host,
+        port=args.port,
+        ctx_27b=args.ctx,
+        ctx_9b=args.ctx_9b,
+    )
+
+    if not args.write:
+        snippet = {
+            "$schema": "https://opencode.ai/config.json",
+            "provider": {"cohercer": provider_cfg},
+        }
+        if args.set_default:
+            snippet["model"] = (
+                args.set_default
+                if "/" in args.set_default
+                else f"cohercer/{args.set_default}"
+            )
+        print(json.dumps(snippet, indent=2))
+        print("\nRun with --write to merge into OpenCode config, then launch:")
+        print("  opencode -m cohercer/qwen3.8-27b")
+        return 0
+
+    cfg_path = (
+        Path(args.config_path).expanduser()
+        if args.config_path
+        else (Path.home() / ".config" / "opencode" / "opencode.jsonc")
+    )
+    written = write_opencode_config(
+        cfg_path,
+        provider_cfg,
+        set_default_model=args.set_default,
+    )
+    print(f"Updated OpenCode config: {written}")
+    print(f"  Endpoint : {provider_cfg['options']['baseURL']}")
+    print(f"  Models   : cohercer/qwen3.8-27b (ctx={args.ctx}), cohercer/qwen3.5-9b (ctx={args.ctx_9b})")
+
+    if not args.no_reload:
+        opencode_bin = _discover_opencode_binary()
+        if opencode_bin is not None:
+            proc = subprocess.run(
+                [str(opencode_bin), "reload"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0:
+                print("Reloaded OpenCode background configuration.")
+            else:
+                print("Note: OpenCode background service reload returned non-zero (run cleanly when ready).")
+
+    print("Launch OpenCode with: opencode -m cohercer/qwen3.8-27b")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Argument Parser & Entrypoint
 # ---------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
@@ -1888,6 +2124,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080).")
     p_srv.add_argument("--alias", help="OpenAI API model alias.")
     p_srv.add_argument("--reasoning", choices=("auto", "on", "off"), help="Reasoning mode passed to llama-server.")
+    p_srv.add_argument(
+        "--reasoning-format",
+        choices=("deepseek", "none", "deepseek-legacy"),
+        default="deepseek",
+        help="Reasoning extraction format passed to llama-server (default: deepseek).",
+    )
     p_srv.add_argument("--ubatch", type=int, default=512, help="Physical micro-batch size (default: 512).")
     p_srv.add_argument("--batch", type=int, default=2048, help="Logical batch size (default: 2048).")
     p_srv.add_argument("--parallel", type=int, default=1, help="Number of decoding slots (default: 1).")
@@ -1899,6 +2141,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--json", action="store_true", help="Emit JSON output (for --dry-run / --daemon).")
     p_srv.add_argument("--extra-arg", action="append", default=[], help="Extra flag passed to llama-server (repeatable).")
     p_srv.set_defaults(func=cmd_serve)
+
+    p_har = sub.add_parser("harness", help="Configure open-source CLI/coding agent harnesses for cohercer.")
+    har_sub = p_har.add_subparsers(dest="harness_target", required=True)
+    p_oc = har_sub.add_parser("opencode", help="Configure OpenCode provider 'cohercer' for local NPU+iGPU serving.")
+    p_oc.add_argument("--host", default="127.0.0.1", help="cohercer server host (default: 127.0.0.1).")
+    p_oc.add_argument("--port", type=int, default=8080, help="cohercer server port (default: 8080).")
+    p_oc.add_argument("--ctx", type=int, default=32768, help="Context limit declared for cohercer/qwen3.8-27b (default: 32768).")
+    p_oc.add_argument("--ctx-9b", type=int, default=32768, help="Context limit declared for cohercer/qwen3.5-9b (default: 32768).")
+    p_oc.add_argument("--write", action="store_true", help="Merge into ~/.config/opencode/opencode.jsonc (or --config-path).")
+    p_oc.add_argument(
+        "--set-default",
+        choices=("qwen3.8-27b", "qwen3.5-9b", "cohercer/qwen3.8-27b", "cohercer/qwen3.5-9b"),
+        default=None,
+        help="Optionally set default top-level OpenCode model when writing config.",
+    )
+    p_oc.add_argument("--config-path", default=None, help="Explicit OpenCode config file path override.")
+    p_oc.add_argument("--no-reload", action="store_true", help="Skip calling 'opencode reload' after writing.")
+    p_oc.set_defaults(func=cmd_harness_opencode)
 
     p_st = sub.add_parser("status", help="Inspect running llama-server health, memory usage, and NPU telemetry.")
     p_st.add_argument("--host", default=None, help="Server host (default: tracked state or 127.0.0.1).")

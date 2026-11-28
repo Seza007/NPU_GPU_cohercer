@@ -268,6 +268,7 @@ class CohercerServeDryRunTests(unittest.TestCase):
             self.assertTrue(_has_pair(argv, "-ctv", "q8_0"))
             self.assertTrue(_has_pair(argv, "-ub", "512"))
             self.assertTrue(_has_pair(argv, "-np", "1"))
+            self.assertTrue(_has_pair(argv, "--reasoning-format", "deepseek"))
             self.assertNotIn("--mlock", argv)
 
             self.assertEqual(env["GGML_BACKEND_PATH"], "/repo/ggml-xdna/build/libggml-xdna.so")
@@ -321,6 +322,7 @@ class CohercerServeDryRunTests(unittest.TestCase):
             self.assertTrue(_has_pair(argv, "-ctv", "q8_0"))
             self.assertTrue(_has_pair(argv, "-ub", "512"))
             self.assertTrue(_has_pair(argv, "-np", "1"))
+            self.assertTrue(_has_pair(argv, "--reasoning-format", "deepseek"))
             self.assertNotIn("--mlock", argv)
 
             for key in (
@@ -657,6 +659,60 @@ class CohercerInstallDoctorStatusChatTests(unittest.TestCase):
             self.assertIsNone(status["server_meta"])
             self.assertIsNone(status["stats"])
             self.assertEqual(status["url"], f"http://127.0.0.1:{unused_port}")
+
+
+class CohercerHarnessOpenCodeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.coh = _load_cohercer()
+
+    def test_build_opencode_provider_config_and_merge_write(self) -> None:
+        cfg = self.coh.build_opencode_provider_config(
+            host="127.0.0.1",
+            port=8080,
+            ctx_27b=32768,
+            ctx_9b=65536,
+            output_limit=8192,
+        )
+        self.assertEqual(cfg["npm"], "@ai-sdk/openai-compatible")
+        self.assertEqual(cfg["options"]["baseURL"], "http://127.0.0.1:8080/v1")
+        self.assertEqual(cfg["options"]["timeout"], False)
+        self.assertEqual(cfg["options"]["headerTimeout"], False)
+        self.assertEqual(cfg["models"]["qwen3.8-27b"]["limit"], {"context": 32768, "output": 8192})
+        self.assertEqual(cfg["models"]["qwen3.5-9b"]["limit"], {"context": 65536, "output": 8192})
+        self.assertEqual(cfg["models"]["qwen3.8-27b"]["interleaved"], {"field": "reasoning_content"})
+
+        with tempfile.TemporaryDirectory(prefix="cohercer_oc_") as td:
+            oc_file = Path(td) / "opencode.jsonc"
+            oc_file.write_text(
+                '{\n'
+                '  // existing user comment\n'
+                '  "$schema": "https://opencode.ai/config.json",\n'
+                '  "provider": {\n'
+                '    "other": {"name": "Keep Me",},\n'
+                '  },\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            written = self.coh.write_opencode_config(
+                oc_file,
+                cfg,
+                set_default_model="qwen3.8-27b",
+            )
+            self.assertEqual(written, oc_file)
+            merged = json.loads(oc_file.read_text(encoding="utf-8"))
+            self.assertIn("other", merged["provider"])
+            self.assertEqual(merged["provider"]["cohercer"]["options"]["baseURL"], "http://127.0.0.1:8080/v1")
+            self.assertEqual(merged["model"], "cohercer/qwen3.8-27b")
+
+    def test_harness_opencode_cli_dry_stdout(self) -> None:
+        proc = _run_cli_subprocess(["harness", "opencode", "--ctx", "32768"])
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn('"cohercer"', proc.stdout)
+        self.assertIn('"qwen3.8-27b"', proc.stdout)
+        self.assertIn('"@ai-sdk/openai-compatible"', proc.stdout)
+        self.assertIn("http://127.0.0.1:8080/v1", proc.stdout)
+        self.assertIn("opencode -m cohercer/qwen3.8-27b", proc.stdout)
 
 
 if __name__ == "__main__":

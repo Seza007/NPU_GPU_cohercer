@@ -46,6 +46,18 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
+### Open-Source Agent Harness (OpenCode)
+
+Wire [OpenCode](https://opencode.ai/) directly to your local XDNA 2 NPU + Vulkan iGPU server (with `reasoning_content` extraction via `--reasoning-format deepseek`):
+
+```bash
+# Preview or merge provider config into ~/.config/opencode/opencode.jsonc
+./cohercer harness opencode --ctx 32768 --write
+
+# Launch OpenCode against Qwen 3.8 27B or Qwen 3.5 9B
+opencode -m cohercer/qwen3.8-27b
+```
+
 ## Verified Live Silicon Benchmarks
 
 Measured on **AMD Ryzen AI 7 350** (8-core Zen 5, Radeon 860M RDNA 3.5, XDNA 2 Krackan 1 NPU, 24 GB UMA / `11.38 GiB` GTT, Linux `7.2.14`, XRT `2.21.75`, unmodified `llama.cpp b1-ece963f`):

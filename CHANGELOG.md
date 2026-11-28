@@ -2,6 +2,13 @@
 
 All notable changes to `NPU_GPU_cohercer` and `ggml-xdna` are documented in this file.
 
+## [1.0.2] - 2026-11-28
+
+### Added
+- **`./cohercer harness opencode` integration**: emits or merges a `cohercer` OpenAI-compatible provider block (`cohercer/qwen3.8-27b`, `cohercer/qwen3.5-9b`, `interleaved.field = "reasoning_content"`, unlimited stream timeouts) into `~/.config/opencode/opencode.jsonc` (`--write`) and reloads the OpenCode daemon.
+- **`--reasoning-format deepseek`** (default on `./cohercer serve`, configurable via `--reasoning-format deepseek|none|deepseek-legacy`) so `llama-server` separates `<think>` blocks into `message.reasoning_content` for OpenCode and OpenAI clients.
+- **Swap-aware preflight hint**: `check_serve_memory_preflight` reports `SwapFree` in the OOM guard message when substantial swap headroom (`>= 4 GiB`) is available for `--force` overrides.
+
 ## [1.0.1] - 2026-11-28
 
 ### Added
