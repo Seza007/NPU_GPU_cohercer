@@ -19,7 +19,11 @@ On unified-memory APUs, offloading large models across Vulkan iGPU + CPU host bu
 ./cohercer ctx-budget --model /path/to/model.gguf --ngl 36
 
 # 4. Serve OpenAI-compatible API + Web UI on http://127.0.0.1:8080
-./cohercer serve --preset 27b --daemon
+# Default (--preset auto): selects 27b @ 16K when >= 18 GiB RAM is free, else 9b @ 32K alongside desktop apps
+./cohercer serve --daemon
+# Or explicitly pick a preset (use 9b with browsers/IDEs open; 27b needs >= 18 GiB free RAM; --force overrides preflight)
+./cohercer serve --preset 9b --daemon
+# ./cohercer serve --preset 27b --daemon
 ./cohercer status
 
 # 5. Chat via terminal REPL or single-shot prompt (or open http://127.0.0.1:8080 in a browser)
@@ -78,7 +82,7 @@ It parses only the GGUF v2/v3 metadata header (never loading tensor weights), ev
 | [`plans/01_local_admin_agent/`](./plans/01_local_admin_agent/) | Plan 1: Local Admin Agent stack & test suite |
 | [`plans/02_hybrid_gui_council/`](./plans/02_hybrid_gui_council/) | Plan 2: Hybrid GUI & dual-accelerator runtime experiments |
 | [`run_tests.sh`](./run_tests.sh) | Top-level test runner across all workspace suites |
-| [`CHANGELOG.md`](./CHANGELOG.md) | Release history (`v1.0.0`) |
+| [`CHANGELOG.md`](./CHANGELOG.md) | Release history (`v1.0.1`) |
 | [`LICENSE`](./LICENSE) | MIT License |
 
 ## Running Tests

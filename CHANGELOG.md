@@ -2,6 +2,13 @@
 
 All notable changes to `NPU_GPU_cohercer` and `ggml-xdna` are documented in this file.
 
+## [1.0.1] - 2026-11-28
+
+### Added
+- **Live `/proc/meminfo` `MemAvailable` OOM preflight guard & GTT ceiling check** in `./cohercer serve` (`check_serve_memory_preflight`): verifies estimated UMA against live `MemAvailable - 768 MiB` and GPU GTT against `gtt_total - 512 MiB` before mutating `state_dir` or spawning `llama-server`, preventing Linux global OOM kills when active desktop/browser/IDE processes occupy RAM. Pass `--force` to override.
+- **`--preset auto` smart selection** (now the default for `./cohercer serve` when neither `--preset` nor `--model` is provided): selects `27b` when `>= 18 GiB` RAM is free (`MemAvailable`), or safely falls back to `9b` @ `32K` context alongside active desktop applications.
+- **Live `MemAvailable` (`avail=...`) visibility in `ctx-budget`**: reports live `mem_available_bytes` in `budget["host"]` and `Host Limits`, plus a live desktop headroom note when active RAM is tighter than clean-boot UMA capacity.
+
 ## [1.0.0] - 2026-11-28
 
 ### Added

@@ -34,7 +34,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-COHERCER_VERSION = "1.0.0"
+COHERCER_VERSION = "1.0.1"
 
 PRESETS: dict[str, dict[str, Any]] = {
     "27b": {
@@ -251,11 +251,52 @@ def _match_preset_from_filename(model_path: Path) -> dict[str, Any] | None:
     return None
 
 
+def _find_preset_gguf(preset: dict[str, Any], models_dirs: list[Path]) -> Path | None:
+    """Return the first matching GGUF path for a built-in preset across models_dirs."""
+    preferred = preset["preferred_filename"]
+    for d in models_dirs:
+        cand = d / preferred
+        if cand.is_file():
+            return cand
+
+    for d in models_dirs:
+        if not d.is_dir():
+            continue
+        for pat in preset["globs"]:
+            matches = sorted(m for m in d.glob(pat) if m.is_file())
+            if matches:
+                return matches[0]
+    return None
+
+
+def select_auto_preset(mem_available_bytes: int | None, models_dirs: list[Path]) -> str:
+    """Select '27b' or '9b' preset based on live MemAvailable and discovered GGUF models."""
+    has_27b = _find_preset_gguf(PRESETS["27b"], models_dirs) is not None
+    has_9b = _find_preset_gguf(PRESETS["9b"], models_dirs) is not None
+
+    if mem_available_bytes is not None and mem_available_bytes >= 18 * _GIB and has_27b:
+        return "27b"
+    if (mem_available_bytes is None or mem_available_bytes >= 8 * _GIB) and has_9b:
+        return "9b"
+
+    searched = ", ".join(str(d) for d in models_dirs) if models_dirs else "<none>"
+    found_parts = [
+        f"27b={'found' if has_27b else 'missing'} (needs >= 18.00 GiB free)",
+        f"9b={'found' if has_9b else 'missing'} (needs >= 8.00 GiB free)",
+    ]
+    raise CohercerError(
+        f"Cannot auto-select preset with live MemAvailable={_fmt_gib(mem_available_bytes)}: "
+        f"{', '.join(found_parts)}; searched: {searched}. "
+        f"Close heavy applications, pass --preset <27b|9b> --force, or pass --model <path>."
+    )
+
+
 def resolve_model_and_preset(
     model_arg: str | None = None,
     preset_arg: str | None = None,
     models_dirs: list[Path] | None = None,
     allow_missing_explicit: bool = False,
+    mem_available_bytes: int | None = None,
 ) -> tuple[Path, dict[str, Any] | None]:
     """Resolve a GGUF path and optional preset dictionary from --model and/or --preset."""
     dirs = models_dirs if models_dirs is not None else discover_models_dirs()
@@ -263,9 +304,20 @@ def resolve_model_and_preset(
     chosen_preset: dict[str, Any] | None = None
     if preset_arg:
         key = preset_arg.strip().lower()
-        if key not in PRESETS:
-            raise CohercerError(f"Unknown preset {preset_arg!r} (expected one of: {', '.join(PRESETS)})")
-        chosen_preset = PRESETS[key]
+        if key == "auto":
+            if not model_arg:
+                eff_mem = (
+                    mem_available_bytes
+                    if mem_available_bytes is not None
+                    else read_proc_meminfo().get("MemAvailable")
+                )
+                chosen_preset = PRESETS[select_auto_preset(eff_mem, dirs)]
+        elif key not in PRESETS:
+            raise CohercerError(
+                f"Unknown preset {preset_arg!r} (expected one of: auto, {', '.join(PRESETS)})"
+            )
+        else:
+            chosen_preset = PRESETS[key]
 
     if model_arg:
         key = model_arg.strip().lower()
@@ -289,22 +341,13 @@ def resolve_model_and_preset(
         return p, chosen_preset
 
     if chosen_preset is None:
-        raise CohercerError("Specify --preset <27b|9b> or --model <path-to-gguf>")
+        raise CohercerError("Specify --preset <auto|27b|9b> or --model <path-to-gguf>")
+
+    found = _find_preset_gguf(chosen_preset, dirs)
+    if found is not None:
+        return found, chosen_preset
 
     preferred = chosen_preset["preferred_filename"]
-    for d in dirs:
-        cand = d / preferred
-        if cand.is_file():
-            return cand, chosen_preset
-
-    for d in dirs:
-        if not d.is_dir():
-            continue
-        for pat in chosen_preset["globs"]:
-            matches = sorted(m for m in d.glob(pat) if m.is_file())
-            if matches:
-                return matches[0], chosen_preset
-
     searched = ", ".join(str(d) for d in dirs)
     raise CohercerError(
         f"Preset {chosen_preset['name']!r} GGUF not found (looked for {preferred} or "
@@ -511,6 +554,7 @@ def compute_ctx_budget(
     mem_total_bytes: int | None = None,
     file_size_bytes: int | None = None,
     tiers: tuple[int, ...] = DEFAULT_CTX_TIERS,
+    mem_available_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Compute exact hybrid DeltaNet+GQA vs dense KV/state memory budgets across context tiers."""
     if "metadata" in gguf_meta and isinstance(gguf_meta["metadata"], dict):
@@ -524,8 +568,12 @@ def compute_ctx_budget(
 
     if gtt_total_bytes is None:
         gtt_total_bytes = read_gpu_memory_info().get("gtt_total_bytes")
-    if mem_total_bytes is None:
-        mem_total_bytes = read_proc_meminfo().get("MemTotal")
+    if mem_total_bytes is None or mem_available_bytes is None:
+        meminfo = read_proc_meminfo()
+        if mem_total_bytes is None:
+            mem_total_bytes = meminfo.get("MemTotal")
+        if mem_available_bytes is None:
+            mem_available_bytes = meminfo.get("MemAvailable")
 
     arch = str(meta.get("general.architecture", "llama"))
     name = str(meta.get("general.name", Path(model_path).stem))
@@ -677,10 +725,76 @@ def compute_ctx_budget(
             "gtt_total_bytes": gtt_total_bytes,
             "gtt_limit_bytes": gtt_limit,
             "mem_total_bytes": mem_total_bytes,
+            "mem_available_bytes": mem_available_bytes,
             "uma_limit_bytes": uma_limit,
         },
         "evaluations": evaluations,
         "recommendations": recommendations,
+    }
+
+
+def check_serve_memory_preflight(
+    model_path: str | Path,
+    ngl: int,
+    ctx: int,
+    kv_type: str,
+    mem_available_bytes: int | None = None,
+    gtt_total_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Verify live MemAvailable and GTT headroom before launching llama-server."""
+    if mem_available_bytes is None:
+        mem_available_bytes = read_proc_meminfo().get("MemAvailable")
+    if gtt_total_bytes is None:
+        gtt_total_bytes = read_gpu_memory_info().get("gtt_total_bytes")
+
+    gguf_meta = parse_gguf_metadata(model_path)
+    budget = compute_ctx_budget(
+        gguf_meta,
+        ngl=ngl,
+        kv_types=(kv_type,),
+        gtt_total_bytes=gtt_total_bytes,
+        tiers=(ctx,),
+        mem_available_bytes=mem_available_bytes,
+    )
+    tiers = budget["evaluations"][kv_type]["tiers"]
+    if not tiers:
+        raise CohercerError(f"Unable to evaluate memory budget for ctx={ctx}, kv_type={kv_type!r}")
+    row = tiers[0]
+    gpu_gtt_bytes = int(row["gpu_gtt_bytes"])
+    uma_total_bytes = int(row["uma_total_bytes"])
+    host_gtt_total = budget["host"]["gtt_total_bytes"]
+
+    gtt_limit = (host_gtt_total - 512 * _MIB) if host_gtt_total is not None else None
+    if gtt_limit is not None and gpu_gtt_bytes > gtt_limit:
+        raise CohercerError(
+            f"Preflight GTT check failed: estimated GPU GTT {_fmt_gib(gpu_gtt_bytes)} exceeds "
+            f"usable GTT limit {_fmt_gib(gtt_limit)} (total {_fmt_gib(host_gtt_total)} - 512 MiB guard). "
+            f"Lower --ngl, lower --ctx, switch KV cache (-ctk/-ctv q4_0), or pass --force to override."
+        )
+
+    uma_safe_limit = (mem_available_bytes - 768 * _MIB) if mem_available_bytes is not None else None
+    if uma_safe_limit is not None and uma_total_bytes > uma_safe_limit:
+        raise CohercerError(
+            f"Preflight OOM check failed: estimated UMA {_fmt_gib(uma_total_bytes)} exceeds "
+            f"safe live MemAvailable headroom {_fmt_gib(uma_safe_limit)} "
+            f"(free RAM {_fmt_gib(mem_available_bytes)} - 768 MiB guard). "
+            f"Proceeding risks Linux OOM-killing active desktop/IDE processes. "
+            f"Try './cohercer serve --preset 9b --ctx 32768', close heavy apps, "
+            f"lower --ctx, or pass --force to override."
+        )
+
+    return {
+        "ok": True,
+        "model_path": str(model_path),
+        "ngl": ngl,
+        "ctx": ctx,
+        "kv_type": kv_type,
+        "gpu_gtt_bytes": gpu_gtt_bytes,
+        "gtt_total_bytes": host_gtt_total,
+        "gtt_limit_bytes": gtt_limit,
+        "uma_total_bytes": uma_total_bytes,
+        "mem_available_bytes": mem_available_bytes,
+        "uma_safe_limit_bytes": uma_safe_limit,
     }
 
 
@@ -1085,7 +1199,8 @@ def cmd_ctx_budget(args: argparse.Namespace) -> int:
         print(f"Attention    : Dense ({m['n_full_attn_layers']} attn layers, kv_heads={m['head_count_kv']})")
     print(
         f"Host Limits  : GTT total={_fmt_gib(h['gtt_total_bytes'])} (usable={_fmt_gib(h['gtt_limit_bytes'])}), "
-        f"UMA total={_fmt_gib(h['mem_total_bytes'])} (usable={_fmt_gib(h['uma_limit_bytes'])})"
+        f"UMA total={_fmt_gib(h['mem_total_bytes'])} (usable={_fmt_gib(h['uma_limit_bytes'])}, "
+        f"avail={_fmt_gib(h['mem_available_bytes'])})"
     )
     print(
         f"Base GPU GTT : weights={_fmt_gib(off['gpu_weights_bytes'])} + "
@@ -1111,6 +1226,28 @@ def cmd_ctx_budget(args: argparse.Namespace) -> int:
         f"q8_0={rec8['safe_ctx']} (tight up to {rec8['usable_ctx']}), "
         f"q4_0={rec4['safe_ctx']} (tight up to {rec4['usable_ctx']})"
     )
+    mem_avail = h.get("mem_available_bytes")
+    if mem_avail is not None:
+        safe_tight_umas = [
+            row["uma_total_bytes"]
+            for ev in budget["evaluations"].values()
+            for row in ev["tiers"]
+            if row["status"] in ("SAFE", "TIGHT")
+        ]
+        min_uma = min(safe_tight_umas) if safe_tight_umas else None
+        max_uma = max(safe_tight_umas) if safe_tight_umas else None
+        if min_uma is not None and mem_avail - 768 * _MIB < min_uma:
+            print(
+                f"Note: Live desktop RAM leaves {_fmt_gib(mem_avail)} free vs "
+                f"{_fmt_gib(h['uma_limit_bytes'])} clean-boot UMA capacity "
+                f"(tighter than {_fmt_gib(min_uma)} minimum SAFE tier); use '--preset 9b' or close heavy apps."
+            )
+        elif max_uma is not None and mem_avail - 768 * _MIB < max_uma:
+            print(
+                f"Note: Live desktop RAM leaves {_fmt_gib(mem_avail)} free vs "
+                f"{_fmt_gib(h['uma_limit_bytes'])} clean-boot UMA capacity "
+                f"(high-context tiers above {_fmt_gib(mem_avail - 768 * _MIB)} may require closing heavy apps)."
+            )
     return 0
 
 
@@ -1247,12 +1384,40 @@ def cmd_serve(args: argparse.Namespace) -> int:
     state_dir = get_state_dir()
     models_dirs = discover_models_dirs(repo_root=repo_root)
 
-    model_path, preset = resolve_model_and_preset(
-        model_arg=args.model,
-        preset_arg=args.preset,
-        models_dirs=models_dirs,
-        allow_missing_explicit=bool(args.dry_run),
-    )
+    eff_preset_arg = args.preset if args.preset is not None else ("auto" if args.model is None else None)
+    try:
+        model_path, preset = resolve_model_and_preset(
+            model_arg=args.model,
+            preset_arg=eff_preset_arg,
+            models_dirs=models_dirs,
+            allow_missing_explicit=bool(args.dry_run),
+        )
+    except CohercerError:
+        if args.dry_run and eff_preset_arg == "auto" and args.model is None:
+            # Keep --dry-run completely non-blocking on live RAM even when MemAvailable < 8 GiB.
+            fallback_preset = select_auto_preset(None, models_dirs)
+            model_path, preset = resolve_model_and_preset(
+                model_arg=None,
+                preset_arg=fallback_preset,
+                models_dirs=models_dirs,
+                allow_missing_explicit=True,
+            )
+        else:
+            raise
+
+    ngl = args.ngl if args.ngl is not None else (int(preset["ngl"]) if preset else 32)
+    ctx = args.ctx if args.ctx is not None else (int(preset["ctx"]) if preset else 16384)
+    kv_type = args.kv_type if args.kv_type is not None else (str(preset["kv_type"]) if preset else "q8_0")
+    profile = args.profile if args.profile is not None else (str(preset["profile"]) if preset else "auto")
+    alias = args.alias if args.alias is not None else (str(preset["alias"]) if preset else model_path.stem)
+
+    if not args.dry_run and not args.force:
+        check_serve_memory_preflight(
+            model_path=model_path,
+            ngl=ngl,
+            ctx=ctx,
+            kv_type=kv_type,
+        )
 
     backend_so = discover_backend_so(repo_root=repo_root)
     if not backend_so.is_file() and not args.dry_run:
@@ -1264,12 +1429,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
             llama_server = Path("llama-server")
         else:
             raise CohercerError("llama-server binary not found; set LLAMA_CPP_DIR or add llama-server to PATH.")
-
-    ngl = args.ngl if args.ngl is not None else (int(preset["ngl"]) if preset else 32)
-    ctx = args.ctx if args.ctx is not None else (int(preset["ctx"]) if preset else 16384)
-    kv_type = args.kv_type if args.kv_type is not None else (str(preset["kv_type"]) if preset else "q8_0")
-    profile = args.profile if args.profile is not None else (str(preset["profile"]) if preset else "auto")
-    alias = args.alias if args.alias is not None else (str(preset["alias"]) if preset else model_path.stem)
 
     plan = build_serve_command(
         llama_server=llama_server,
@@ -1719,7 +1878,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx.set_defaults(func=cmd_ctx_budget)
 
     p_srv = sub.add_parser("serve", help="Launch unmodified llama-server with Vulkan0 + XDNA0 Mode 2a NPU offload.")
-    p_srv.add_argument("--preset", choices=tuple(PRESETS), help="Built-in model preset (27b, 9b).")
+    p_srv.add_argument("--preset", choices=("auto", *PRESETS), help="Built-in model preset (auto, 27b, 9b; default: auto when --model is omitted).")
     p_srv.add_argument("--model", help="Explicit path to GGUF model file.")
     p_srv.add_argument("--profile", help="GGML_XDNA_PROFILE override (default: preset profile or auto).")
     p_srv.add_argument("--ngl", type=int, help="GPU offload layers.")
@@ -1735,6 +1894,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--no-webui", action="store_true", help="Disable llama-server Web UI.")
     p_srv.add_argument("--daemon", action="store_true", help="Run in background and wait for /health readiness.")
     p_srv.add_argument("--startup-timeout", type=int, default=180, help="Daemon health wait timeout in seconds.")
+    p_srv.add_argument("--force", action="store_true", default=False, help="Override live MemAvailable and GTT OOM preflight checks.")
     p_srv.add_argument("--dry-run", action="store_true", help="Print resolved env and command without launching.")
     p_srv.add_argument("--json", action="store_true", help="Emit JSON output (for --dry-run / --daemon).")
     p_srv.add_argument("--extra-arg", action="append", default=[], help="Extra flag passed to llama-server (repeatable).")

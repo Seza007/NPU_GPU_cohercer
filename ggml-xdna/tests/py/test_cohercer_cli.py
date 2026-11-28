@@ -341,6 +341,204 @@ class CohercerServeDryRunTests(unittest.TestCase):
             self.assertFalse((state_dir / "server.pid").exists())
             self.assertFalse((state_dir / "server.json").exists())
 
+    def test_serve_force_flag_and_auto_preset_dry_run(self) -> None:
+        parser = self.coh.build_parser()
+        self.assertFalse(parser.parse_args(["serve"]).force)
+        self.assertTrue(parser.parse_args(["serve", "--force"]).force)
+
+        with tempfile.TemporaryDirectory(prefix="cohercer_auto_") as td:
+            root = Path(td)
+            models_dir = root / "models"
+            models_dir.mkdir()
+            (models_dir / "Huihui-Qwen3.8-27B-abliterated-Q4_K.gguf").write_bytes(b"GGUF")
+            (models_dir / "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf").write_bytes(b"GGUF")
+            state_dir = root / "state_auto_never_created"
+
+            proc = _run_cli_subprocess(
+                ["serve", "--preset", "auto", "--dry-run", "--json"],
+                env_overrides={
+                    "COHERCER_MODELS_DIR": str(models_dir),
+                    "COHERCER_STATE_DIR": str(state_dir),
+                },
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["schema"], "cohercer/serve-plan/v1")
+            self.assertTrue(payload["dry_run"])
+            self.assertIn(payload["preset"], ("9b", "27b"))
+            self.assertFalse(state_dir.exists())
+
+    def test_select_auto_preset_thresholds(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_preset_sel_") as td:
+            mdir = Path(td)
+            (mdir / "Huihui-Qwen3.8-27B-abliterated-Q4_K.gguf").write_bytes(b"GGUF")
+            (mdir / "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf").write_bytes(b"GGUF")
+
+            self.assertEqual(self.coh.select_auto_preset(20 * GIB, [mdir]), "27b")
+            self.assertEqual(self.coh.select_auto_preset(int(14.5 * GIB), [mdir]), "9b")
+            with self.assertRaises(self.coh.CohercerError):
+                self.coh.select_auto_preset(4 * GIB, [mdir])
+
+    def test_check_serve_memory_preflight_oom_and_gtt_guards(self) -> None:
+        meta_27b: list[tuple[str, object]] = [
+            ("general.architecture", "qwen35"),
+            ("general.name", "Synthetic-27B"),
+            ("qwen35.context_length", 262144),
+            ("qwen35.block_count", 64),
+            ("qwen35.embedding_length", 5120),
+            ("qwen35.attention.head_count", 24),
+            ("qwen35.attention.head_count_kv", 4),
+            ("qwen35.attention.key_length", 256),
+            ("qwen35.attention.value_length", 256),
+            ("qwen35.full_attention_interval", 4),
+            ("qwen35.ssm.state_size", 128),
+            ("qwen35.ssm.inner_size", 6144),
+            ("qwen35.ssm.conv_kernel", 4),
+            ("qwen35.ssm.group_count", 16),
+            ("qwen35.ssm.time_step_rank", 48),
+        ]
+        meta_9b: list[tuple[str, object]] = [
+            ("general.architecture", "qwen35"),
+            ("general.name", "Synthetic-9B"),
+            ("qwen35.context_length", 262144),
+            ("qwen35.block_count", 32),
+            ("qwen35.embedding_length", 4096),
+            ("qwen35.attention.head_count", 16),
+            ("qwen35.attention.head_count_kv", 4),
+            ("qwen35.attention.key_length", 256),
+            ("qwen35.attention.value_length", 256),
+            ("qwen35.full_attention_interval", 4),
+            ("qwen35.ssm.state_size", 128),
+            ("qwen35.ssm.inner_size", 4096),
+            ("qwen35.ssm.conv_kernel", 4),
+            ("qwen35.ssm.group_count", 16),
+            ("qwen35.ssm.time_step_rank", 32),
+        ]
+        with tempfile.TemporaryDirectory(prefix="cohercer_preflight_") as td:
+            root = Path(td)
+            path_27b = root / "synthetic-27b.gguf"
+            path_27b.write_bytes(_build_gguf_v3_bytes(meta_27b, n_tensors=1))
+            os.truncate(path_27b, int(15.66 * GIB))
+
+            path_9b = root / "synthetic-9b.gguf"
+            path_9b.write_bytes(_build_gguf_v3_bytes(meta_9b, n_tensors=1))
+            os.truncate(path_9b, int(5.24 * GIB))
+
+            # 27B @ 14.5 GiB MemAvailable -> blocked by live MemAvailable guard
+            with self.assertRaises(self.coh.CohercerError) as ctx_oom:
+                self.coh.check_serve_memory_preflight(
+                    path_27b,
+                    ngl=36,
+                    ctx=16384,
+                    kv_type="q8_0",
+                    mem_available_bytes=int(14.5 * GIB),
+                    gtt_total_bytes=int(11.38 * GIB),
+                )
+            self.assertIn("MemAvailable", str(ctx_oom.exception))
+            self.assertIn("--force", str(ctx_oom.exception))
+
+            # 9B @ 32K ctx and 14.5 GiB MemAvailable -> passes cleanly
+            res_9b = self.coh.check_serve_memory_preflight(
+                path_9b,
+                ngl=16,
+                ctx=32768,
+                kv_type="q8_0",
+                mem_available_bytes=int(14.5 * GIB),
+                gtt_total_bytes=int(11.38 * GIB),
+            )
+            self.assertTrue(res_9b["ok"])
+            self.assertEqual(res_9b["mem_available_bytes"], int(14.5 * GIB))
+
+            # GTT overflow check when gpu_gtt_bytes > gtt_total - 512 MiB
+            with self.assertRaises(self.coh.CohercerError) as ctx_gtt:
+                self.coh.check_serve_memory_preflight(
+                    path_27b,
+                    ngl=64,
+                    ctx=16384,
+                    kv_type="q8_0",
+                    mem_available_bytes=24 * GIB,
+                    gtt_total_bytes=int(11.38 * GIB),
+                )
+            self.assertIn("GTT", str(ctx_gtt.exception))
+            self.assertIn("--force", str(ctx_gtt.exception))
+
+    def test_cmd_serve_oom_preflight_blocks_before_state_dir(self) -> None:
+        meta_27b: list[tuple[str, object]] = [
+            ("general.architecture", "qwen35"),
+            ("general.name", "Synthetic-27B"),
+            ("qwen35.context_length", 262144),
+            ("qwen35.block_count", 64),
+            ("qwen35.embedding_length", 5120),
+            ("qwen35.attention.head_count", 24),
+            ("qwen35.attention.head_count_kv", 4),
+            ("qwen35.attention.key_length", 256),
+            ("qwen35.attention.value_length", 256),
+            ("qwen35.full_attention_interval", 4),
+        ]
+        with tempfile.TemporaryDirectory(prefix="cohercer_srv_oom_") as td:
+            root = Path(td)
+            path_27b = root / "Huihui-Qwen3.8-27B-abliterated-Q4_K.gguf"
+            path_27b.write_bytes(_build_gguf_v3_bytes(meta_27b))
+            os.truncate(path_27b, int(15.66 * GIB))
+            state_dir = root / "state_blocked"
+
+            err_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"COHERCER_STATE_DIR": str(state_dir)}),
+                mock.patch.object(
+                    self.coh,
+                    "read_proc_meminfo",
+                    return_value={"MemTotal": 24 * GIB, "MemAvailable": int(14.5 * GIB)},
+                ),
+                mock.patch.object(
+                    self.coh,
+                    "read_gpu_memory_info",
+                    return_value={"gtt_total_bytes": int(11.38 * GIB)},
+                ),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = self.coh.main(["serve", "--model", str(path_27b), "--ngl", "36", "--ctx", "16384"])
+            self.assertEqual(rc, 1)
+            self.assertIn("Preflight OOM check failed", err_buf.getvalue())
+            self.assertFalse(state_dir.exists())
+
+    def test_ctx_budget_reports_live_mem_available(self) -> None:
+        meta_27b: list[tuple[str, object]] = [
+            ("general.architecture", "qwen35"),
+            ("general.name", "Synthetic-27B"),
+            ("qwen35.context_length", 65536),
+            ("qwen35.block_count", 64),
+            ("qwen35.attention.head_count", 24),
+            ("qwen35.attention.head_count_kv", 4),
+            ("qwen35.attention.key_length", 256),
+            ("qwen35.attention.value_length", 256),
+            ("qwen35.full_attention_interval", 4),
+        ]
+        with tempfile.TemporaryDirectory(prefix="cohercer_ctx_avail_") as td:
+            gguf_path = Path(td) / "synthetic-27b.gguf"
+            gguf_path.write_bytes(_build_gguf_v3_bytes(meta_27b))
+            os.truncate(gguf_path, int(15.66 * GIB))
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    self.coh,
+                    "read_proc_meminfo",
+                    return_value={"MemTotal": 24 * GIB, "MemAvailable": int(14.5 * GIB)},
+                ),
+                mock.patch.object(
+                    self.coh,
+                    "read_gpu_memory_info",
+                    return_value={"gtt_total_bytes": int(11.38 * GIB)},
+                ),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = self.coh.main(["ctx-budget", "--model", str(gguf_path), "--ngl", "36"])
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("avail=14.50 GiB", out)
+            self.assertIn("Live desktop RAM leaves 14.50 GiB free", out)
+
 
 class CohercerInstallDoctorStatusChatTests(unittest.TestCase):
     @classmethod
