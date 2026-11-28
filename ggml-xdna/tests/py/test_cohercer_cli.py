@@ -1,0 +1,465 @@
+"""Unit tests for the portable ./cohercer CLI and ggml-xdna/scripts/cohercer.py.
+
+Covers:
+  * Pure-Python GGUF v3 header parser (`parse_gguf_metadata`) and hybrid vs.
+    dense context budget math (`compute_ctx_budget`).
+  * `serve --dry-run` via `build_serve_command()` and `./cohercer` subprocess:
+    `-dev Vulkan0`, `-fa on`, `-ctk q8_0`, `-ctv q8_0`, `-ub 512`, `-np 1`,
+    absence of `--mlock`, `GGML_BACKEND_PATH` + `GGML_XDNA_*` env, and
+    non-creation of `state_dir` or PID files.
+  * `install --dry-run` exit code 0 and `cmake`/`ctest` step generation without
+    mutating disk.
+  * `doctor --json` schema (`cohercer/doctor/v1`) and expected keys.
+  * `chat` payload builder (`build_chat_payload` with `--no-think`, system +
+    user turn ordering) and `status --json` against an empty temporary
+    `COHERCER_STATE_DIR`.
+
+Stdlib-only, lightweight, and clean under `-W error::ResourceWarning` and
+`ulimit -v 256000`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+PY_DIR = Path(__file__).resolve().parent
+GGML_XDNA_ROOT = PY_DIR.parents[1]
+REPO_ROOT = GGML_XDNA_ROOT.parent
+COHERCER_WRAPPER = REPO_ROOT / "cohercer"
+COHERCER_SCRIPT = GGML_XDNA_ROOT / "scripts" / "cohercer.py"
+
+MIB = 1024 * 1024
+GIB = 1024 * 1024 * 1024
+
+
+def _load_cohercer():
+    name = "cohercer_cli"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, COHERCER_SCRIPT)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {COHERCER_SCRIPT}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _gguf_str(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def _build_gguf_v3_bytes(
+    metadata: list[tuple[str, object]],
+    n_tensors: int = 0,
+) -> bytes:
+    """Serialize a minimal valid GGUF v3 header with typed metadata."""
+    out = bytearray(b"GGUF")
+    out += struct.pack("<IQQ", 3, n_tensors, len(metadata))
+    for key, val in metadata:
+        out += _gguf_str(key)
+        if isinstance(val, str):
+            out += struct.pack("<I", 8) + _gguf_str(val)
+        elif isinstance(val, bool):
+            out += struct.pack("<I", 7) + struct.pack("<?", val)
+        elif isinstance(val, int):
+            out += struct.pack("<I", 4) + struct.pack("<I", val & 0xFFFFFFFF)
+        elif isinstance(val, float):
+            out += struct.pack("<I", 6) + struct.pack("<f", val)
+        elif isinstance(val, list):
+            # String array (type 9, elem_type 8)
+            out += struct.pack("<IIQ", 9, 8, len(val))
+            for item in val:
+                out += _gguf_str(str(item))
+        else:
+            raise TypeError(f"Unsupported synthetic GGUF metadata type: {type(val)!r}")
+    return bytes(out)
+
+
+def _get_unused_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _run_cli_subprocess(
+    args: list[str],
+    env_overrides: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    if env_overrides:
+        env.update(env_overrides)
+    return subprocess.run(
+        [str(COHERCER_WRAPPER), *args],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+
+def _has_pair(argv: list[str], flag: str, value: str) -> bool:
+    for idx in range(len(argv) - 1):
+        if argv[idx] == flag and argv[idx + 1] == value:
+            return True
+    return False
+
+
+class CohercerGgufAndBudgetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.coh = _load_cohercer()
+
+    def test_hybrid_qwen35_38_gguf_parse_and_ctx_budget(self) -> None:
+        metadata: list[tuple[str, object]] = [
+            ("general.architecture", "qwen35"),
+            ("general.name", "Synthetic-Qwen3.8-27B"),
+            ("qwen35.context_length", 262144),
+            ("qwen35.block_count", 64),
+            ("qwen35.embedding_length", 5120),
+            ("qwen35.attention.head_count", 24),
+            ("qwen35.attention.head_count_kv", 4),
+            ("qwen35.attention.key_length", 256),
+            ("qwen35.attention.value_length", 256),
+            ("qwen35.full_attention_interval", 4),
+            ("qwen35.ssm.state_size", 128),
+            ("qwen35.ssm.inner_size", 6144),
+            ("qwen35.ssm.conv_kernel", 4),
+            ("qwen35.ssm.group_count", 16),
+            ("qwen35.ssm.time_step_rank", 48),
+            # Large tokenizer array should be cleanly skipped by header parser.
+            ("tokenizer.ggml.tokens", [f"tok_{i}" for i in range(128)]),
+        ]
+        with tempfile.TemporaryDirectory(prefix="cohercer_hybrid_") as td:
+            gguf_path = Path(td) / "synthetic-qwen38-27b.gguf"
+            gguf_path.write_bytes(_build_gguf_v3_bytes(metadata, n_tensors=12))
+
+            parsed = self.coh.parse_gguf_metadata(gguf_path)
+            self.assertEqual(parsed["version"], 3)
+            self.assertEqual(parsed["n_tensors"], 12)
+            self.assertEqual(parsed["n_kv"], len(metadata))
+            self.assertNotIn("tokenizer.ggml.tokens", parsed["metadata"])
+            self.assertEqual(parsed["metadata"]["qwen35.full_attention_interval"], 4)
+
+            budget = self.coh.compute_ctx_budget(
+                parsed,
+                ngl=36,
+                kv_types=("f16", "q8_0", "q4_0"),
+                gtt_total_bytes=16 * GIB,
+                mem_total_bytes=32 * GIB,
+                file_size_bytes=16 * GIB,
+            )
+
+        self.assertEqual(budget["schema"], "cohercer/ctx-budget/v1")
+        model = budget["model"]
+        self.assertTrue(model["is_hybrid_recurrent"])
+        self.assertEqual(model["n_full_attn_layers"], 16)
+        self.assertEqual(model["n_recurrent_layers"], 48)
+
+        fixed_mib = model["fixed_state_total_bytes"] / MIB
+        self.assertGreaterEqual(fixed_mib, 144.0)
+        self.assertLessEqual(fixed_mib, 156.0)
+
+        evals = budget["evaluations"]
+        self.assertAlmostEqual(evals["f16"]["kv_bytes_per_token"] * 1024 / MIB, 64.0, places=6)
+        self.assertAlmostEqual(evals["q8_0"]["kv_bytes_per_token"] * 1024 / MIB, 34.0, places=6)
+        self.assertAlmostEqual(evals["q4_0"]["kv_bytes_per_token"] * 1024 / MIB, 18.0, places=6)
+
+    def test_dense_transformer_gguf_parse_and_ctx_budget(self) -> None:
+        metadata: list[tuple[str, object]] = [
+            ("general.architecture", "llama"),
+            ("general.name", "Synthetic-Dense-8B"),
+            ("llama.context_length", 131072),
+            ("llama.block_count", 32),
+            ("llama.embedding_length", 4096),
+            ("llama.attention.head_count", 32),
+            ("llama.attention.head_count_kv", 8),
+            ("llama.attention.key_length", 128),
+            ("llama.attention.value_length", 128),
+        ]
+        with tempfile.TemporaryDirectory(prefix="cohercer_dense_") as td:
+            gguf_path = Path(td) / "synthetic-dense.gguf"
+            gguf_path.write_bytes(_build_gguf_v3_bytes(metadata, n_tensors=8))
+
+            parsed = self.coh.parse_gguf_metadata(gguf_path)
+            budget = self.coh.compute_ctx_budget(
+                parsed,
+                ngl=32,
+                kv_types=("q8_0", "f16", "q4_0"),
+                gtt_total_bytes=16 * GIB,
+                mem_total_bytes=32 * GIB,
+                file_size_bytes=5 * GIB,
+            )
+
+        model = budget["model"]
+        self.assertFalse(model["is_hybrid_recurrent"])
+        self.assertEqual(model["n_full_attn_layers"], 32)
+        self.assertEqual(model["n_recurrent_layers"], 0)
+        self.assertEqual(model["fixed_state_total_bytes"], 0)
+
+    def test_ctx_budget_cli_json_subcommand(self) -> None:
+        metadata: list[tuple[str, object]] = [
+            ("general.architecture", "llama"),
+            ("general.name", "CLI-Dense"),
+            ("llama.context_length", 32768),
+            ("llama.block_count", 32),
+            ("llama.attention.head_count", 32),
+            ("llama.attention.head_count_kv", 8),
+            ("llama.attention.key_length", 128),
+            ("llama.attention.value_length", 128),
+        ]
+        with tempfile.TemporaryDirectory(prefix="cohercer_ctx_cli_") as td:
+            gguf_path = Path(td) / "cli-dense.gguf"
+            gguf_path.write_bytes(_build_gguf_v3_bytes(metadata))
+            proc = _run_cli_subprocess(["ctx-budget", "--model", str(gguf_path), "--ngl", "32", "--json"])
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["schema"], "cohercer/ctx-budget/v1")
+            self.assertEqual(payload["model"]["n_full_attn_layers"], 32)
+            self.assertEqual(payload["model"]["fixed_state_total_bytes"], 0)
+
+    def test_parse_gguf_rejects_bad_magic(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_bad_gguf_") as td:
+            bad = Path(td) / "bad.gguf"
+            bad.write_bytes(b"BAD!" + b"\x00" * 24)
+            with self.assertRaises(self.coh.GgufMetadataError):
+                self.coh.parse_gguf_metadata(bad)
+
+
+class CohercerServeDryRunTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.coh = _load_cohercer()
+
+    def test_build_serve_command_flags_and_env(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_srv_unit_") as td:
+            state_dir = Path(td) / "state"
+            plan = self.coh.build_serve_command(
+                llama_server="/opt/llama/llama-server",
+                model_path="/models/test-27b.gguf",
+                backend_so="/repo/ggml-xdna/build/libggml-xdna.so",
+                state_dir=state_dir,
+                ngl=36,
+                ctx=16384,
+                kv_type="q8_0",
+                profile="qwen38-27b",
+            )
+            argv = plan["argv"]
+            env = plan["env"]
+
+            self.assertTrue(_has_pair(argv, "-dev", "Vulkan0"))
+            self.assertTrue(_has_pair(argv, "-fa", "on"))
+            self.assertTrue(_has_pair(argv, "-ctk", "q8_0"))
+            self.assertTrue(_has_pair(argv, "-ctv", "q8_0"))
+            self.assertTrue(_has_pair(argv, "-ub", "512"))
+            self.assertTrue(_has_pair(argv, "-np", "1"))
+            self.assertNotIn("--mlock", argv)
+
+            self.assertEqual(env["GGML_BACKEND_PATH"], "/repo/ggml-xdna/build/libggml-xdna.so")
+            self.assertEqual(env["GGML_XDNA_MODE"], "accel")
+            self.assertEqual(env["GGML_XDNA_PROFILE"], "qwen38-27b")
+            self.assertEqual(env["GGML_XDNA_FAST_MATH"], "1")
+            self.assertEqual(env["GGML_XDNA_STATS"], "1")
+            self.assertEqual(env["GGML_XDNA_STATS_OUT"], str(state_dir / "stats.json"))
+            self.assertFalse(state_dir.exists())
+
+            with self.assertRaises(self.coh.CohercerError):
+                self.coh.build_serve_command(
+                    llama_server="llama-server",
+                    model_path="/models/m.gguf",
+                    backend_so="/repo/libggml-xdna.so",
+                    state_dir=state_dir,
+                    ngl=16,
+                    ctx=8192,
+                    extra_args=["--mlock"],
+                )
+
+    def test_serve_dry_run_subprocess_does_not_create_state_dir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_srv_cli_") as td:
+            root = Path(td)
+            model_file = root / "Huihui-Qwen3.8-27B-abliterated-Q4_K.gguf"
+            model_file.write_bytes(b"GGUF")
+            state_dir = root / "state_never_created"
+
+            proc = _run_cli_subprocess(
+                [
+                    "serve",
+                    "--model", str(model_file),
+                    "--ngl", "36",
+                    "--ctx", "16384",
+                    "--kv-type", "q8_0",
+                    "--dry-run",
+                    "--json",
+                ],
+                env_overrides={"COHERCER_STATE_DIR": str(state_dir)},
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["schema"], "cohercer/serve-plan/v1")
+            self.assertTrue(payload["dry_run"])
+
+            argv = payload["argv"]
+            env = payload["env"]
+            self.assertTrue(_has_pair(argv, "-dev", "Vulkan0"))
+            self.assertTrue(_has_pair(argv, "-fa", "on"))
+            self.assertTrue(_has_pair(argv, "-ctk", "q8_0"))
+            self.assertTrue(_has_pair(argv, "-ctv", "q8_0"))
+            self.assertTrue(_has_pair(argv, "-ub", "512"))
+            self.assertTrue(_has_pair(argv, "-np", "1"))
+            self.assertNotIn("--mlock", argv)
+
+            for key in (
+                "GGML_BACKEND_PATH",
+                "GGML_XDNA_MODE",
+                "GGML_XDNA_PROFILE",
+                "GGML_XDNA_FAST_MATH",
+                "GGML_XDNA_STATS",
+                "GGML_XDNA_STATS_OUT",
+            ):
+                self.assertIn(key, env)
+            self.assertEqual(env["GGML_XDNA_MODE"], "accel")
+            self.assertEqual(env["GGML_XDNA_FAST_MATH"], "1")
+            self.assertEqual(env["GGML_XDNA_STATS"], "1")
+            self.assertEqual(env["GGML_XDNA_STATS_OUT"], str(state_dir / "stats.json"))
+
+            self.assertFalse(state_dir.exists())
+            self.assertFalse((state_dir / "server.pid").exists())
+            self.assertFalse((state_dir / "server.json").exists())
+
+
+class CohercerInstallDoctorStatusChatTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.coh = _load_cohercer()
+
+    def test_install_dry_run_emits_cmake_and_ctest_without_mutation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_inst_") as td:
+            fake_build = Path(td) / "build_out"
+            proc = _run_cli_subprocess(
+                ["install", "--dry-run", "--build-dir", str(fake_build)]
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("cmake", proc.stdout)
+            self.assertIn("ctest", proc.stdout)
+            self.assertIn(str(fake_build), proc.stdout)
+            self.assertFalse(fake_build.exists())
+
+    def test_doctor_json_schema_and_keys(self) -> None:
+        proc = _run_cli_subprocess(["doctor", "--json"])
+        self.assertIn(proc.returncode, (0, 1), msg=proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["schema"], "cohercer/doctor/v1")
+        for key in (
+            "ok",
+            "kernel",
+            "npu",
+            "gpu_vulkan",
+            "host_ram",
+            "disk",
+            "binaries",
+            "backend",
+            "cache_dir",
+            "profiles",
+            "models_dirs",
+            "models",
+        ):
+            self.assertIn(key, report)
+        self.assertIn("llama-server", report["binaries"])
+        self.assertIn("accel_device", report["npu"])
+
+    def test_build_chat_payload_no_think_and_turn_ordering(self) -> None:
+        msgs = [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "Hello"},
+        ]
+        payload = self.coh.build_chat_payload(
+            model="qwen3.8-27b",
+            messages=msgs,
+            max_tokens=256,
+            temperature=0.2,
+            no_think=True,
+        )
+        self.assertEqual(payload["model"], "qwen3.8-27b")
+        self.assertEqual(payload["messages"], msgs)
+        self.assertEqual(payload["messages"][0]["role"], "system")
+        self.assertEqual(payload["messages"][1]["role"], "user")
+        self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertFalse(payload["stream"])
+
+        payload_think = self.coh.build_chat_payload(
+            model="qwen3.8-27b",
+            messages=msgs,
+            no_think=False,
+        )
+        self.assertNotIn("chat_template_kwargs", payload_think)
+
+    def test_cmd_chat_single_shot_preserves_messages_and_no_think(self) -> None:
+        captured: dict[str, object] = {}
+
+        def _fake_post(_base_url: str, payload: dict[str, object], timeout: float = 300.0):
+            captured["payload"] = payload
+            return {
+                "choices": [{"message": {"content": "OK"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+            }
+
+        buf = io.StringIO()
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(self.coh, "_post_chat", side_effect=_fake_post),
+            contextlib.redirect_stdout(buf),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            rc = self.coh.main([
+                "chat",
+                "--model", "qwen3.5-9b",
+                "--system", "Sys prompt",
+                "--message", "User prompt",
+                "--no-think",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "OK")
+        sent = captured["payload"]
+        self.assertEqual(
+            sent["messages"],
+            [
+                {"role": "system", "content": "Sys prompt"},
+                {"role": "user", "content": "User prompt"},
+            ],
+        )
+        self.assertEqual(sent["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_status_json_against_empty_state_dir(self) -> None:
+        unused_port = _get_unused_port()
+        with tempfile.TemporaryDirectory(prefix="cohercer_status_") as td:
+            proc = _run_cli_subprocess(
+                ["status", "--port", str(unused_port), "--json"],
+                env_overrides={"COHERCER_STATE_DIR": td},
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            status = json.loads(proc.stdout)
+            self.assertEqual(status["schema"], "cohercer/status/v1")
+            self.assertFalse(status["running"])
+            self.assertIsNone(status["pid"])
+            self.assertIsNone(status["server_meta"])
+            self.assertIsNone(status["stats"])
+            self.assertEqual(status["url"], f"http://127.0.0.1:{unused_port}")
+
+
+if __name__ == "__main__":
+    unittest.main()

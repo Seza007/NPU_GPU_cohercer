@@ -2,6 +2,9 @@
 
 Zero-fork ABI v2 dynamic backend (`libggml-xdna.so`) targeting AMD Ryzen AI 300 ("Krackan 1" / Strix) XDNA 2 NPUs via `amdxdna` (`/dev/accel/accel0`) and XRT `2.21+`.
 
+> [!TIP]
+> For end-to-end model serving, context sizing, and host diagnostics, use the top-level [`../cohercer`](../cohercer) CLI (`./cohercer doctor`, `./cohercer install`, `./cohercer ctx-budget`, `./cohercer serve`, `./cohercer chat`).
+
 ## Build & Test
 
 ```bash
@@ -26,22 +29,25 @@ Export `GGML_BACKEND_PATH` pointing to `libggml-xdna.so`:
 export GGML_BACKEND_PATH="$PWD/build/libggml-xdna.so"
 
 # 1. List devices (default IGPU registration — inert unless selected)
-~/llama.cpp/build/bin/llama-cli --list-devices
+llama-cli --list-devices
 
 # 2. Mode 2a (Primary): Overflow host layers placed in XDNA_Host (0 GTT cost),
-#    prefill (M >= 32) dispatched to XDNA0, decode (M = 1) in-place on Zen 5 CPU
-GGML_XDNA_MODE=accel ~/llama.cpp/build/bin/llama-cli -m model.gguf -ngl 20 -p "Hello"
+#    prefill (M >= 32) dispatched to XDNA0, decode (M = 1) in-place on Zen 5 CPU.
+#    IMPORTANT: Unmodified llama-cli / llama-server require `-dev Vulkan0` so
+#    llama.cpp triggers `ggml_backend_load_all()` and loads libggml-xdna.so!
+GGML_XDNA_MODE=accel GGML_XDNA_PROFILE=qwen38-27b GGML_XDNA_FAST_MATH=1 \
+  llama-server -m model.gguf -dev Vulkan0 -ngl 36 -c 16384 -fa on -ctk q8_0 -ctv q8_0
 
 # 3. Mode 3 / Mode 1: Explicit device selection with Host-Assisted Execution (HAX)
-~/llama.cpp/build/bin/llama-cli -m draft.gguf --device XDNA0 -p "Hello"
-~/llama.cpp/build/bin/llama-speculative -m main.gguf -md draft.gguf -devd XDNA0
+llama-cli -m draft.gguf --device XDNA0 -p "Hello"
+llama-speculative -m main.gguf -md draft.gguf -devd XDNA0
 
 # 4. Run stock llama.cpp backend operator conformance tests
-~/llama.cpp/build/bin/test-backend-ops test -b XDNA0 -o MUL_MAT
-~/llama.cpp/build/bin/test-backend-ops test -b XDNA0 -o MUL_MAT_ID
+test-backend-ops test -b XDNA0 -o MUL_MAT
+test-backend-ops test -b XDNA0 -o MUL_MAT_ID
 ```
 
-## Compiling AIE2P `.xclbin` Artifacts (MLIR-AIE / IRON + Peano)
+## Compiling AIE2P `.xclbin` Artifacts & Model Profiles (MLIR-AIE / IRON + Peano)
 
 ```bash
 # 1. Read-only preflight check (writes nothing to $HOME)
@@ -50,9 +56,16 @@ GGML_XDNA_MODE=accel ~/llama.cpp/build/bin/llama-cli -m model.gguf -ngl 20 -p "H
 # 2. Install isolated IRON + Peano toolchain into ~/.local/share/ggml-xdna/ironenv (requires explicit consent)
 ./scripts/setup_ironenv.sh --install --yes
 
-# 3. Compile Peano microkernels + IRON npu2 dataflow graphs into ~/.cache/ggml-xdna/kernels/
+# 3. Compile base Peano microkernels + IRON npu2 dataflow graphs into ~/.cache/ggml-xdna/kernels/
 ./kernels/compile_kernels.sh
+
+# 4. Compile model-targeted T1 bundles into ~/.cache/ggml-xdna/profiles/<profile>/
+python3 ./scripts/build_model_profile.py --profile qwen38-27b --write-manifest
+# Or inspect and compile exact shapes directly from any local GGUF header:
+python3 ./scripts/build_model_profile.py --gguf /path/to/model.gguf --write-manifest
 ```
+
+Built-in profiles: `qwen38-27b`, `qwen35-9b`, `qwen25-1.5b`, `inkling2-mini`.
 
 ## Environment Variables
 
@@ -60,9 +73,15 @@ GGML_XDNA_MODE=accel ~/llama.cpp/build/bin/llama-cli -m model.gguf -ngl 20 -p "H
 |---|---|---|
 | `GGML_XDNA_DISABLE` | `0` | Return backend score `0` (completely disable plugin) |
 | `GGML_XDNA_MODE` | `igpu` | `igpu` (default, inert unless `--device XDNA0`) or `accel` (Mode 2a host-layer prefill) |
+| `GGML_XDNA_PROFILE` | `auto` | T1 bundle profile: `auto`, `qwen38-27b`, `qwen35-9b`, `qwen25-1.5b`, `inkling2-mini`, or `off` |
+| `GGML_XDNA_PROFILE_DIR` | unset | Extra T1 bundle directory searched before `<cache>/profiles/<profile>/` |
+| `GGML_XDNA_FAST_MATH` | `1` (named profile) / `0` (`auto`) | `1` enables fast-math `q4k`/`bf16`/`f16` T1 bundles (`_fm`) |
+| `GGML_XDNA_STATS` | `0` | `1` logs NPU T1 dispatch, TFLOPS, fallback, and fault summary to `stderr` on exit |
+| `GGML_XDNA_STATS_OUT` | unset | File path to write atomic `ggml-xdna-stats-v1` JSON telemetry on backend free / exit |
+| `GGML_XDNA_ALLOW_T2` | `0` | `1` permits legacy host-generated T2 instruction stream fallback |
 | `GGML_XDNA_MIN_BATCH` | `32` | Minimum token batch `M` routed to NPU (`M < 32` runs on CPU via HAX) |
 | `GGML_XDNA_NPU_DECODE` | `0` | Opt-in `M < 32` NPU dispatch (`1` = power-saving background/draft decode) |
 | `GGML_XDNA_MAX_MEM_MB` | `50% RAM` | Soft memory budget reported for `XDNA_Host` (`AMDXDNA_BO_SHARE`) |
 | `GGML_XDNA_XCLBIN_DIR` | `~/.cache/ggml-xdna/kernels` | Directory searched for compiled `xgemm_<dtype>.xclbin` artifacts |
-| `GGML_XDNA_CACHE_DIR` | `~/.cache/ggml-xdna` | Disk cache directory for compiled/parameterized BD instruction sequences |
+| `GGML_XDNA_CACHE_DIR` | `~/.cache/ggml-xdna` | Disk cache directory for compiled profiles and BD instruction sequences |
 | `GGML_XDNA_LOG_LEVEL` | `2` | `0=none`, `1=error`, `2=warn`, `3=info`, `4=debug` |

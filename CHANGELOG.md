@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to `NPU_GPU_cohercer` and `ggml-xdna` are documented in this file.
+
+## [1.0.0] - 2026-11-28
+
+### Added
+- **Zero-fork `libggml-xdna.so` ABI v2 dynamic backend** targeting unmodified `llama.cpp` (`b1-ece963f`) on AMD Ryzen AI 300 ("Krackan 1" / Strix, XDNA 2 AIE2P NPU + RDNA 3.5 Vulkan iGPU) via `amdxdna` (`/dev/accel/accel0`) and XRT `2.21.75+`.
+- **Mode 2a (`GGML_XDNA_MODE=accel`) hybrid NPU+iGPU execution**: overflow host layers sit in `XDNA_Host` (`AMDXDNA_BO_SHARE`) at zero `amdgpu` GTT cost, prefill batches (`M >= 32`) dispatch to `XDNA0`, and decode (`M = 1`) executes in place on Zen 5 CPU with automatic CPU fault recovery.
+- **T1 IRON profile compiler (`ggml-xdna/scripts/build_model_profile.py`)**: precompiles model-targeted `.xclbin` + `.insts.bin` kernel bundles with named profiles (`qwen38-27b`, `qwen35-9b`, `qwen25-1.5b`, `inkling2-mini`) and GGUF header-only shape auto-discovery.
+- **Native `mlir-aie 1.4.5` v0.1 4-word `OP_BLOCKWRITE` validator** in `xdna-seq` and Peano AIE2P fast-math `q4k` / exact `q5k`/`q6k` kernels with hot-path BO and `xrt::run` reuse.
+- **Portable `./cohercer` CLI launcher (`ggml-xdna/scripts/cohercer.py`)**: stdlib-only Python 3.10+ harness with `doctor`, `install`, `ctx-budget`, `serve` (foreground & `--daemon`, Web UI + OpenAI API), `status`, `stop`, and `chat` (single-shot & interactive REPL).
+- **MIT License** (`LICENSE`), public documentation (`README.md`, `ggml-xdna/README.md`), and end-to-end benchmark/soak evaluation scripts.
+
+### Verified on Live Silicon
+- Hardware: AMD Ryzen AI 7 350 w/ Radeon 860M, 24 GB UMA (`11.38 GiB` GTT), Linux `7.2.14-arch1-1`, XRT `2.21.75`, NPU Firmware `1.1.2.64`.
+- `Huihui-Qwen3.8-27B-abliterated-Q4_K` (`15.66 GiB`, `ngl=36`): `42.18 t/s` prompt (`pp512`), `3.53 t/s` generation (`tg64`), `471` NPU T1 dispatches (`2.37 TFLOPS` wall / `3.21 TFLOPS` kernel), `0` hardware faults — running cleanly where stock Vulkan+CPU crashed with `radv/amdgpu` GTT OOM.
+- `Huihui-Qwen3.5-9B-abliterated.Q4_K_M` (`5.24 GiB`, `ngl=16`) and `Qwen2.5-1.5B-Instruct Q4_K_M`: hybrid NPU+iGPU prefill and multi-turn KV coherence verified with `0` hardware faults.
