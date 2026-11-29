@@ -2,6 +2,22 @@
 
 All notable changes to `NPU_GPU_cohercer` and `ggml-xdna` are documented in this file.
 
+## [1.0.3] - 2026-11-29
+
+### Added
+- **Inkling 2 Mini model mode tuning** in `./cohercer serve --preset inkling`: thread, CPU affinity, ubatch, batch, flash-attention and `--xdna` / `--no-xdna` settings. By default one thread per physical core, derived from sysfs and the allowed CPU set. Any speed gain from pinning is within run-to-run variation (`bench/inkling/TUNING.md`).
+- **Inkling bring-up work**: MoE `--n-cpu-moe` memory preflight (calibration not yet validated), guarded benchmark harness under `bench/inkling/`, and review reports.
+
+### Fixed
+- `-1` expert ids in `MUL_MAT_ID` / `ADD_ID` no longer reach a CPU backend that cannot handle them (out-of-bounds access on stock `llama.cpp`).
+- Gate/execute cache agreement in the XDNA backend.
+
+### Known limitations
+- Inkling 2 Mini records zero NPU dispatches, so the NPU gives it no speedup.
+- Full GPU offload of Inkling does not fit this hardware's GTT limit.
+- The Inkling quality gate (perplexity) has not been run.
+- Ops the XDNA device declines are placed by the scheduler on CPU without the `-1` id handling; only `llama.cpp` trees that handle `-1` produce those ids.
+
 ## [1.0.2] - 2026-11-28
 
 ### Added
