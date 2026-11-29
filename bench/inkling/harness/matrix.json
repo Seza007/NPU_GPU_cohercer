@@ -309,7 +309,61 @@
           "\\[test\\] MUL_MAT_ID two MUL_MAT_ID nodes share weights: fallback counters and CPU parity: PASS",
           "\\[test\\] MUL_MAT_ID token counts, expert counts, -1 ids, ids view, strided activations: CPU parity: PASS",
           "\\[test\\] MUL_MAT_ID src\\[3\\]/src\\[4\\] scale layouts, dtypes, zero shapes, off/auto/accel routing: PASS",
-          "\\[test\\] MUL_MAT_ID neg-ids-stock-cpu: KNOWN-BUG \\(aborts in CPU fallback\\)"
+          "\\[test\\] MUL_MAT_ID ids view over an in-graph producer; stale has no -1, fresh does: PASS",
+          "\\[test\\] MUL_MAT_ID ids view over an in-graph producer; stale has -1, fresh does not: PASS",
+          "\\[test\\] MUL_MAT_ID ids from an in-graph GET_ROWS producer with no dst input: PASS",
+          "\\[test\\] MUL_MAT_ID ADD_ID stale ids and in-graph producer: -1 copies src0, valid keeps its bias row: PASS",
+          "\\[test\\] MUL_MAT_ID ADD_ID leaf ids with \\[-1, n_expert\\] bias: unused slots copy src0: PASS",
+          "\\[test\\] MUL_MAT_ID ADD_ID bias produced in-run: snapshot taken after the producer: PASS",
+          "\\[test\\] MUL_MAT_ID neg-ids: PASS \\(unused -1 slots never reach the CPU; skipped rows zeroed, rest matches reference\\)"
+        ]
+      }
+    },
+    {
+      "id": "W3-expert-route-v3",
+      "item": "W3",
+      "name": "Expert route (v3 / llama.cpp-inkling): HAX + seq validator + MUL_MAT_ID batching, -1 ids CPU parity, src[3..4] aliasing",
+      "binary": "ggml-xdna",
+      "requires_model": false,
+      "timeout_sec": 900,
+      "commands": [
+        {
+          "label": "hax-routing",
+          "argv": [
+            "{XDNA_BUILD_V3}/test_hax_routing"
+          ],
+          "min_mem_available_gib": 3.5
+        },
+        {
+          "label": "seq-validator",
+          "argv": [
+            "{XDNA_BUILD_V3}/test_seq_validator"
+          ]
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "=== \\d+ checks, 0 failure\\(s\\) ===",
+          "RESULT: PASS",
+          "\\[test\\] MUL_MAT_ID supports_op routing: plain accept, ids required, ACCEL M gate: PASS",
+          "\\[test\\] MUL_MAT_ID src\\[3\\] weight scale rejected: PASS",
+          "\\[test\\] MUL_MAT_ID src\\[4\\] activation scale rejected: PASS",
+          "\\[test\\] MUL_MAT_ID graph fallback counters: plain node above/below threshold: PASS",
+          "\\[test\\] MUL_MAT_ID scaled graph \\(src\\[3\\]\\+src\\[4\\]\\): HAX route, parity with CPU: PASS",
+          "\\[test\\] MUL_MAT_ID two MUL_MAT_ID nodes share weights: fallback counters and CPU parity: PASS",
+          "\\[test\\] MUL_MAT_ID token counts, expert counts, -1 ids, ids view, strided activations: CPU parity: PASS",
+          "\\[test\\] MUL_MAT_ID src\\[3\\]/src\\[4\\] scale layouts, dtypes, zero shapes, off/auto/accel routing: PASS",
+          "\\[test\\] MUL_MAT_ID ids view over an in-graph producer; stale has no -1, fresh does: PASS",
+          "\\[test\\] MUL_MAT_ID ids view over an in-graph producer; stale has -1, fresh does not: PASS",
+          "\\[test\\] MUL_MAT_ID ids from an in-graph GET_ROWS producer with no dst input: PASS",
+          "\\[test\\] MUL_MAT_ID ADD_ID stale ids and in-graph producer: -1 copies src0, valid keeps its bias row: PASS",
+          "\\[test\\] MUL_MAT_ID ADD_ID leaf ids with \\[-1, n_expert\\] bias: unused slots copy src0: PASS",
+          "\\[test\\] MUL_MAT_ID ADD_ID bias produced in-run: snapshot taken after the producer: PASS",
+          "\\[test\\] MUL_MAT_ID neg-ids: PASS \\(unused -1 slots never reach the CPU; skipped rows zeroed, rest matches reference\\)"
+        ],
+        "none": [
+          "\\[test\\] MUL_MAT_ID neg-ids-stock-cpu: KNOWN-BUG"
         ]
       }
     },

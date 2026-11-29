@@ -232,18 +232,44 @@ bool recompute_single_node_on_cpu(struct ggml_tensor * dst, ggml_backend_t hax_c
         return false;
     }
     try {
-        struct ggml_tensor * node_ptr = dst;
+#if !defined(GGML_XDNA_CPU_ACCEPTS_NEG_IDS)
+        XdnaCpuIdPatcher patcher;
+        // This is a single node, so every tensor it reads is already final. A node
+        // whose ids cannot be bounded must fail rather than reach the CPU raw.
+        if (!patcher.prepare(dst)) {
+            return false;
+        }
+        struct ggml_tensor * nodes[1] = { patcher.node() };
+#else
+        struct ggml_tensor * nodes[1] = { dst };
+#endif
+
+        // Without an out-of-range id this is the plain single-node CPU recompute;
+        // with one, the CPU sees a substituted row and the skipped rows are zeroed.
         struct ggml_cgraph cgraph = {};
         cgraph.size    = 1;
         cgraph.n_nodes = 1;
-        cgraph.nodes   = &node_ptr;
+        cgraph.nodes   = nodes;
         cgraph.order   = GGML_CGRAPH_EVAL_ORDER_LEFT_TO_RIGHT;
 
         const int32_t saved_flags = dst->flags;
         dst->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        // Restore on every path: graph_compute reaches the CPU backend through C
+        // entry points that may throw, and a leaked COMPUTE flag would make later
+        // graphs treat this tensor as a node to recompute.
+        struct FlagGuard {
+            struct ggml_tensor * t;
+            int32_t              flags;
+            ~FlagGuard() { t->flags = flags; }
+        } guard{ dst, saved_flags };
         const enum ggml_status st = ggml_backend_graph_compute(hax_cpu_backend, &cgraph);
-        dst->flags = saved_flags;
-        return st == GGML_STATUS_SUCCESS;
+        if (st != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+#if !defined(GGML_XDNA_CPU_ACCEPTS_NEG_IDS)
+        patcher.zero_skipped_rows();
+#endif
+        return true;
     } catch (...) {
         return false;
     }
@@ -2886,6 +2912,12 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_id_locked(
         const int32_t n_expert = static_cast<int32_t>(src0->ne[2]);
         const std::vector<XdnaExpertGroup> groups = xdna_group_mul_mat_id(ids, n_expert);
         if (groups.empty()) {
+            // Every (slot, token) was an unused expert: nothing to dispatch, but the
+            // reference contract is still a zeroed destination row per skipped id.
+            // The zeroing helper only covers negative ids, so a slot holding an id
+            // >= n_expert would keep stale memory; zero those rows here as well.
+            xdna_zero_negative_id_rows(dst);
+            xdna_zero_out_of_range_id_rows(dst);
             return XdnaDispatchStatus::OK_NPU;
         }
 
@@ -3056,6 +3088,11 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_id_locked(
                 active_run = xrt::run();
             }
 
+            // The grouping above drops unused (-1) slots, so their destination rows
+            // were never written; the reference CPU zeroes them. Ids >= n_expert are
+            // dropped the same way and must not keep stale memory either.
+            xdna_zero_negative_id_rows(dst);
+            xdna_zero_out_of_range_id_rows(dst);
             return XdnaDispatchStatus::OK_NPU;
         } catch (const std::exception & e) {
             return handle_fault_recovery(dst, hax_cpu_backend, &active_run, current_xclbin, e.what());

@@ -1081,8 +1081,8 @@ void test_apr_chunking_and_staging() {
 // freed. Assertions use deltas, because the counters are process-cumulative.
 //
 // Each test ends with one `[test] MUL_MAT_ID <name>: PASS|FAIL` summary line.
-// The -1-id case additionally prints `[test] MUL_MAT_ID neg-ids-stock-cpu:
-// KNOWN-BUG (aborts in CPU fallback)` when the linked CPU rejects -1 ids.
+// The -1-id case ends with `[test] MUL_MAT_ID neg-ids: PASS|FAIL`. Builds whose
+// raw ggml-cpu rejects -1 ids also print a non-gating `[note]` describing that.
 
 namespace {
 
@@ -1421,32 +1421,30 @@ StatsSnap stats_delta(Fn && run) {
 }
 
 // MUL_MAT_ID with an unused (-1) expert id is a real runtime case: XDNA ignores
-// -1 while grouping, but the HAX path forwards the node -- ids included -- to
-// the linked ggml-cpu, so that CPU implementation decides the contract.
+// -1 while grouping, and the HAX path forwards the node -- ids included -- to
+// the linked ggml-cpu.
 //
 //   * llama.cpp-inkling accepts -1: ggml/src/ggml-cpu/ggml-cpu.c:1801 asserts
 //     `i02 == -1 || (i02 >= 0 && i02 < n_as)`, zeroes the dst row and skips it
-//     (repack.cpp:4858-4863 does the same for repacked weights). The reference
-//     is therefore "skipped rows are zero and the rest matches CPU".
+//     (repack.cpp:4858-4863 does the same for repacked weights).
 //   * stock llama.cpp has no -1 support on this path. The in-range check is
 //     ggml/src/ggml-cpu/ggml-cpu.c:1631 `assert(i02 >= 0 && i02 < n_as)`, and
 //     the repack-buffer path uses GGML_ASSERT at repack.cpp:4461. The stock
 //     tree is configured Release (-DNDEBUG), which compiles the plain assert()
 //     out, so a -1 id silently indexes matrix_rows with a negative row instead
-//     of trapping: undefined behaviour that corrupts the output or crashes.
-//     tests/CMakeLists.txt reads that source and defines
-//     XDNA_TEST_CPU_ACCEPTS_NEG_IDS for the accepting build.
+//     of trapping.
 //
-// KNOWN-BUG (src/, not this test): on the stock build a single unused expert
-// slot is handed to a CPU fallback that cannot represent it, so the run either
-// aborts or silently corrupts memory. src/ must reject or normalise negative
-// ids before routing MUL_MAT_ID to HAX. Until it does, this case is expected to
-// misbehave and is reported by name as a KNOWN-BUG rather than as a pass.
+// src/ therefore never hands -1 to a CPU implementation: the HAX CPU fallback
+// sees a substituted valid expert and the skipped rows are zeroed afterwards
+// (xdna_zero_negative_id_rows), matching the reference contract in BOTH builds.
+// This test asserts that outcome, so the same expectations hold for stock and
+// llama.cpp-inkling. A child-process probe of the *raw* stock CPU backend is
+// kept as an informational note (it documents the stock behaviour, which the
+// XDNA path no longer depends on) and never gates the result.
 
 // True when every dst row selected by a -1 expert id is exactly 0.0f, which is
 // the reference contract of a CPU that honours -1 (llama.cpp-inkling zeroes the
-// row before skipping it). Used both for CPU parity and, in the stock build, to
-// tell "the CPU skipped the row" from "the CPU never wrote it".
+// row before skipping it).
 bool negative_id_rows_are_zero(const MoeFixture & f, const std::vector<float> & output) {
     if (f.ids == nullptr || f.dst == nullptr) {
         return false;
@@ -1469,36 +1467,87 @@ bool negative_id_rows_are_zero(const MoeFixture & f, const std::vector<float> & 
     return true;
 }
 
-#if !defined(XDNA_TEST_CPU_ACCEPTS_NEG_IDS)
-// Child exit codes for the forked -1-id probe. They let the parent tell a
+// Applies the reference CPU's skipped-slot contract to an output that was computed
+// with valid experts in every slot: zero the rows the -1 ids select.
+void zero_negative_id_rows_in_output(const MoeFixture & f, std::vector<float> & output) {
+    if (f.ids == nullptr || f.dst == nullptr) {
+        return;
+    }
+    for (int64_t tok = 0; tok < f.ids->ne[1]; ++tok) {
+        for (int64_t slot = 0; slot < f.ids->ne[0]; ++slot) {
+            const int32_t id = *reinterpret_cast<const int32_t *>(
+                static_cast<const char *>(f.ids->data) + tok * f.ids->nb[1] + slot * f.ids->nb[0]);
+            if (id != -1) {
+                continue;
+            }
+            const size_t row = static_cast<size_t>((slot * f.dst->nb[1] + tok * f.dst->nb[2]) / sizeof(float));
+            for (int64_t n = 0; n < f.dst->ne[0]; ++n) {
+                if (row + static_cast<size_t>(n) < output.size()) {
+                    output[row + static_cast<size_t>(n)] = 0.0f;
+                }
+            }
+        }
+    }
+}
+
+#if !defined(GGML_XDNA_CPU_ACCEPTS_NEG_IDS)
+// Child exit codes for the re-execed -1-id probe. They let the parent tell a
 // clean abort apart from "returned a result, but the skipped rows were never
 // written" -- the latter is how a stock Release build silently mishandles the
 // id, because -DNDEBUG compiles the ggml-cpu.c:1631 assert() out.
 constexpr int kNegIdChildZeroed        = 0;
 constexpr int kNegIdChildNotZeroed     = 10;
 constexpr int kNegIdChildComputeFailed = 11;
+constexpr int kNegIdChildExecFailed    = 127;
 
 enum class NegIdOutcome {
-    kProbeFailed,  // fork/waitpid failed or the child could not run the probe
+    kProbeFailed,  // fork/exec/waitpid failed or the child could not run the probe
     kAborted,      // child died by signal (assert/abort build)
     kSilentlyWrong,// child returned, but the skipped rows were never written
     kCorrect,      // child zeroed every skipped row: -1 ids are honoured
 };
 
-// Runs `fn` in a child process and classifies how it ended, so a stock
-// ggml-cpu abort or out-of-bounds write cannot take this binary with it. The
-// child drops stderr and core dumps because the failure is expected output.
-template <typename Fn>
-NegIdOutcome probe_neg_ids(Fn && fn) {
+int run_neg_id_probe_child() {
+    (void) std::freopen("/dev/null", "w", stderr);
+    struct rlimit no_core = { 0, 0 };
+    setrlimit(RLIMIT_CORE, &no_core);
+
+    MoeFixture negative;
+    if (!moe_build(negative, 9, false, false, 8, false, true) ||
+        negative.ids == nullptr || negative.dst == nullptr || negative.buf == nullptr) {
+        return kNegIdChildComputeFailed;
+    }
+    std::vector<float> poison(static_cast<size_t>(ggml_nelements(negative.dst)), 12345.0f);
+    ggml_backend_tensor_set(negative.dst, poison.data(), 0, poison.size() * sizeof(float));
+
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    if (cpu == nullptr) {
+        return kNegIdChildComputeFailed;
+    }
+    std::vector<std::vector<float>> out;
+    const ggml_status st = moe_compute(cpu, negative.ctx, { negative.dst }, out);
+    ggml_backend_free(cpu);
+    if (st != GGML_STATUS_SUCCESS || out.empty()) {
+        return kNegIdChildComputeFailed;
+    }
+    return negative_id_rows_are_zero(negative, out[0]) ? kNegIdChildZeroed
+                                                       : kNegIdChildNotZeroed;
+}
+
+// Runs the -1-id probe in a freshly exec'd child process (avoiding post-fork
+// mutex deadlocks from Vulkan/XRT/threadpool threads in the parent), so a
+// stock ggml-cpu abort or out-of-bounds write cannot take this binary down.
+NegIdOutcome probe_neg_ids() {
     const pid_t pid = fork();
     if (pid < 0) {
         return NegIdOutcome::kProbeFailed;
     }
     if (pid == 0) {
-        (void) std::freopen("/dev/null", "w", stderr);
-        struct rlimit no_core = { 0, 0 };
-        setrlimit(RLIMIT_CORE, &no_core);
-        std::_Exit(fn());
+        char exe[] = "/proc/self/exe";
+        char arg[] = "--probe-neg-ids";
+        char * argv[] = { exe, arg, nullptr };
+        execv(exe, argv);
+        _exit(kNegIdChildExecFailed);
     }
     int status = 0;
     if (waitpid(pid, &status, 0) != pid) {
@@ -1510,7 +1559,8 @@ NegIdOutcome probe_neg_ids(Fn && fn) {
     switch (WEXITSTATUS(status)) {
         case kNegIdChildZeroed:        return NegIdOutcome::kCorrect;
         case kNegIdChildNotZeroed:     return NegIdOutcome::kSilentlyWrong;
-        case kNegIdChildComputeFailed: return NegIdOutcome::kProbeFailed;
+        case kNegIdChildComputeFailed:
+        case kNegIdChildExecFailed:    return NegIdOutcome::kProbeFailed;
         default:                       return NegIdOutcome::kAborted;
     }
 }
@@ -1862,15 +1912,35 @@ void test_mul_mat_id_edge_layouts_runtime() {
         }
         expect_size("MUL_MAT_ID -1 ids leave unused slots out of XDNA grouping", assignments, 36);
 
-#if defined(XDNA_TEST_CPU_ACCEPTS_NEG_IDS)
-        // The linked ggml-cpu explicitly supports -1 (llama.cpp-inkling
-        // ggml-cpu.c:1801 zeroes the row and skips the expert; repack.cpp:4858
-        // does the same for repacked weights), so this is a real runtime parity
-        // case: XDNA must zero every skipped row and match CPU on the rest.
-        std::vector<std::vector<float>> got;
+        const int neg_start = g_failures;
+
+        // Reference contract, independent of whether the linked CPU can read -1:
+        // compute the same fixture with a VALID expert in place of every -1 (the
+        // non-negative ids are identical between the two builds of moe_build), then
+        // zero the rows the -1 slots select. That is exactly what the reference CPU
+        // does with a skipped slot, and a CPU run over valid ids is trustworthy in
+        // both trees.
+        MoeFixture ref;
+        expect(moe_build(ref, 9, false, false, 8, false, false),
+               "MUL_MAT_ID -1-id reference fixture (no -1) allocated");
         std::vector<std::vector<float>> want;
-        // Poison dst so the "skipped rows are zeroed" check cannot pass on an
-        // untouched, freshly mmap'ed zero buffer.
+        if (ref.dst && ref.buf) {
+            ggml_backend_t cb = ggml_backend_cpu_init();
+            expect(cb != nullptr, "MUL_MAT_ID -1-id reference CPU backend initialised");
+            if (cb != nullptr) {
+                expect(moe_compute(cb, ref.ctx, { ref.dst }, want) == GGML_STATUS_SUCCESS,
+                       "MUL_MAT_ID -1-id reference computes on CPU with valid ids");
+                ggml_backend_free(cb);
+            }
+        }
+        expect(want.size() == 1, "MUL_MAT_ID -1-id reference produced one output");
+        if (want.size() == 1) {
+            zero_negative_id_rows_in_output(negative, want[0]);
+        }
+
+        std::vector<std::vector<float>> got;
+        // Poison dst so "skipped rows are zeroed" cannot pass on an untouched,
+        // freshly mmap'ed zero buffer.
         {
             std::vector<float> poison(static_cast<size_t>(ggml_nelements(negative.dst)), 12345.0f);
             ggml_backend_tensor_set(negative.dst, poison.data(), 0, poison.size() * sizeof(float));
@@ -1886,78 +1956,678 @@ void test_mul_mat_id_edge_layouts_runtime() {
         });
         expect_size("MUL_MAT_ID -1-id graph records one CPU fallback", d.other, 1);
 
-        ggml_backend_t cpu = ggml_backend_cpu_init();
-        expect(cpu != nullptr, "MUL_MAT_ID -1-id CPU reference backend initialised");
-        if (cpu != nullptr) {
-            expect(moe_compute(cpu, negative.ctx, { negative.dst }, want) == GGML_STATUS_SUCCESS,
-                   "MUL_MAT_ID -1-id CPU reference executes");
-            ggml_backend_free(cpu);
-            expect(got.size() == 1 && want.size() == 1,
-                   "MUL_MAT_ID -1 ids produced one XDNA and one CPU output");
-            if (got.size() == 1 && want.size() == 1) {
-                expect_parity("MUL_MAT_ID -1 ids match CPU with skipped rows zeroed", got[0], want[0]);
-                expect(negative_id_rows_are_zero(negative, got[0]),
-                       "MUL_MAT_ID -1 ids zero every skipped output row");
-            }
+        expect(got.size() == 1 && want.size() == 1,
+               "MUL_MAT_ID -1 ids produced one XDNA and one reference output");
+        if (got.size() == 1 && want.size() == 1) {
+            expect_parity("MUL_MAT_ID -1 ids match the zeroed-skip reference", got[0], want[0]);
+            expect(negative_id_rows_are_zero(negative, got[0]),
+                   "MUL_MAT_ID -1 ids zero every skipped output row");
         }
-#else
-        // Stock llama.cpp cannot honour -1 on this path (see the comment above).
-        // XDNA claims such a node -- the grouping assertion above proves the ids
-        // are accepted, and HAX forwards the node to this CPU fallback -- so the
-        // CPU contract is the whole question. Exercise it in a child (pure CPU,
-        // no XRT/NPU in the forked process) so a stock abort or out-of-bounds
-        // write cannot take this binary down, and require it to keep
-        // mishandling the ids: either it dies, or it returns without ever
-        // writing the skipped rows. A run that survives *and* zeroes those rows
-        // means the reference changed, so this branch and the W3 expectations
-        // must be updated.
 
-        // Poison dst before forking: the XDNA_Host destination may be freshly
-        // mmap'ed zeros, which would make "the CPU never wrote the -1 rows" look
-        // like the correct "the CPU zeroed them".
+#if !defined(GGML_XDNA_CPU_ACCEPTS_NEG_IDS)
+        // Informational only, and deliberately non-gating: the raw stock CPU
+        // backend still cannot read -1 itself. src/ is what keeps that id off the
+        // CPU fallback, so this probe documents the reason rather than asserting
+        // anything the XDNA path must reproduce. It runs in a re-exec'd child so
+        // a stock abort or out-of-bounds write cannot take this binary down.
         {
-            std::vector<float> poison(static_cast<size_t>(ggml_nelements(negative.dst)), 12345.0f);
-            ggml_backend_tensor_set(negative.dst, poison.data(), 0, poison.size() * sizeof(float));
-        }
-
-        // The forwarding decision is the bug's trigger: XDNA claims the node and
-        // would hand these ids to its CPU fallback. Print, but do not assert: a
-        // src/ fix that rejects or normalises negative ids will make XDNA stop
-        // claiming the node, and that must retire the KNOWN-BUG rather than fail
-        // this test.
-        ggml_backend_dev_t dev = xdna_dev0();
-        if (dev != nullptr && supports(dev, negative.dst)) {
+            const NegIdOutcome outcome = probe_neg_ids();
             std::fprintf(stderr,
-                         "  [note] XDNA claims the -1-id node and hands it to the CPU fallback\n");
-        }
-
-        const NegIdOutcome outcome = probe_neg_ids([&]() {
-            ggml_backend_t cpu = ggml_backend_cpu_init();
-            if (cpu == nullptr) {
-                return kNegIdChildComputeFailed;
-            }
-            std::vector<std::vector<float>> out;
-            const ggml_status st = moe_compute(cpu, negative.ctx, { negative.dst }, out);
-            ggml_backend_free(cpu);
-            if (st != GGML_STATUS_SUCCESS || out.empty()) {
-                return kNegIdChildComputeFailed;
-            }
-            return negative_id_rows_are_zero(negative, out[0]) ? kNegIdChildZeroed
-                                                               : kNegIdChildNotZeroed;
-        });
-        if (outcome == NegIdOutcome::kProbeFailed) {
-            expect(false, "MUL_MAT_ID -1-id stock-CPU probe ran to completion");
-        } else if (outcome == NegIdOutcome::kAborted ||
-                   outcome == NegIdOutcome::kSilentlyWrong) {
-            std::fprintf(stderr,
-                         "[test] MUL_MAT_ID neg-ids-stock-cpu: KNOWN-BUG (aborts in CPU fallback)\n");
-            expect(true, "MUL_MAT_ID neg-ids-stock-cpu still mishandles -1 ids (known backend bug)");
-        } else {
-            expect(false, "MUL_MAT_ID neg-ids-stock-cpu now honours -1 ids: the CPU contract "
-                          "changed, update this branch and the W3 expectations");
+                         "  [note] raw stock ggml-cpu on -1 ids: %s "
+                         "(src/ keeps these ids off the CPU fallback)\n",
+                         outcome == NegIdOutcome::kCorrect         ? "zeroes the rows"
+                         : outcome == NegIdOutcome::kSilentlyWrong ? "leaves rows unwritten"
+                         : outcome == NegIdOutcome::kAborted       ? "aborted"
+                                                                   : "probe failed");
         }
 #endif
+
+        std::fprintf(stderr,
+                     "[test] MUL_MAT_ID neg-ids: %s (unused -1 slots never reach the CPU; "
+                     "skipped rows zeroed, rest matches reference)\n",
+                     g_failures == neg_start ? "PASS" : "FAIL");
     }
+    set_mode(nullptr);
+}
+
+// ============================================================================
+// 5c. Ids computed inside the running graph (MoE top-k in the same graph)
+// ============================================================================
+//
+// The patch that keeps -1 ids off a CPU reads live ids values. A top-k/argmax
+// producer usually sits in the SAME HAX run as the MUL_MAT_ID that consumes it,
+// so a scan taken before the run computes reads the previous step's ids. That
+// used to leave a fresh -1 unpatched (raw -1 into ggml-cpu) or substitute an
+// expert for a row that is now valid (silently wrong logits).
+//
+// Both tests poison the ids buffer with the other step's values, run the graph
+// through XDNA, and compare against a reference built from the fresh ids.
+
+// MUL_MAT_ID(weights, act, ids_view); ids_view is a view of a copy node fed by
+// a constant, so the ids producer is a node of the graph and runs before the
+// consumer. The view's storage is poisoned first, like the previous step of a
+// MoE layer would leave it.
+struct PendingIdsFixture {
+    ggml_context *        ctx      = nullptr;
+    ggml_backend_buffer_t buf      = nullptr;
+    ggml_tensor *         w        = nullptr;
+    ggml_tensor *         act      = nullptr;
+    ggml_tensor *         src      = nullptr; // [n_used, n_tok] I32, pre-seeded
+    ggml_tensor *         fresh    = nullptr; // [n_used, n_tok] I32, graph constant
+    ggml_tensor *         cp       = nullptr; // the in-graph ids producer
+    ggml_tensor *         ids_view = nullptr; // view over `cp`
+    ggml_tensor *         dst      = nullptr;
+    // Previous-step and current-step ids, kept so the XDNA run can be re-poisoned
+    // after the CPU reference (which runs the same graph) has consumed them.
+    std::vector<int32_t>  stale_ids;
+    std::vector<int32_t>  fresh_ids;
+
+    PendingIdsFixture() = default;
+    ~PendingIdsFixture() {
+        if (buf != nullptr) {
+            ggml_backend_buffer_free(buf);
+        }
+        if (ctx != nullptr) {
+            ggml_free(ctx);
+        }
+    }
+    PendingIdsFixture(const PendingIdsFixture &) = delete;
+    PendingIdsFixture & operator=(const PendingIdsFixture &) = delete;
+};
+
+bool pending_ids_build(PendingIdsFixture & f, int64_t n_tok) {
+    ggml_backend_buffer_type_t buft = ggml_backend_xdna_host_buffer_type(0);
+    if (buft == nullptr) {
+        return false;
+    }
+    f.ctx = make_ctx(32u * 1024u * 1024u);
+    if (f.ctx == nullptr) {
+        return false;
+    }
+    f.w      = ggml_new_tensor_3d(f.ctx, GGML_TYPE_Q4_K, kMoeK, kMoeN, kMoeE);
+    f.act    = ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, kMoeK, kMoeUsed, n_tok);
+    f.src    = ggml_new_tensor_2d(f.ctx, GGML_TYPE_I32, kMoeUsed, n_tok);
+    f.fresh  = ggml_new_tensor_2d(f.ctx, GGML_TYPE_I32, kMoeUsed, n_tok);
+    f.cp       = ggml_cpy(f.ctx, f.fresh, f.src); // copies the fresh ids into f.src
+    f.ids_view = ggml_view_2d(f.ctx, f.cp, kMoeUsed, n_tok, f.cp->nb[1], 0);
+    f.dst      = ggml_mul_mat_id(f.ctx, f.w, f.act, f.ids_view);
+
+    f.buf = ggml_backend_alloc_ctx_tensors_from_buft(f.ctx, buft);
+    if (f.buf == nullptr) {
+        return false;
+    }
+    ggml_backend_buffer_set_usage(f.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<float> wf(static_cast<size_t>(kMoeK * kMoeN * kMoeE));
+    fill_weights(wf, kMoeK, kMoeN * kMoeE);
+    std::vector<uint8_t> raw(ggml_nbytes(f.w), 0);
+    ggml_quantize_chunk(GGML_TYPE_Q4_K, wf.data(), raw.data(), 0, kMoeN * kMoeE, kMoeK, nullptr);
+    ggml_backend_tensor_set(f.w, raw.data(), 0, raw.size());
+
+    std::vector<float> xf(static_cast<size_t>(kMoeK * kMoeUsed * n_tok));
+    fill_activations(xf, kMoeK, kMoeUsed * n_tok);
+    ggml_backend_tensor_set(f.act, xf.data(), 0, xf.size() * sizeof(float));
+    return true;
+}
+
+// Poison the ids buffer with the previous step's values and load the fresh ids the
+// graph will copy in. `stale_negative` decides whether the stale step looks like
+// "unused slot" or "valid expert", so the two failure directions can differ.
+void pending_ids_poison(PendingIdsFixture & f, bool stale_negative, bool fresh_negative) {
+    const int64_t n_slots  = f.src->ne[0];
+    const int64_t n_tokens = f.src->ne[1];
+    f.stale_ids.assign(static_cast<size_t>(n_slots * n_tokens), 0);
+    f.fresh_ids.assign(static_cast<size_t>(n_slots * n_tokens), 0);
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        for (int64_t s = 0; s < n_slots; ++s) {
+            const size_t i = static_cast<size_t>(s + n_slots * t);
+            f.stale_ids[i] = stale_negative && (s % 2 == 1) ? -1 : static_cast<int32_t>((s + t) % 3);
+            f.fresh_ids[i] = fresh_negative && (s % 2 == 1) ? -1 : static_cast<int32_t>((s + 2 * t) % 3);
+        }
+    }
+    // The view of the copy node shares f.src's storage, so this is what the
+    // consumer would read if the run scanned before the copy node computed.
+    ggml_backend_tensor_set(f.src, f.stale_ids.data(), 0, f.stale_ids.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(f.fresh, f.fresh_ids.data(), 0, f.fresh_ids.size() * sizeof(int32_t));
+}
+
+// Reference, built from the fresh ids alone: every unused slot is turned into
+// expert 0 (the CPU accepts -1 in llama.cpp-inkling, stock would index out of
+// bounds) and the skipped rows are zeroed afterwards. That is the reference
+// contract in both trees. The graph is the fixture's own, so the consumer consumes
+// the ids its producer writes.
+void pending_ids_reference(PendingIdsFixture & f, std::vector<float> & want) {
+    const int64_t n_slots  = f.src->ne[0];
+    const int64_t n_tokens = f.src->ne[1];
+
+    std::vector<int32_t> valid = f.fresh_ids;
+    bool any_negative = false;
+    for (int32_t & id : valid) {
+        if (id < 0) {
+            id = 0;
+            any_negative = true;
+        }
+    }
+    ggml_backend_tensor_set(f.fresh, valid.data(), 0, valid.size() * sizeof(int32_t));
+
+    ggml_backend_t cb = ggml_backend_cpu_init();
+    if (cb != nullptr) {
+        std::vector<std::vector<float>> outs;
+        moe_compute(cb, f.ctx, { f.dst }, outs);
+        ggml_backend_free(cb);
+        if (outs.size() == 1) {
+            want = outs[0];
+            if (any_negative) {
+                for (int64_t t = 0; t < n_tokens; ++t) {
+                    for (int64_t s = 0; s < n_slots; ++s) {
+                        if (f.fresh_ids[static_cast<size_t>(s + n_slots * t)] >= 0) {
+                            continue;
+                        }
+                        const size_t row = static_cast<size_t>(
+                            (s * f.dst->nb[1] + t * f.dst->nb[2]) / sizeof(float));
+                        for (int64_t n = 0; n < f.dst->ne[0] &&
+                                           row + static_cast<size_t>(n) < want.size(); ++n) {
+                            want[row + static_cast<size_t>(n)] = 0.0f;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Be explicit: the XDNA run must see the real fresh ids and the poisoned buffer.
+    ggml_backend_tensor_set(f.fresh, f.fresh_ids.data(), 0, f.fresh_ids.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(f.src, f.stale_ids.data(), 0, f.stale_ids.size() * sizeof(int32_t));
+}
+
+// Both directions run on every build. The reference is analytic (fresh ids with
+// every -1 treated as expert 0, then skipped rows zeroed), never a raw CPU run
+// over -1 ids, so it is valid whether or not the linked CPU honours -1.
+void run_pending_ids_case(const char * label, bool stale_negative, bool fresh_negative) {
+    Verdict verdict(label);
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    EnvScope stats(kEnvStatsOut, kStatsPath);
+    set_mode("auto");
+
+    PendingIdsFixture f;
+    if (!pending_ids_build(f, 9)) {
+        expect(false, "pending-ids fixture allocated");
+        return;
+    }
+    pending_ids_poison(f, stale_negative, fresh_negative);
+    expect(f.ids_view->view_src == f.src && f.cp->view_src == f.src, "pending ids consumer reads an in-graph view");
+    expect(f.ids_view->view_src != nullptr && f.cp->op == GGML_OP_CPY,
+           "pending ids producer is a graph node, not a leaf");
+
+    std::vector<float> want;
+    pending_ids_reference(f, want);
+
+    std::vector<std::vector<float>> got;
+    ggml_backend_t xb = ggml_backend_xdna_init(0);
+    expect(xb != nullptr, "pending-ids XDNA backend initialised");
+    if (xb != nullptr) {
+        const ggml_status st = moe_compute(xb, f.ctx, { f.dst }, got);
+        expect(st == GGML_STATUS_SUCCESS, "pending-ids graph executes through XDNA");
+        ggml_backend_free(xb);
+    }
+
+    expect(got.size() == 1 && !want.empty(), "pending-ids produced one XDNA and one reference output");
+    if (got.size() == 1 && !want.empty()) {
+        expect_parity("pending ids (fresh values, not the poisoned ones) match the CPU reference",
+                      got[0], want);
+    }
+    // The graph really did write the ids: a run that never executed the producer
+    // would leave the poisoned buffer in place and could not match the reference.
+    std::vector<int32_t> after(static_cast<size_t>(f.src->ne[0] * f.src->ne[1]));
+    ggml_backend_tensor_get(f.src, after.data(), 0, after.size() * sizeof(int32_t));
+    expect(after == f.fresh_ids, "pending ids graph wrote the fresh ids into the consumed buffer");
+}
+
+// The ids producer is inside the run, so a scan taken before the run computes
+// sees the poisoned buffer instead of the fresh ids the graph writes.
+void test_mul_mat_id_pending_ids() {
+    // Silent-wrong direction: the stale buffer holds -1 where the fresh ids hold a
+    // real expert. A stale snapshot substitutes expert 0 for a row that is now
+    // valid, and the skipped-row zeroing (which re-reads the now-fresh ids) finds
+    // nothing to zero.
+    run_pending_ids_case("ids view over an in-graph producer; stale has -1, fresh does not", true, false);
+
+    // Raw-id direction: the stale buffer has no -1, so a stale scan patches
+    // nothing and the freshly produced -1 reaches the CPU unmodified.
+    run_pending_ids_case("ids view over an in-graph producer; stale has no -1, fresh does", false, true);
+    set_mode(nullptr);
+}
+
+// ============================================================================
+// 5d. ADD_ID with unused slots
+// ============================================================================
+//
+// ADD_ID is CPU-only: XDNA never claims it, so it always reaches the backend's
+// CPU. An unused slot must copy src0; inkling does that, stock has no -1 case and
+// indexes its bias with the raw id. A plain "substitute expert 0" is not enough,
+// it would add expert 0's bias instead of copying.
+//
+// ggml_add_id constrains only a->ne[1] == ids->ne[0] and a->ne[2] == ids->ne[1]
+// (ggml.c:2120-2139). The bias b is one row per EXPERT, so its row count is
+// independent of n_expert_used and is normally much larger. Every shape below
+// uses that real layout.
+ggml_status add_id_compute(ggml_backend_t be, ggml_context * ctx, ggml_tensor * out,
+                           std::vector<float> & got) {
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    const ggml_status st = ggml_backend_graph_compute(be, gf);
+    got.resize(static_cast<size_t>(ggml_nelements(out)));
+    ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+    return st;
+}
+
+// Analytic reference for ADD_ID: dst[n, s, t] = a[n, s, t] + bias[n, ids[s, t]].
+// A negative id is the unused-slot contract and contributes nothing (dst copies
+// src0); every other id adds that bias row. Never runs a CPU over an unused id.
+void add_id_reference(const std::vector<float> & a, const std::vector<float> & b,
+                      const std::vector<int32_t> & ids,
+                      int64_t n_bias, int64_t n_used, int64_t n_tok,
+                      std::vector<float> & want) {
+    want.assign(static_cast<size_t>(n_bias * n_used * n_tok), 0.0f);
+    size_t i = 0;
+    for (int64_t t = 0; t < n_tok; ++t) {
+        for (int64_t s = 0; s < n_used; ++s) {
+            const int32_t id = ids[static_cast<size_t>(s + n_used * t)];
+            for (int64_t n = 0; n < n_bias; ++n, ++i) {
+                const float av = a[i];
+                const float bv = id < 0 ? 0.0f : b[static_cast<size_t>(n + n_bias * id)];
+                want[i] = av + bv;
+            }
+        }
+    }
+}
+
+void test_add_id_negative_ids() {
+    Verdict verdict("ADD_ID stale ids and in-graph producer: -1 copies src0, valid keeps its bias row");
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    EnvScope stats(kEnvStatsOut, kStatsPath);
+    set_mode("auto");
+
+    ggml_backend_buffer_type_t buft = ggml_backend_xdna_host_buffer_type(0);
+    expect(buft != nullptr, "ADD_ID XDNA host buffer type available");
+    if (buft == nullptr) {
+        return;
+    }
+
+    const int64_t n_tok = 6;
+    ggml_context * ctx = make_ctx(16u * 1024u * 1024u);
+    expect(ctx != nullptr, "ADD_ID context created");
+    if (ctx == nullptr) {
+        return;
+    }
+
+    // Real ADD_ID layout: ids select among kMoeE bias rows, not among the
+    // n_expert_used slots of src0.
+    ggml_tensor * a     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kMoeN, kMoeUsed, n_tok);
+    ggml_tensor * b     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kMoeN, kMoeE);
+    ggml_tensor * src   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kMoeUsed, n_tok);
+    ggml_tensor * fresh = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kMoeUsed, n_tok);
+    ggml_tensor * cp    = ggml_cpy(ctx, fresh, src);
+    ggml_tensor * ids   = ggml_view_2d(ctx, cp, kMoeUsed, n_tok, cp->nb[1], 0);
+    ggml_tensor * out   = ggml_add_id(ctx, a, b, ids);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    expect(buf != nullptr, "ADD_ID fixture allocated in XDNA_Host");
+    if (buf == nullptr) {
+        ggml_free(ctx);
+        return;
+    }
+
+    std::vector<float> af(static_cast<size_t>(kMoeN * kMoeUsed * n_tok));
+    for (size_t i = 0; i < af.size(); ++i) {
+        af[i] = 0.25f * static_cast<float>(i % 13) - 1.5f;
+    }
+    ggml_backend_tensor_set(a, af.data(), 0, af.size() * sizeof(float));
+
+    std::vector<float> bf(static_cast<size_t>(kMoeN * kMoeE));
+    for (size_t i = 0; i < bf.size(); ++i) {
+        bf[i] = 0.5f * static_cast<float>(i % 7) + 0.125f;
+    }
+    ggml_backend_tensor_set(b, bf.data(), 0, bf.size() * sizeof(float));
+
+    // Both failure directions: an unused slot that used to hold a valid expert
+    // (a substitution would add a real bias row) and a valid slot that used to be
+    // unused (a stale shadow would send it to a placeholder row).
+    auto run_case = [&](const char * label, bool stale_negative, bool fresh_negative) {
+        std::vector<int32_t> stale(static_cast<size_t>(kMoeUsed * n_tok));
+        std::vector<int32_t> freshe(static_cast<size_t>(kMoeUsed * n_tok));
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t s = 0; s < kMoeUsed; ++s) {
+                const size_t i = static_cast<size_t>(s + kMoeUsed * t);
+                stale[i]  = stale_negative && (s % 2 == 1) ? -1 : static_cast<int32_t>((s + t) % kMoeE);
+                freshe[i] = fresh_negative && (s % 2 == 1) ? -1 : static_cast<int32_t>((s + 1 + t) % kMoeE);
+            }
+        }
+        ggml_backend_tensor_set(src, stale.data(), 0, stale.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(fresh, freshe.data(), 0, freshe.size() * sizeof(int32_t));
+
+        std::vector<float> want;
+        add_id_reference(af, bf, freshe, kMoeN, kMoeUsed, n_tok, want);
+
+        std::vector<float> got;
+        ggml_backend_t xb = ggml_backend_xdna_init(0);
+        expect(xb != nullptr, "ADD_ID XDNA backend initialised");
+        if (xb != nullptr) {
+            const ggml_status st = add_id_compute(xb, ctx, out, got);
+            expect(st == GGML_STATUS_SUCCESS, "ADD_ID graph executes through XDNA");
+            ggml_backend_free(xb);
+        }
+        expect_parity(label, got, want);
+    };
+
+    run_case("ADD_ID keeps the fresh bias row (stale unused, fresh valid): no stale expert substitution",
+             true, false);
+
+    // The other direction leaves a fresh -1 unpatched on a stale scan, so the id
+    // would reach the CPU raw. The analytical reference covers both trees.
+    run_case("ADD_ID -1 slots copy src0 (stale valid, fresh unused): ids come from the in-graph producer",
+             false, true);
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    set_mode(nullptr);
+}
+
+// T1: ADD_ID whose bias has one row per EXPERT (n_expert != n_expert_used), with a
+// leaf ids tensor holding -1. This is the shape llama.cpp builds; a shadow that
+// assumes bias rows == ids slots rejects it and lets a raw -1 reach the CPU.
+void test_add_id_leaf_ids_real_bias_shape() {
+    Verdict verdict("ADD_ID leaf ids with [-1, n_expert] bias: unused slots copy src0");
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    set_mode("auto");
+
+    ggml_backend_buffer_type_t buft = ggml_backend_xdna_host_buffer_type(0);
+    expect(buft != nullptr, "ADD_ID leaf-ids XDNA host buffer type available");
+    if (buft == nullptr) {
+        return;
+    }
+    const int64_t n_tok = 7;
+    ggml_context * ctx = make_ctx(16u * 1024u * 1024u);
+    expect(ctx != nullptr, "ADD_ID leaf-ids context created");
+    if (ctx == nullptr) {
+        return;
+    }
+    // No producer at all: the ids are a leaf, so any stale-scan defence is out of
+    // the picture and shadow_add_id itself is what must bound the ids.
+    ggml_tensor * a   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kMoeN, kMoeUsed, n_tok);
+    ggml_tensor * b   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kMoeN, kMoeE);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kMoeUsed, n_tok);
+    ggml_tensor * out = ggml_add_id(ctx, a, b, ids);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    expect(buf != nullptr, "ADD_ID leaf-ids fixture allocated in XDNA_Host");
+    if (buf == nullptr) {
+        ggml_free(ctx);
+        return;
+    }
+
+    std::vector<float> af(static_cast<size_t>(kMoeN * kMoeUsed * n_tok));
+    for (size_t i = 0; i < af.size(); ++i) {
+        af[i] = 0.125f * static_cast<float>(i % 11) - 0.75f;
+    }
+    ggml_backend_tensor_set(a, af.data(), 0, af.size() * sizeof(float));
+
+    std::vector<float> bf(static_cast<size_t>(kMoeN * kMoeE));
+    for (size_t i = 0; i < bf.size(); ++i) {
+        bf[i] = 0.25f * static_cast<float>(i % 5) + 0.5f;
+    }
+    ggml_backend_tensor_set(b, bf.data(), 0, bf.size() * sizeof(float));
+
+    // Every second slot unused, the rest spread over all kMoeE experts.
+    std::vector<int32_t> idv(static_cast<size_t>(kMoeUsed * n_tok));
+    for (int64_t t = 0; t < n_tok; ++t) {
+        for (int64_t s = 0; s < kMoeUsed; ++s) {
+            idv[static_cast<size_t>(s + kMoeUsed * t)] =
+                (s % 2 == 1) ? -1 : static_cast<int32_t>((s + t) % kMoeE);
+        }
+    }
+    ggml_backend_tensor_set(ids, idv.data(), 0, idv.size() * sizeof(int32_t));
+
+    std::vector<float> want;
+    add_id_reference(af, bf, idv, kMoeN, kMoeUsed, n_tok, want);
+
+    std::vector<float> got;
+    ggml_backend_t xb = ggml_backend_xdna_init(0);
+    expect(xb != nullptr, "ADD_ID leaf-ids XDNA backend initialised");
+    if (xb != nullptr) {
+        const ggml_status st = add_id_compute(xb, ctx, out, got);
+        expect(st == GGML_STATUS_SUCCESS, "ADD_ID leaf-ids graph executes through XDNA");
+        ggml_backend_free(xb);
+    }
+    expect_parity("ADD_ID leaf -1 ids against a [n_expert] bias copy src0", got, want);
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    set_mode(nullptr);
+}
+
+// T3: the sole in-graph ids producer does NOT take the consumer's destination as
+// an input. ARGSORT is such an op (src[0] is only the probs it sorts); the
+// equivalent here is an I32 GET_ROWS, whose srcs are a table and an index. A
+// cpy-shaped fixture only "works" because ggml_cpy lists its destination as
+// src[1], so a consumer-side scan never sees a real router.
+//
+// The producer writes [kMoeE, n_tok] ids from a table whose picked row mixes real
+// experts and -1. The producer's output is pre-filled with valid ids, so a scan
+// taken before it runs finds nothing to patch and lets a raw -1 reach the CPU.
+void test_mul_mat_id_get_rows_ids_producer() {
+    Verdict verdict("ids from an in-graph GET_ROWS producer with no dst input");
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    set_mode("auto");
+
+    ggml_backend_buffer_type_t buft = ggml_backend_xdna_host_buffer_type(0);
+    expect(buft != nullptr, "T3 XDNA host buffer type available");
+    if (buft == nullptr) {
+        return;
+    }
+    const int64_t n_tok = 4; // M = kMoeE * n_tok = 16, below the NPU gate: HAX run
+    ggml_context * ctx = make_ctx(32u * 1024u * 1024u);
+    expect(ctx != nullptr, "T3 context created");
+    if (ctx == nullptr) {
+        return;
+    }
+
+    // ids = get_rows(table, pick). Neither src is the MUL_MAT_ID destination, so
+    // the producer is invisible from the consumer's own src list.
+    ggml_tensor * w     = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, kMoeK, kMoeN, kMoeE);
+    ggml_tensor * act   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kMoeK, kMoeE, n_tok);
+    ggml_tensor * table = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kMoeE, 2);
+    ggml_tensor * pick  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tok);
+    ggml_tensor * ids   = ggml_get_rows(ctx, table, pick); // [kMoeE, n_tok] I32
+    ggml_tensor * dst   = ggml_mul_mat_id(ctx, w, act, ids);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    expect(buf != nullptr, "T3 fixture allocated in XDNA_Host");
+    if (buf == nullptr) {
+        ggml_free(ctx);
+        return;
+    }
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<float> wf(static_cast<size_t>(kMoeK * kMoeN * kMoeE));
+    fill_weights(wf, kMoeK, kMoeN * kMoeE);
+    std::vector<uint8_t> raw(ggml_nbytes(w), 0);
+    ggml_quantize_chunk(GGML_TYPE_Q4_K, wf.data(), raw.data(), 0, kMoeN * kMoeE, kMoeK, nullptr);
+    ggml_backend_tensor_set(w, raw.data(), 0, raw.size());
+
+    std::vector<float> xf(static_cast<size_t>(kMoeK * kMoeE * n_tok));
+    fill_activations(xf, kMoeK, kMoeE * n_tok);
+    ggml_backend_tensor_set(act, xf.data(), 0, xf.size() * sizeof(float));
+
+    // Row 0 of the table: experts 0..kMoeE-1. Row 1: mixed, some unused slots.
+    std::vector<int32_t> tablev(static_cast<size_t>(kMoeE * 2));
+    std::vector<int32_t> fresh(static_cast<size_t>(kMoeE * n_tok));
+    for (int64_t e = 0; e < kMoeE; ++e) {
+        tablev[static_cast<size_t>(e)]         = static_cast<int32_t>(e);
+        tablev[static_cast<size_t>(kMoeE + e)] = (e % 2 == 1) ? -1 : static_cast<int32_t>((e + 1) % kMoeE);
+        // The whole picked row is repeated into every token column.
+        for (int64_t t = 0; t < n_tok; ++t) {
+            fresh[static_cast<size_t>(e + kMoeE * t)] = tablev[static_cast<size_t>(kMoeE + e)];
+        }
+    }
+    ggml_backend_tensor_set(table, tablev.data(), 0, tablev.size() * sizeof(int32_t));
+    std::vector<int32_t> pickv(static_cast<size_t>(n_tok), 1); // pick table row 1 everywhere
+    ggml_backend_tensor_set(pick, pickv.data(), 0, pickv.size() * sizeof(int32_t));
+
+    // Reference: run the same graph on the CPU with every -1 replaced by a real
+    // expert, then zero the rows the -1 ids select. The CPU never sees an
+    // out-of-range id in this build, or in any other.
+    std::vector<int32_t> valid = fresh;
+    for (int32_t & id : valid) {
+        if (id < 0) {
+            id = 0;
+        }
+    }
+    std::vector<int32_t> valid_table = tablev;
+    for (int64_t e = 0; e < kMoeE; ++e) {
+        if (valid_table[static_cast<size_t>(kMoeE + e)] < 0) {
+            valid_table[static_cast<size_t>(kMoeE + e)] = 0;
+        }
+    }
+    ggml_backend_tensor_set(table, valid_table.data(), 0, valid_table.size() * sizeof(int32_t));
+
+    std::vector<std::vector<float>> want;
+    {
+        ggml_backend_t cb = ggml_backend_cpu_init();
+        expect(cb != nullptr, "T3 reference CPU backend initialised");
+        if (cb != nullptr) {
+            expect(moe_compute(cb, ctx, { dst }, want) == GGML_STATUS_SUCCESS,
+                   "T3 reference computes on CPU with in-range ids");
+            ggml_backend_free(cb);
+        }
+    }
+    expect(want.size() == 1, "T3 reference produced one output");
+    if (want.size() == 1) {
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t s = 0; s < kMoeE; ++s) {
+                if (fresh[static_cast<size_t>(s + kMoeE * t)] >= 0) {
+                    continue;
+                }
+                const size_t row = static_cast<size_t>(
+                    (s * dst->nb[1] + t * dst->nb[2]) / sizeof(float));
+                for (int64_t n = 0; n < dst->ne[0] && row + static_cast<size_t>(n) < want[0].size(); ++n) {
+                    want[0][row + static_cast<size_t>(n)] = 0.0f;
+                }
+            }
+        }
+    }
+
+    // The real table now holds the -1s again, and the producer's output buffer is
+    // pre-filled with the VALID ids: a scan taken before the producer runs sees
+    // nothing to patch. The reference run above left `ids` holding the valid values
+    // it computed, so re-seed it explicitly.
+    ggml_backend_tensor_set(table, tablev.data(), 0, tablev.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(ids, valid.data(), 0, valid.size() * sizeof(int32_t));
+    expect(ids->src[0] == table && ids->src[1] == pick && ids->src[0] != dst && ids->src[1] != dst,
+           "T3 ids producer never takes the MUL_MAT_ID destination as an input");
+    {
+        std::vector<float> poison(static_cast<size_t>(ggml_nelements(dst)), 12345.0f);
+        ggml_backend_tensor_set(dst, poison.data(), 0, poison.size() * sizeof(float));
+    }
+
+    std::vector<float> got;
+    ggml_backend_t xb = ggml_backend_xdna_init(0);
+    expect(xb != nullptr, "T3 XDNA backend initialised");
+    if (xb != nullptr) {
+        const ggml_status st = add_id_compute(xb, ctx, dst, got);
+        expect(st == GGML_STATUS_SUCCESS, "T3 graph executes through XDNA");
+        ggml_backend_free(xb);
+    }
+    expect(!got.empty() && want.size() == 1, "T3 produced one XDNA and one reference output");
+    if (!got.empty() && want.size() == 1) {
+        expect_parity("MUL_MAT_ID ids from a non-dst producer: values match, skipped rows zeroed",
+                      got, want[0]);
+    }
+    // The producer really ran: the ids buffer now holds the fresh (-1) values.
+    std::vector<int32_t> after(static_cast<size_t>(kMoeE * n_tok));
+    ggml_backend_tensor_get(ids, after.data(), 0, after.size() * sizeof(int32_t));
+    expect(after == fresh, "T3 graph wrote the -1 ids from its own producer");
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    set_mode(nullptr);
+}
+
+// T4: ADD_ID whose bias is itself produced in the same run. The bias snapshot must
+// be taken after its producer computed, or valid ids add the producer's previous
+// contents.
+void test_add_id_in_run_bias() {
+    Verdict verdict("ADD_ID bias produced in-run: snapshot taken after the producer");
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    set_mode("auto");
+
+    ggml_backend_buffer_type_t buft = ggml_backend_xdna_host_buffer_type(0);
+    expect(buft != nullptr, "T4 XDNA host buffer type available");
+    if (buft == nullptr) {
+        return;
+    }
+    const int64_t n_tok = 5;
+    ggml_context * ctx = make_ctx(16u * 1024u * 1024u);
+    expect(ctx != nullptr, "T4 context created");
+    if (ctx == nullptr) {
+        return;
+    }
+
+    // bias = scale(bias_leaf, 2) is a graph node inside the same run, so the
+    // patcher must not copy bias_leaf's memory before it computes.
+    ggml_tensor * a         = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kMoeN, kMoeUsed, n_tok);
+    ggml_tensor * bias_leaf = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kMoeN, kMoeE);
+    ggml_tensor * bias      = ggml_scale(ctx, bias_leaf, 2.0f);
+    ggml_tensor * ids       = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kMoeUsed, n_tok);
+    ggml_tensor * out       = ggml_add_id(ctx, a, bias, ids);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    expect(buf != nullptr, "T4 fixture allocated in XDNA_Host");
+    if (buf == nullptr) {
+        ggml_free(ctx);
+        return;
+    }
+
+    std::vector<float> af(static_cast<size_t>(kMoeN * kMoeUsed * n_tok));
+    for (size_t i = 0; i < af.size(); ++i) {
+        af[i] = 0.25f * static_cast<float>(i % 9) - 1.0f;
+    }
+    ggml_backend_tensor_set(a, af.data(), 0, af.size() * sizeof(float));
+
+    std::vector<float> leaf(static_cast<size_t>(kMoeN * kMoeE));
+    for (size_t i = 0; i < leaf.size(); ++i) {
+        leaf[i] = 0.125f * static_cast<float>(i % 6) + 0.25f;
+    }
+    ggml_backend_tensor_set(bias_leaf, leaf.data(), 0, leaf.size() * sizeof(float));
+
+    // Mix of valid and unused ids, so both the bias row and the copy-src0 path run.
+    std::vector<int32_t> idv(static_cast<size_t>(kMoeUsed * n_tok));
+    for (int64_t t = 0; t < n_tok; ++t) {
+        for (int64_t s = 0; s < kMoeUsed; ++s) {
+            idv[static_cast<size_t>(s + kMoeUsed * t)] =
+                (t % 2 == 0 && s == kMoeUsed - 1) ? -1 : static_cast<int32_t>((s + t) % kMoeE);
+        }
+    }
+    ggml_backend_tensor_set(ids, idv.data(), 0, idv.size() * sizeof(int32_t));
+
+    std::vector<float> scaled(leaf.size());
+    for (size_t i = 0; i < leaf.size(); ++i) {
+        scaled[i] = leaf[i] * 2.0f;
+    }
+    std::vector<float> want;
+    add_id_reference(af, scaled, idv, kMoeN, kMoeUsed, n_tok, want);
+
+    std::vector<float> got;
+    ggml_backend_t xb = ggml_backend_xdna_init(0);
+    expect(xb != nullptr, "T4 XDNA backend initialised");
+    if (xb != nullptr) {
+        const ggml_status st = add_id_compute(xb, ctx, out, got);
+        expect(st == GGML_STATUS_SUCCESS, "T4 graph executes through XDNA");
+        ggml_backend_free(xb);
+    }
+    expect_parity("ADD_ID in-run bias snapshot sees the scaled values", got, want);
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
     set_mode(nullptr);
 }
 
@@ -2099,7 +2769,15 @@ void test_memory_ceiling() {
 
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+#if !defined(GGML_XDNA_CPU_ACCEPTS_NEG_IDS)
+    if (argc > 1 && std::strcmp(argv[1], "--probe-neg-ids") == 0) {
+        return run_neg_id_probe_child();
+    }
+#else
+    (void) argc;
+    (void) argv;
+#endif
     std::fprintf(stderr, "=== ggml-xdna: test-hax-routing ===\n");
 
     test_foreign_weight_hijack();
@@ -2118,6 +2796,11 @@ int main() {
     test_mul_mat_id_scale_graph_route();
     test_mul_mat_id_weight_alias_parity();
     test_mul_mat_id_edge_layouts_runtime();
+    test_mul_mat_id_pending_ids();
+    test_mul_mat_id_get_rows_ids_producer();
+    test_add_id_negative_ids();
+    test_add_id_leaf_ids_real_bias_shape();
+    test_add_id_in_run_bias();
     test_mul_mat_id_scales_dtypes_zero_and_modes();
     test_memory_ceiling();
 

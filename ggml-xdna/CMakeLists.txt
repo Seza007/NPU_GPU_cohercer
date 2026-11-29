@@ -97,6 +97,34 @@ find_library(GGML_BASE_LIB NAMES ggml-base PATHS "${LLAMA_BUILD_BIN_DIR}" NO_DEF
 find_library(GGML_CORE_LIB NAMES ggml      PATHS "${LLAMA_BUILD_BIN_DIR}" NO_DEFAULT_PATH REQUIRED)
 find_library(GGML_CPU_LIB  NAMES ggml-cpu  PATHS "${LLAMA_BUILD_BIN_DIR}" NO_DEFAULT_PATH)
 
+# Detect whether the linked ggml-cpu natively accepts -1 MUL_MAT_ID expert ids
+# (llama.cpp-inkling). Both ggml-cpu.c and repack.cpp must exist and handle
+# `i02 == -1`; if uncertain (either file missing or missing the check), keep
+# the CPU-fallback id patcher enabled (fail safe).
+set(_xdna_cpu_c "${LLAMA_CPP_DIR}/ggml/src/ggml-cpu/ggml-cpu.c")
+set(_xdna_repack_cpp "${LLAMA_CPP_DIR}/ggml/src/ggml-cpu/repack.cpp")
+set(_xdna_cpu_c_neg FALSE)
+set(_xdna_repack_neg FALSE)
+if(EXISTS "${_xdna_cpu_c}")
+    file(STRINGS "${_xdna_cpu_c}" _xdna_cpu_c_hits REGEX "i02 == -1")
+    if(_xdna_cpu_c_hits)
+        set(_xdna_cpu_c_neg TRUE)
+    endif()
+endif()
+if(EXISTS "${_xdna_repack_cpp}")
+    file(STRINGS "${_xdna_repack_cpp}" _xdna_repack_hits REGEX "i02 == -1")
+    if(_xdna_repack_hits)
+        set(_xdna_repack_neg TRUE)
+    endif()
+endif()
+set(GGML_XDNA_CPU_ACCEPTS_NEG_IDS FALSE)
+if(_xdna_cpu_c_neg AND _xdna_repack_neg)
+    set(GGML_XDNA_CPU_ACCEPTS_NEG_IDS TRUE)
+    message(STATUS "ggml-xdna: linked ggml-cpu accepts -1 MUL_MAT_ID ids (CPU fallback patcher disabled)")
+else()
+    message(STATUS "ggml-xdna: linked ggml-cpu rejects -1 MUL_MAT_ID ids (CPU fallback patcher enabled)")
+endif()
+
 set(GGML_XDNA_HAS_XRT_DEF 0)
 if(GGML_XDNA_ENABLE_XRT)
     find_library(XRT_COREUTIL_LIB NAMES xrt_coreutil PATHS /usr/lib /usr/lib64 /opt/xilinx/xrt/lib)
@@ -142,6 +170,9 @@ target_compile_definitions(ggml-xdna-objs PUBLIC
 )
 if(GGML_XDNA_HAS_XRT_DEF)
     target_compile_definitions(ggml-xdna-objs PUBLIC GGML_XDNA_HAS_XRT=1)
+endif()
+if(GGML_XDNA_CPU_ACCEPTS_NEG_IDS)
+    target_compile_definitions(ggml-xdna-objs PUBLIC GGML_XDNA_CPU_ACCEPTS_NEG_IDS=1)
 endif()
 target_compile_options(ggml-xdna-objs PRIVATE
     -O3
