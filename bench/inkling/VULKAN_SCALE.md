@@ -149,3 +149,14 @@ Built `test-backend-ops` in existing `build-v1c`. Both requested commands ran un
 **Verdict: inconclusive.** X17's A/B evidence criteria were not met because the low-memory gate prevented both runs. No causal claim about CPU-resident expert copies is made.
 
 Test logs copied to `bench/inkling/logs/v1d/v1d-mul-mat-id.log` and `bench/inkling/logs/v1d/v1d-mul-mat-id-fusion.log` (gitignored).
+
+## V1 A/B
+
+Run date: 2026-11-29. Binary: `~/llama.cpp-vkscale/build-v1c/bin/llama-cli`; model: `~/models/Inkling-2-Mini-UD-Q4_K_M.gguf`; flags: `-ngl 99 -n 32 -v -st --simple-io -p "The capital of France is"` with `GGML_SCHED_DEBUG=2`, `</dev/null`, `timeout 300s`, serialized under `flock /tmp/inkling-model.lock` and `bench/inkling/harness/harness_guarded_run.sh 17`.
+
+| Arm | Exit code | Tokens | Peak GTT | Min MemAvailable | Error |
+|---|---:|---|---:|---:|---|
+| A: op offload (default) | 1 | No | 11532.57 MiB (11.26 GiB) | 2.61 GiB (2734420 kB) | `ErrorDeviceLost` at model load |
+| B: `--no-op-offload` | 1 | No | 11532.57 MiB (11.26 GiB) | 2.63 GiB (2755600 kB) | `ErrorDeviceLost` at model load |
+
+Both arms failed identically during `llama_model_load` (`radv/amdgpu: Not enough memory for command submission.` -> `ggml_vulkan: device lost on Vulkan0` -> `llama_model_load: error loading model: vk::Queue::submit: ErrorDeviceLost`, lines 93584–93586 in both logs) with `Vulkan0 model buffer size = 15360.32 MiB` and `Vulkan_Host model buffer size = 469.31 MiB` (lines 93580–93581). In both arms, `GGML_SCHED_DEBUG=2` during startup graph checks placed all 1,344 `MUL_MAT_ID` expert ops (`blk.0`–`blk.47` `ffn_moe_gate_up` and `ffn_moe_down`, lines 1469–92496) on `Vulkan0` (`[Vulka         ]`), 0 on CPU. `dmesg` returned `Operation not permitted`; `journalctl -k` recorded repeated `amdgpu 0000:04:00.0: [drm] *ERROR* amdgpu_vm_validate() failed.` and `Not enough memory for command submission!` with no GPU reset or wedge. Logs and 1 s CSVs are under `bench/inkling/logs/v1ab/`.
