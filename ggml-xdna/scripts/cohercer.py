@@ -36,7 +36,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-COHERCER_VERSION = "1.0.2"
+COHERCER_VERSION = "1.0.3"
 
 PRESETS: dict[str, dict[str, Any]] = {
     "27b": {
@@ -66,6 +66,13 @@ PRESETS: dict[str, dict[str, Any]] = {
         "globs": ("*Inkling*2*Mini*.gguf", "*inkling2*.gguf"), "profile": "auto",
         "ngl": 99, "ctx": 32768, "kv_type": "q8_0", "alias": "inkling-2-mini",
         "moe": True,
+        # Inkling tuning defaults: derive physical-core pinning at runtime from
+        # sysfs/affinity (8 threads, -C 0xff, --cpu-strict 1 on this 8C/16T host)
+        # and fall back to llama.cpp defaults if topology is unreadable/ambiguous.
+        # cpu_affinity accepts "auto" or {"mask", "range", "strict", "batch_mask",
+        # "batch_range", "batch_strict"} (the -C/-Cr/--cpu-strict and -Cb/-Crb forms).
+        "threads": "auto", "threads_batch": None, "cpu_affinity": "auto",
+        "ubatch": 512, "batch": 2048, "flash_attn": "on", "xdna": True,
     },
 }
 
@@ -73,7 +80,8 @@ MODEL_MODE_HELP: str = (
     "Model modes (serve presets):\n"
     "  27b      Qwen 3.8 27B dense (qwen38-27b profile) - dense memory check\n"
     "  9b       Qwen 3.5 9B dense (qwen35-9b profile) - dense memory check\n"
-    "  inkling  Inkling 2 Mini MoE (auto profile) - MoE --n-cpu-moe preflight"
+    "  inkling  Inkling 2 Mini MoE (auto profile) - MoE --n-cpu-moe preflight, "
+    "physical-core pinning (-t/-C/--cpu-strict)"
 )
 
 KV_BPE: dict[str, float] = {
@@ -176,6 +184,32 @@ VULKAN_NVFP4_SCALE_MARKER = Path("ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_sc
 # Matmul weight types ggml-xdna claims in accel mode (is_npu_supported_weight_dtype in
 # src/ggml-xdna.cpp: the k_types table of src/xdna-seq.cpp minus q8_0 and nvfp4).
 XDNA_WEIGHT_TYPES = frozenset({"bf16", "f16", "q4_0", "q4_k", "q5_k", "q6_k"})
+
+# Environment that registers/controls ggml-xdna. ``serve`` sets these only when
+# the backend is enabled, and drops inherited copies from the child when it is not.
+XDNA_ENV_KEYS: tuple[str, ...] = (
+    "GGML_BACKEND_PATH",
+    "GGML_XDNA_MODE",
+    "GGML_XDNA_PROFILE",
+    "GGML_XDNA_FAST_MATH",
+    "GGML_XDNA_STATS",
+    "GGML_XDNA_STATS_OUT",
+    "GGML_XDNA_LOG_LEVEL",
+)
+
+# Affinity knobs map to llama.cpp's exact flags (common/arg.cpp): -C/--cpu-mask,
+# -Cr/--cpu-range, --cpu-strict, and the -Cb/-Crb/--cpu-strict-batch variants.
+INKLING_TUNING_FLAGS: tuple[tuple[str, str], ...] = (
+    ("threads", "--threads"),
+    ("threads_batch", "--threads-batch"),
+    ("cpu_mask", "--cpu-mask"),
+    ("cpu_range", "--cpu-range"),
+    ("cpu_strict", "--cpu-strict"),
+    ("cpu_mask_batch", "--cpu-mask-batch"),
+    ("cpu_range_batch", "--cpu-range-batch"),
+    ("cpu_strict_batch", "--cpu-strict-batch"),
+    ("flash_attn", "--flash-attn"),
+)
 
 
 class CohercerError(RuntimeError):
@@ -364,6 +398,335 @@ def is_moe_model_mode(preset: dict[str, Any] | None, model_path: str | Path | No
         return True
     # Some MoE GGUFs omit expert_count; fall back to the expert tensor names.
     return bool(moe_expert_bytes_by_layer(gguf.get("tensors") or []))
+
+
+def parse_cpu_list(text: str) -> set[int] | None:
+    """Parse a Linux sysfs cpulist string (e.g. '0,8' or '0-3,8-11') into CPU IDs."""
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    cpus: set[int] = set()
+    for part in cleaned.split(","):
+        token = part.strip()
+        if not token:
+            return None
+        if "-" in token:
+            bounds = token.split("-")
+            if len(bounds) != 2 or not bounds[0].isdigit() or not bounds[1].isdigit():
+                return None
+            lo, hi = int(bounds[0]), int(bounds[1])
+            if lo > hi:
+                return None
+            cpus.update(range(lo, hi + 1))
+        elif token.isdigit():
+            cpus.add(int(token))
+        else:
+            return None
+    return cpus or None
+
+
+def derive_physical_core_affinity(
+    sysfs_cpu_root: str | Path | None = None,
+    allowed_cpus: set[int] | list[int] | tuple[int, ...] | None = None,
+) -> tuple[int, dict[str, Any]] | None:
+    """Derive one logical CPU per physical core within the allowed CPU set.
+
+    Reads Linux sysfs ``thread_siblings_list`` for each allowed online CPU and
+    picks the lowest-numbered allowed sibling per physical core. Returns
+    ``(thread_count, {"mask": hex_mask, "strict": 1})`` or ``None`` if the
+    process affinity or sysfs topology is unreadable or ambiguous.
+    """
+    if allowed_cpus is None:
+        try:
+            allowed = set(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            return None
+    else:
+        try:
+            allowed = {int(c) for c in allowed_cpus}
+        except (TypeError, ValueError):
+            return None
+
+    if not allowed or any(c < 0 for c in allowed):
+        return None
+
+    cpu_root = Path("/sys/devices/system/cpu") if sysfs_cpu_root is None else Path(sysfs_cpu_root)
+    if not cpu_root.is_dir():
+        return None
+
+    seen_groups: set[frozenset[int]] = set()
+    selected_cpus: list[int] = []
+
+    for cpu_id in sorted(allowed):
+        cpu_dir = cpu_root / f"cpu{cpu_id}"
+        online_path = cpu_dir / "online"
+        if online_path.exists():
+            try:
+                if online_path.read_text(encoding="utf-8").strip() == "0":
+                    continue
+            except OSError:
+                return None
+
+        siblings_path = cpu_dir / "topology" / "thread_siblings_list"
+        if not siblings_path.is_file():
+            return None
+        try:
+            siblings = parse_cpu_list(siblings_path.read_text(encoding="utf-8"))
+        except OSError:
+            return None
+        if siblings is None or cpu_id not in siblings:
+            return None
+
+        group = frozenset(siblings)
+        if group not in seen_groups:
+            if any(group & existing for existing in seen_groups):
+                return None
+            seen_groups.add(group)
+            selected_cpus.append(cpu_id)
+
+    if not selected_cpus:
+        return None
+
+    mask = 0
+    for cpu_id in selected_cpus:
+        mask |= 1 << cpu_id
+    return len(selected_cpus), {"mask": hex(mask), "strict": 1}
+
+
+GGML_MAX_N_THREADS = 512
+
+
+def _coerce_cpu_affinity(settings: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize the llama.cpp CPU-affinity flags for the inkling preset."""
+    out: dict[str, Any] = {}
+    for key, flag in (("mask", "--cpu-mask"), ("batch_mask", "--cpu-mask-batch")):
+        value = settings.get(key)
+        if value is None:
+            continue
+        text = str(value)
+        if not re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", text):
+            raise CohercerError(
+                f"{flag} expects hex digits (with optional lowercase 0x prefix), got {text!r}"
+            )
+        out[key] = text
+    for key, flag in (("range", "--cpu-range"), ("batch_range", "--cpu-range-batch")):
+        value = settings.get(key)
+        if value is None:
+            continue
+        text = str(value)
+        if not re.fullmatch(r"\d+-\d+", text):
+            raise CohercerError(f"{flag} expects lo-hi, got {text!r}")
+        lo_str, hi_str = text.split("-", 1)
+        lo, hi = int(lo_str), int(hi_str)
+        if lo > hi:
+            raise CohercerError(f"{flag} expects lo <= hi, got {text!r}")
+        if hi >= GGML_MAX_N_THREADS:
+            raise CohercerError(f"{flag} CPU index must be < {GGML_MAX_N_THREADS}, got {text!r}")
+        out[key] = text
+    for key, flag in (("strict", "--cpu-strict"), ("batch_strict", "--cpu-strict-batch")):
+        value = settings.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            raise CohercerError(f"{flag} expects 0 or 1, got {value!r}")
+        try:
+            number = int(value)
+        except (TypeError, ValueError) as exc:
+            raise CohercerError(f"{flag} expects 0 or 1, got {value!r}") from exc
+        if number not in (0, 1):
+            raise CohercerError(f"{flag} expects 0 or 1, got {value!r}")
+        out[key] = number
+    return out
+
+
+def _affinity_popcount(mask_text: str | None, range_text: str | None) -> int | None:
+    """Return the combined CPU count of a validated mask and/or range, or None."""
+    if mask_text is None and range_text is None:
+        return None
+    bits = 0
+    if mask_text is not None:
+        hex_digits = mask_text[2:] if mask_text.startswith("0x") else mask_text
+        hex_digits = hex_digits[-128:]
+        bits |= int(hex_digits, 16)
+    if range_text is not None:
+        lo_str, hi_str = range_text.split("-", 1)
+        lo, hi = int(lo_str), int(hi_str)
+        bits |= ((1 << (hi - lo + 1)) - 1) << lo
+    return bits.bit_count()
+
+
+def _inkling_tuning_requested(args: argparse.Namespace) -> list[str]:
+    """Return the inkling-only CLI flags the caller actually set."""
+    return [flag for attr, flag in INKLING_TUNING_FLAGS if getattr(args, attr, None) is not None]
+
+
+def resolve_serve_tuning(
+    args: argparse.Namespace,
+    preset: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Resolve the inkling-only serve tuning from preset values and CLI overrides.
+
+    Qwen presets keep their previous command: the tuning flags are rejected, while
+    ``--ubatch``/``--batch`` stay the general serve flags they always were.
+    """
+    is_inkling = bool(preset and preset.get("name") == "inkling")
+    if not is_inkling:
+        requested = _inkling_tuning_requested(args)
+        if getattr(args, "xdna", None) is not None:
+            requested.append("--xdna")
+        if getattr(args, "no_xdna", False):
+            requested.append("--no-xdna")
+        if requested:
+            raise CohercerError(
+                f"{', '.join(requested)} is only supported with --preset inkling "
+                "(inkling-only CPU threads, affinity, flash-attention, and backend loading)."
+            )
+        return {
+            "threads": None,
+            "threads_batch": None,
+            "cpu_affinity": {},
+            "ubatch": int(args.ubatch) if getattr(args, "ubatch", None) is not None else 512,
+            "batch": int(args.batch) if getattr(args, "batch", None) is not None else 2048,
+            "flash_attn": "on",
+            "xdna": True,
+        }
+
+    preset = preset or {}
+    preset_threads = preset.get("threads")
+    preset_affinity_raw = preset.get("cpu_affinity")
+    cli_threads = getattr(args, "threads", None)
+    cli_has_affinity = any(
+        getattr(args, attr, None) is not None
+        for attr in (
+            "cpu_mask", "cpu_range", "cpu_strict",
+            "cpu_mask_batch", "cpu_range_batch", "cpu_strict_batch",
+        )
+    )
+    # Auto thread count and auto affinity are applied only together as the measured pair.
+    # If the user overrides --threads or any affinity key, drop the auto pair completely.
+    auto_pair_allowed = (cli_threads is None) and (not cli_has_affinity)
+    if (preset_threads == "auto" or preset_affinity_raw == "auto") and auto_pair_allowed:
+        topo = derive_physical_core_affinity()
+        topo_threads, topo_affinity = topo if topo is not None else (None, {})
+    else:
+        topo_threads, topo_affinity = (None, {})
+
+    def _pick(attr: str, key: str) -> Any:
+        value = getattr(args, attr, None)
+        return value if value is not None else preset.get(key)
+
+    if cli_threads is not None:
+        threads = cli_threads
+    elif preset_threads == "auto":
+        threads = topo_threads
+    else:
+        threads = preset_threads
+    threads_batch = _pick("threads_batch", "threads_batch")
+    for flag, value in (("--threads", threads), ("--threads-batch", threads_batch)):
+        if value is None:
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError) as exc:
+            raise CohercerError(f"{flag} expects a positive thread count, got {value!r}") from exc
+        if number < 1:
+            raise CohercerError(f"{flag} expects a positive thread count, got {value!r}")
+
+    if preset_affinity_raw == "auto":
+        preset_affinity = topo_affinity
+    elif isinstance(preset_affinity_raw, dict):
+        preset_affinity = preset_affinity_raw
+    else:
+        preset_affinity = {}
+    affinity = _coerce_cpu_affinity({
+        "mask": getattr(args, "cpu_mask", None) if getattr(args, "cpu_mask", None) is not None
+        else preset_affinity.get("mask"),
+        "range": getattr(args, "cpu_range", None) if getattr(args, "cpu_range", None) is not None
+        else preset_affinity.get("range"),
+        "strict": getattr(args, "cpu_strict", None) if getattr(args, "cpu_strict", None) is not None
+        else preset_affinity.get("strict"),
+        "batch_mask": getattr(args, "cpu_mask_batch", None)
+        if getattr(args, "cpu_mask_batch", None) is not None else preset_affinity.get("batch_mask"),
+        "batch_range": getattr(args, "cpu_range_batch", None)
+        if getattr(args, "cpu_range_batch", None) is not None else preset_affinity.get("batch_range"),
+        "batch_strict": getattr(args, "cpu_strict_batch", None)
+        if getattr(args, "cpu_strict_batch", None) is not None else preset_affinity.get("batch_strict"),
+    })
+
+    # When the user supplies a CPU mask/range without --threads, size threads to the
+    # mask/range popcount so llama-server never oversubscribes its default thread count.
+    if threads is None and ("mask" in affinity or "range" in affinity):
+        pop = _affinity_popcount(affinity.get("mask"), affinity.get("range"))
+        if pop:
+            threads = pop
+    if threads_batch is None and ("batch_mask" in affinity or "batch_range" in affinity):
+        batch_pop = _affinity_popcount(affinity.get("batch_mask"), affinity.get("batch_range"))
+        if batch_pop:
+            threads_batch = batch_pop
+
+    ubatch = _pick("ubatch", "ubatch")
+    batch = _pick("batch", "batch")
+    try:
+        ubatch = 512 if ubatch is None else int(ubatch)
+        batch = 2048 if batch is None else int(batch)
+    except (TypeError, ValueError) as exc:
+        raise CohercerError(f"--ubatch and --batch expect integers: {exc}") from exc
+    if ubatch < 1:
+        raise CohercerError(f"--ubatch expects a positive integer, got {ubatch!r}")
+    if batch < 1:
+        raise CohercerError(f"--batch expects a positive integer, got {batch!r}")
+
+    flash_attn = str(_pick("flash_attn", "flash_attn") or "on").lower()
+    if flash_attn not in ("on", "off", "auto"):
+        raise CohercerError(f"--flash-attn expects on, off, or auto, got {flash_attn!r}")
+
+    preset_xdna = preset.get("xdna", True) is not False
+    if getattr(args, "no_xdna", False):
+        xdna = False
+    elif getattr(args, "xdna", None) is not None:
+        xdna = bool(args.xdna)
+    else:
+        xdna = preset_xdna
+    return {
+        "threads": None if threads is None else int(threads),
+        "threads_batch": None if threads_batch is None else int(threads_batch),
+        "cpu_affinity": affinity,
+        "ubatch": ubatch,
+        "batch": batch,
+        "flash_attn": flash_attn,
+        "xdna": xdna,
+    }
+
+
+def _xdna_env_notices(
+    load_xdna: bool,
+    plan_env: dict[str, str],
+    env: dict[str, str] | None = None,
+) -> list[str]:
+    """Explain inherited ggml-xdna environment that serve keeps, drops, or overrides."""
+    current = dict(os.environ if env is None else env)
+    if not load_xdna:
+        inherited = [key for key in XDNA_ENV_KEYS if key in current]
+        if not inherited:
+            return []
+        notes: list[str] = []
+        if "GGML_BACKEND_PATH" in inherited:
+            notes.append(
+                f"ggml-xdna disabled: dropping inherited GGML_BACKEND_PATH={current['GGML_BACKEND_PATH']} "
+                "from the llama-server environment so the backend is not loaded"
+            )
+        others = [key for key in inherited if key != "GGML_BACKEND_PATH"]
+        if others:
+            notes.append(
+                "ggml-xdna disabled: dropping inherited " + ", ".join(others)
+                + " from the llama-server environment"
+            )
+        return notes
+    inherited_path = current.get("GGML_BACKEND_PATH")
+    planned_path = plan_env.get("GGML_BACKEND_PATH")
+    if inherited_path and planned_path and inherited_path != planned_path:
+        return [f"overriding inherited GGML_BACKEND_PATH={inherited_path} with {planned_path}"]
+    return []
 
 
 def _match_preset_from_filename(model_path: Path) -> dict[str, Any] | None:
@@ -1527,6 +1890,11 @@ def build_serve_command(
     log_level: str | int | None = None,
     extra_args: list[str] | None = None,
     n_cpu_moe: int | None = None,
+    threads: int | None = None,
+    threads_batch: int | None = None,
+    cpu_affinity: dict[str, Any] | None = None,
+    flash_attn: str = "on",
+    xdna: bool = True,
 ) -> dict[str, Any]:
     """Build exact llama-server argv and GGML_XDNA_* environment for hybrid Vulkan0+XDNA0 serving."""
     sdir = Path(state_dir)
@@ -1540,7 +1908,7 @@ def build_serve_command(
         "-dev", "Vulkan0",
         "-ngl", str(int(ngl)),
         "-c", str(int(ctx)),
-        "-fa", "on",
+        "-fa", flash_attn,
         "-ctk", kv_type,
         "-ctv", kv_type,
         "-ub", str(int(ubatch)),
@@ -1551,6 +1919,21 @@ def build_serve_command(
         "--jinja",
         "--webui" if webui else "--no-webui",
     ]
+    if threads is not None:
+        argv.extend(["-t", str(int(threads))])
+    if threads_batch is not None:
+        argv.extend(["-tb", str(int(threads_batch))])
+    for flag, key in (
+        ("-C", "mask"),
+        ("-Cr", "range"),
+        ("--cpu-strict", "strict"),
+        ("-Cb", "batch_mask"),
+        ("-Crb", "batch_range"),
+        ("--cpu-strict-batch", "batch_strict"),
+    ):
+        value = (cpu_affinity or {}).get(key)
+        if value is not None:
+            argv.extend([flag, str(value)])
     if alias:
         argv.extend(["--alias", alias])
     # A user-supplied CPU-MoE flag in extra_args always wins over the computed value.
@@ -1566,20 +1949,25 @@ def build_serve_command(
                 raise CohercerError("--mlock is forbidden for unified-memory APU hybrid serving")
             argv.append(item)
 
-    eff_log_level = str(log_level) if log_level is not None else os.environ.get("GGML_XDNA_LOG_LEVEL", "2")
-    env = {
-        "GGML_BACKEND_PATH": str(backend_so),
-        "GGML_XDNA_MODE": "accel",
-        "GGML_XDNA_PROFILE": profile or "auto",
-        "GGML_XDNA_FAST_MATH": "1",
-        "GGML_XDNA_STATS": "1",
-        "GGML_XDNA_STATS_OUT": str(stats_out),
-        "GGML_XDNA_LOG_LEVEL": eff_log_level,
-    }
+    env: dict[str, str] = {}
+    if xdna:
+        eff_log_level = (
+            str(log_level) if log_level is not None else os.environ.get("GGML_XDNA_LOG_LEVEL", "2")
+        )
+        env = {
+            "GGML_BACKEND_PATH": str(backend_so),
+            "GGML_XDNA_MODE": "accel",
+            "GGML_XDNA_PROFILE": profile or "auto",
+            "GGML_XDNA_FAST_MATH": "1",
+            "GGML_XDNA_STATS": "1",
+            "GGML_XDNA_STATS_OUT": str(stats_out),
+            "GGML_XDNA_LOG_LEVEL": eff_log_level,
+        }
     return {
         "argv": argv,
         "env": env,
         "stats_out": str(stats_out),
+        "xdna": bool(xdna),
     }
 
 
@@ -1867,8 +2255,12 @@ def _probe_xrt_smi() -> dict[str, Any]:
     return info
 
 
-def collect_doctor_report() -> dict[str, Any]:
-    """Gather full local environment, hardware, driver, binary, profile, and model checks."""
+def collect_doctor_report(load_xdna: bool = True) -> dict[str, Any]:
+    """Gather full local environment, hardware, driver, binary, profile, and model checks.
+
+    ``load_xdna`` mirrors ``serve``'s backend choice: when False the report says
+    the plugin is disabled instead of requiring it to exist.
+    """
     repo_root = get_repo_root()
     accel_dev = Path("/dev/accel/accel0")
     accel_exists = accel_dev.exists()
@@ -1896,10 +2288,14 @@ def collect_doctor_report() -> dict[str, Any]:
         binaries[bname] = {"path": str(bp) if bp else None, "found": bp is not None}
 
     backend_so = discover_backend_so(repo_root=repo_root)
+    env_disabled = os.environ.get("GGML_XDNA_DISABLE", "").strip() == "1"
+    xdna_enabled = load_xdna and not env_disabled
     backend_info = {
         "path": str(backend_so),
         "found": backend_so.is_file(),
         "size_bytes": backend_so.stat().st_size if backend_so.is_file() else None,
+        "xdna_enabled": xdna_enabled,
+        "disabled_reason": None if xdna_enabled else ("--no-xdna" if not load_xdna else "GGML_XDNA_DISABLE=1"),
     }
 
     cache_dir = get_cache_dir()
@@ -1933,7 +2329,7 @@ def collect_doctor_report() -> dict[str, Any]:
     checks_ok = (
         accel_rw
         and xrt_info["available"]
-        and backend_info["found"]
+        and (backend_info["found"] or not xdna_enabled)
         and binaries["llama-server"]["found"]
     )
     return {
@@ -1965,7 +2361,7 @@ def collect_doctor_report() -> dict[str, Any]:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    report = collect_doctor_report()
+    report = collect_doctor_report(load_xdna=not args.no_xdna)
     if args.json:
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else 1
@@ -2008,7 +2404,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  {mark(binfo['found']):<6} {bname:<15} : {binfo['path'] or 'not found'}")
     bk = report["backend"]
     size_note = f" ({bk['size_bytes'] // 1024} KiB)" if bk["size_bytes"] else ""
-    print(f"  {mark(bk['found']):<6} libggml-xdna.so : {bk['path']}{size_note}")
+    if bk.get("xdna_enabled"):
+        print(f"  {mark(bk['found']):<6} libggml-xdna.so : {bk['path']}{size_note}")
+    elif bk.get("disabled_reason") == "GGML_XDNA_DISABLE=1":
+        print(
+            "  [INFO] libggml-xdna.so : disabled (GGML_XDNA_DISABLE=1); "
+            "plugin self-disables at load (serve still sets GGML_BACKEND_PATH/GGML_XDNA_* unless --no-xdna)"
+        )
+    else:
+        print(
+            f"  [INFO] libggml-xdna.so : disabled ({bk.get('disabled_reason')}); "
+            "serve will not set GGML_BACKEND_PATH/GGML_XDNA_*"
+        )
 
     if report["profiles"]:
         prof_str = ", ".join(f"{p['name']} ({p['xclbin_count']} xclbins)" for p in report["profiles"])
@@ -2280,13 +2687,17 @@ def _resolve_serve_cpu_moe(
     kv_type: str,
     llama_server: Path | None = None,
     backend_so: Path | None = None,
+    ubatch: int = 512,
+    xdna: bool | None = None,
 ) -> tuple[int | None, dict[str, Any] | None]:
     """Return (``--n-cpu-moe`` value to add, MoE preflight report or None for non-MoE).
 
     Passthrough ``-c``/``-ngl``/``-ctk``/``-ctv``/``-np``/``-ub``/``-kvu``/``-lm``/
     ``--no-host``/``--swa-full`` change the estimate because llama-server honors
-    them over the cohercer defaults. The estimate only warns; it refuses a launch
-    only with ``--strict-preflight`` (and not ``--force``).
+    them over the cohercer defaults. ``ubatch`` is the resolved serve micro-batch
+    and ``xdna`` the resolved backend choice (``None`` probes the plugin). The
+    estimate only warns; it refuses a launch only with ``--strict-preflight``
+    (and not ``--force``).
     """
     user_n = _user_cpu_moe_from_args(args.n_cpu_moe, args.extra_arg)
     extra = list(args.extra_arg)
@@ -2294,7 +2705,7 @@ def _resolve_serve_cpu_moe(
         eff_ctx = int(_last_flag_value(extra, ("-c", "--ctx-size"), str(ctx)))
         parallel = int(_last_flag_value(extra, ("-np", "--parallel"), str(args.parallel)))
         eff_ngl = int(_last_flag_value(extra, ("-ngl", "--gpu-layers", "--n-gpu-layers"), str(ngl)))
-        ubatch = int(_last_flag_value(extra, ("-ub", "--ubatch-size"), str(args.ubatch)))
+        ubatch = int(_last_flag_value(extra, ("-ub", "--ubatch-size"), str(ubatch)))
     except ValueError as exc:
         raise CohercerError(f"Invalid integer in llama-server passthrough arguments: {exc}") from exc
     # llama-server: automatic slot count means 4 slots sharing one KV stream.
@@ -2338,7 +2749,7 @@ def _resolve_serve_cpu_moe(
                 # AUTO resolves to no mmap on this iGPU, so only an explicit mode maps the file.
                 mmap=load_mode in ("mmap", "mmap+mlock"),
                 no_host=no_host,
-                xdna=xdna_backend_active(backend_so),
+                xdna=xdna_backend_active(backend_so) if xdna is None else xdna,
             )
         except GgufMetadataError as exc:
             # Unreadable header: the dense preflight / llama-server will report it.
@@ -2376,16 +2787,21 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     )
     ctx = args.ctx if args.ctx is not None else (int(preset["ctx"]) if preset else 16384)
     kv_type = args.kv_type if args.kv_type is not None else (str(preset["kv_type"]) if preset else "q8_0")
+    ubatch = args.ubatch
+    if ubatch is None:
+        ubatch = int(preset["ubatch"]) if preset and preset.get("ubatch") is not None else 512
+    server, backend_so = select_serve_toolchain(preset, get_repo_root())
     if args.assume_vulkan_nvfp4_scale:
         capable, reason = True, "--assume-vulkan-nvfp4-scale"
     else:
         # Probe exactly the tree the user names, even if it has no llama-server built.
-        server = (
-            Path(args.llama_dir).expanduser() / "llama-server"
-            if args.llama_dir
-            else select_serve_toolchain(preset, get_repo_root())[0]
-        )
+        if args.llama_dir:
+            server = Path(args.llama_dir).expanduser() / "llama-server"
         capable, reason = probe_vulkan_nvfp4_scale(server)
+    # Model the same backend choice serve makes: --no-xdna and the preset's xdna
+    # key turn it off, otherwise the selected plugin must exist and not be disabled.
+    xdna_wanted = not args.no_xdna and not (preset and preset.get("xdna") is False)
+    xdna = xdna_wanted and xdna_backend_active(backend_so)
     report = run_moe_preflight(
         model_path,
         ctx=ctx,
@@ -2395,10 +2811,16 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         ngl=args.ngl if args.ngl is not None else (int(preset["ngl"]) if preset else None),
         vulkan_nvfp4_scale=capable,
         no_host=args.no_host,
-        xdna=not args.no_xdna and xdna_backend_active(select_serve_toolchain(preset, get_repo_root())[1]),
+        ubatch=ubatch,
+        xdna=xdna,
     )
     if report["applicable"]:
         report["vulkan_probe"] = reason
+        if not xdna:
+            report.setdefault("notes", []).append(
+                "ggml-xdna backend is not modeled: --no-xdna, the preset xdna=false key, "
+                "or an unavailable plugin disables XDNA_Host placement."
+            )
     if args.json:
         print(json.dumps(report, indent=2))
     elif report["applicable"]:
@@ -2441,11 +2863,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
     profile = args.profile if args.profile is not None else (str(preset["profile"]) if preset else "auto")
     alias = args.alias if args.alias is not None else (str(preset["alias"]) if preset else model_path.stem)
 
+    tuning = resolve_serve_tuning(args, preset)
+    ubatch, batch = tuning["ubatch"], tuning["batch"]
+    load_xdna = tuning["xdna"]
+
     llama_server, backend_so = select_serve_toolchain(preset, repo_root)
     moe_mode = is_moe_model_mode(preset, model_path)
     if moe_mode:
         n_cpu_moe, moe_report = _resolve_serve_cpu_moe(
-            args, model_path, ngl=ngl, ctx=ctx, kv_type=kv_type, llama_server=llama_server, backend_so=backend_so
+            args, model_path, ngl=ngl, ctx=ctx, kv_type=kv_type, llama_server=llama_server,
+            backend_so=backend_so, ubatch=ubatch,
+            xdna=load_xdna and xdna_backend_active(backend_so),
         )
     else:
         # Non-MoE model modes (Qwen presets, dense GGUFs): skip the expert-aware
@@ -2464,7 +2892,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             kv_type=kv_type,
         )
 
-    if not backend_so.is_file() and not args.dry_run:
+    if load_xdna and not backend_so.is_file() and not args.dry_run:
         hint = "./cohercer install"
         if backend_so.parent.name == "build-v3":
             hint += " --llama-dir ~/llama.cpp-inkling --build-dir ggml-xdna/build-v3"
@@ -2490,13 +2918,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
         profile=profile,
         reasoning=args.reasoning,
         reasoning_format=args.reasoning_format,
-        ubatch=args.ubatch,
-        batch=args.batch,
+        ubatch=ubatch,
+        batch=batch,
         parallel=args.parallel,
         webui=not args.no_webui,
         extra_args=args.extra_arg,
         n_cpu_moe=n_cpu_moe,
+        threads=tuning["threads"],
+        threads_batch=tuning["threads_batch"],
+        cpu_affinity=tuning["cpu_affinity"],
+        flash_attn=tuning["flash_attn"],
+        xdna=load_xdna,
     )
+    notices = _xdna_env_notices(load_xdna, plan["env"])
 
     if args.dry_run:
         summary = {
@@ -2516,14 +2950,30 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "env": plan["env"],
             "argv": plan["argv"],
         }
+        if preset and preset.get("name") == "inkling":
+            summary["xdna"] = load_xdna
+            summary["tuning"] = {
+                "threads": tuning["threads"],
+                "threads_batch": tuning["threads_batch"],
+                "cpu_affinity": tuning["cpu_affinity"] or None,
+                "ubatch": ubatch,
+                "batch": batch,
+                "flash_attn": tuning["flash_attn"],
+            }
+        if notices:
+            summary["notices"] = notices
         if moe_report is not None:
             summary["moe_preflight"] = moe_report
         if args.json:
             print(json.dumps(summary, indent=2))
         else:
             print("cohercer serve --dry-run (no process started, state_dir untouched):")
+            if not load_xdna:
+                print("  ggml-xdna=disabled (no GGML_BACKEND_PATH/GGML_XDNA_* env; llama-server runs stock)")
             for k, v in plan["env"].items():
                 print(f"  {k}={v}")
+            for notice in notices:
+                print(f"  note: {notice}")
             print(f"  CMD: {' '.join(plan['argv'])}")
         return 0
 
@@ -2546,8 +2996,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
     # Clear stale stats from previous runs so status/stop always reflect the active run.
     stats_file.unlink(missing_ok=True)
 
+    for notice in notices:
+        print(f"note: {notice}", file=sys.stderr)
     child_env = dict(os.environ)
     child_env.update(plan["env"])
+    if not load_xdna:
+        for key in XDNA_ENV_KEYS:
+            child_env.pop(key, None)
 
     def _write_state(proc_pid: int) -> None:
         pid_file.write_text(f"{proc_pid}\n", encoding="utf-8")
@@ -2982,6 +3437,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", help="Check kernel, /dev/accel/accel0, xrt-smi, GTT/UMA, binaries, and profiles.")
     p_doc.add_argument("--json", action="store_true", help="Emit JSON report.")
+    p_doc.add_argument(
+        "--no-xdna", action="store_true",
+        help="Report the ggml-xdna backend as disabled (serve will not load it).",
+    )
     p_doc.set_defaults(func=cmd_doctor)
 
     p_inst = sub.add_parser("install", help="Build libggml-xdna.so, run CTest, and optionally setup IRON/profiles.")
@@ -3006,6 +3465,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--ctx", type=int, help="Context size (default: preset ctx, else 16384).")
     p_pre.add_argument("--kv-type", choices=("q8_0", "f16", "q4_0"), help="KV cache data type (default: preset, else q8_0).")
     p_pre.add_argument("--parallel", type=int, default=1, help="Number of decoding slots (default: 1).")
+    p_pre.add_argument(
+        "--ubatch", type=int, default=None,
+        help="Physical micro-batch size used to size sliding-window KV (default: preset, else 512).",
+    )
     p_pre.add_argument("--n-cpu-moe", type=int, default=None, help="Check this N instead of selecting one.")
     p_pre.add_argument("--ngl", type=int, help="GPU offload layers (default: preset, else all).")
     p_pre.add_argument("--no-host", action="store_true", help="Model llama-server --no-host (no Vulkan_Host buffer).")
@@ -3043,9 +3506,60 @@ def build_parser() -> argparse.ArgumentParser:
         default="deepseek",
         help="Reasoning extraction format passed to llama-server (default: deepseek).",
     )
-    p_srv.add_argument("--ubatch", type=int, default=512, help="Physical micro-batch size (default: 512).")
-    p_srv.add_argument("--batch", type=int, default=2048, help="Logical batch size (default: 2048).")
+    p_srv.add_argument(
+        "--ubatch", type=int, default=None,
+        help="Physical micro-batch size (default: inkling preset, else 512).",
+    )
+    p_srv.add_argument(
+        "--batch", type=int, default=None,
+        help="Logical batch size (default: inkling preset, else 2048).",
+    )
     p_srv.add_argument("--parallel", type=int, default=1, help="Number of decoding slots (default: 1).")
+    p_srv.add_argument(
+        "--threads", type=int, default=None,
+        help="Inkling only: CPU generation threads (llama-server -t; drops auto affinity).",
+    )
+    p_srv.add_argument(
+        "--threads-batch", type=int, default=None,
+        help="Inkling only: CPU batch/prompt threads (llama-server -tb).",
+    )
+    p_srv.add_argument(
+        "--cpu-mask", default=None,
+        help="Inkling only: CPU affinity hex mask, lowercase 0x (llama-server -C; drops auto pair and sizes -t to popcount unless --threads is set).",
+    )
+    p_srv.add_argument(
+        "--cpu-range", default=None,
+        help="Inkling only: CPU affinity range lo-hi with lo <= hi < 512 (llama-server -Cr; drops auto pair and sizes -t to count unless --threads is set).",
+    )
+    p_srv.add_argument(
+        "--cpu-strict", type=int, choices=(0, 1), default=None,
+        help="Inkling only: strict CPU placement (llama-server --cpu-strict; drops auto pair).",
+    )
+    p_srv.add_argument(
+        "--cpu-mask-batch", default=None,
+        help="Inkling only: batch CPU affinity hex mask, lowercase 0x (llama-server -Cb; drops auto pair and sizes -tb to popcount unless --threads-batch is set).",
+    )
+    p_srv.add_argument(
+        "--cpu-range-batch", default=None,
+        help="Inkling only: batch CPU affinity range lo-hi with lo <= hi < 512 (llama-server -Crb; drops auto pair and sizes -tb to count unless --threads-batch is set).",
+    )
+    p_srv.add_argument(
+        "--cpu-strict-batch", type=int, choices=(0, 1), default=None,
+        help="Inkling only: strict batch CPU placement (llama-server --cpu-strict-batch; drops auto pair).",
+    )
+    p_srv.add_argument(
+        "--flash-attn", choices=("on", "off", "auto"), default=None,
+        help="Inkling only: flash attention mode (default: inkling preset, else on).",
+    )
+    p_srv_xdna = p_srv.add_mutually_exclusive_group()
+    p_srv_xdna.add_argument(
+        "--xdna", action="store_true", default=None,
+        help="Inkling only: force loading ggml-xdna even when the preset disables it.",
+    )
+    p_srv_xdna.add_argument(
+        "--no-xdna", action="store_true", default=False,
+        help="Inkling only: do not set GGML_BACKEND_PATH/GGML_XDNA_* (stock llama-server).",
+    )
     p_srv.add_argument("--no-webui", action="store_true", help="Disable llama-server Web UI.")
     p_srv.add_argument("--daemon", action="store_true", help="Run in background and wait for /health readiness.")
     p_srv.add_argument("--startup-timeout", type=int, default=180, help="Daemon health wait timeout in seconds.")
