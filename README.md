@@ -94,7 +94,7 @@ It parses only the GGUF v2/v3 metadata header (never loading tensor weights), ev
 | [`plans/01_local_admin_agent/`](./plans/01_local_admin_agent/) | Plan 1: Local Admin Agent stack & test suite |
 | [`plans/02_hybrid_gui_council/`](./plans/02_hybrid_gui_council/) | Plan 2: Hybrid GUI & dual-accelerator runtime experiments |
 | [`run_tests.sh`](./run_tests.sh) | Top-level test runner across all workspace suites |
-| [`CHANGELOG.md`](./CHANGELOG.md) | Release history (`v1.0.1`) |
+| [`CHANGELOG.md`](./CHANGELOG.md) | Release history (`v1.0.3`) |
 | [`LICENSE`](./LICENSE) | MIT License |
 
 ## Running Tests
