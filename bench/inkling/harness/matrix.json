@@ -1,0 +1,1394 @@
+{
+  "schema": "ggml-xdna/inkling-c2-matrix/v2",
+  "source": "ggml-xdna/docs/review/C2-redteam-rebuttal.md#4-definitive-test-matrix",
+  "plan": "ggml-xdna/docs/inkling2_npu_plan_v2.md",
+  "model": "/home/eternal_whisker/models/Inkling-2-Mini-UD-Q4_K_M.gguf",
+  "model_guard": {
+    "flock": "/tmp/inkling-model.lock",
+    "min_mem_available_gib": 17,
+    "check": "harness_guarded_run.sh runs inside the flock; MemAvailable is read after the lock is held",
+    "semantics": "cooperative: the model flock serialises harness model rows only, and MemAvailable is sampled once after the lock and before exec. Unrelated processes are not blocked and can allocate in the gap. Mid-run pressure is caught only by the W0 collector gates (min MemAvailable during each run), not by the guard."
+  },
+  "checks": [
+    {
+      "id": "W0-baseline-mem",
+      "item": "W0",
+      "name": "Baseline & memory telemetry: 4 configs x 3 repeats, median decision, peak GTT/RSS/VmLck, idle baseline, paging gates",
+      "binary": "stock-inkling",
+      "requires_model": true,
+      "timeout_sec": 3600,
+      "commands": [
+        {
+          "label": "xdna-probe-json",
+          "argv": [
+            "{XDNA_BUILD}/xdna-probe",
+            "--quick",
+            "--json"
+          ]
+        },
+        {
+          "label": "mem-env",
+          "shell": "ulimit -l; awk '/MemTotal|MemAvailable|SwapTotal/ {print}' /proc/meminfo; if [ -r /sys/class/drm/card1/device/mem_info_gtt_used ]; then echo \"GTT_USED $(cat /sys/class/drm/card1/device/mem_info_gtt_used)\"; else echo \"GTT_USED unavailable\"; fi"
+        },
+        {
+          "label": "vulkan-off",
+          "argv": [
+            "{PY}",
+            "{HARNESS}/mem_collect.py",
+            "--label",
+            "vulkan-off",
+            "--out",
+            "{WORK}/w0-vulkan-off.json",
+            "--repeats",
+            "3",
+            "--expect",
+            "pp512,pp2048,pp8192,tg128",
+            "--",
+            "{INKLING_BIN}/llama-bench",
+            "-m",
+            "{MODEL}",
+            "-p",
+            "512,2048,8192",
+            "-n",
+            "128",
+            "-ngl",
+            "99",
+            "-ncmoe",
+            "7",
+            "-dev",
+            "Vulkan0",
+            "-r",
+            "1",
+            "-o",
+            "json"
+          ],
+          "env": {
+            "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+            "GGML_XDNA_MODE": "off",
+            "GGML_XDNA_PROFILE": "inkling2-mini"
+          }
+        },
+        {
+          "label": "cpu-only",
+          "argv": [
+            "{PY}",
+            "{HARNESS}/mem_collect.py",
+            "--label",
+            "cpu-only",
+            "--out",
+            "{WORK}/w0-cpu-only.json",
+            "--repeats",
+            "3",
+            "--expect",
+            "pp512,pp2048,pp8192,tg128",
+            "--",
+            "{INKLING_BIN}/llama-bench",
+            "-m",
+            "{MODEL}",
+            "-p",
+            "512,2048,8192",
+            "-n",
+            "128",
+            "-ngl",
+            "0",
+            "-r",
+            "1",
+            "-o",
+            "json"
+          ],
+          "env": {
+            "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+            "GGML_XDNA_MODE": "off",
+            "GGML_XDNA_PROFILE": "inkling2-mini"
+          }
+        },
+        {
+          "label": "no-xdna-library",
+          "argv": [
+            "{PY}",
+            "{HARNESS}/mem_collect.py",
+            "--label",
+            "no-xdna-library",
+            "--out",
+            "{WORK}/w0-no-xdna-library.json",
+            "--repeats",
+            "3",
+            "--expect",
+            "pp512,pp2048,pp8192,tg128",
+            "--",
+            "{INKLING_BIN}/llama-bench",
+            "-m",
+            "{MODEL}",
+            "-p",
+            "512,2048,8192",
+            "-n",
+            "128",
+            "-ngl",
+            "99",
+            "-ncmoe",
+            "7",
+            "-dev",
+            "Vulkan0",
+            "-r",
+            "1",
+            "-o",
+            "json"
+          ],
+          "unset_env": [
+            "GGML_BACKEND_PATH",
+            "GGML_XDNA_MODE",
+            "GGML_XDNA_PROFILE"
+          ]
+        },
+        {
+          "label": "override-tensor-ot",
+          "argv": [
+            "{PY}",
+            "{HARNESS}/mem_collect.py",
+            "--label",
+            "override-tensor-ot",
+            "--out",
+            "{WORK}/w0-override-tensor-ot.json",
+            "--repeats",
+            "3",
+            "--expect",
+            "pp512,tg128",
+            "--",
+            "{INKLING_BIN}/llama-bench",
+            "-m",
+            "{MODEL}",
+            "-p",
+            "512",
+            "-n",
+            "128",
+            "-ngl",
+            "99",
+            "-ncmoe",
+            "0",
+            "-dev",
+            "Vulkan0",
+            "-ot",
+            "blk\\.(6|7|8|9|10|11|12|13|14|15|16|17)\\.ffn_.*_exps=CPU",
+            "-r",
+            "1",
+            "-o",
+            "json"
+          ],
+          "env": {
+            "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+            "GGML_XDNA_MODE": "off",
+            "GGML_XDNA_PROFILE": "inkling2-mini"
+          }
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "\"g_clk\"",
+          "MemAvailable",
+          "GTT_USED [0-9]",
+          "MEM COLLECTOR: PASS label=vulkan-off",
+          "MEM COLLECTOR: PASS label=cpu-only",
+          "MEM COLLECTOR: PASS label=no-xdna-library",
+          "MEM COLLECTOR: PASS label=override-tensor-ot"
+        ],
+        "none": [
+          "GTT_USED unavailable",
+          "MEM COLLECTOR: FAIL"
+        ]
+      }
+    },
+    {
+      "id": "W1-q80-t1",
+      "item": "W1",
+      "status": "deferred",
+      "reason": "Plan v2 section 4 cuts Q8_0 NPU T1 kernel work from current scope; no numerical/dispatch acceptance is claimed by this row.",
+      "name": "Q8_0 T1 dequant + GEMM vs FP64 (M 32/64/128, K 1152, N 384/1152/2048) + probe GOps/s",
+      "binary": "ggml-xdna",
+      "requires_model": false,
+      "timeout_sec": 1200,
+      "commands": [
+        {
+          "label": "host-tests",
+          "argv": [
+            "{XDNA_BUILD}/test_aie_dequant_host"
+          ]
+        },
+        {
+          "label": "probe",
+          "argv": [
+            "{XDNA_BUILD}/xdna-probe",
+            "--quick",
+            "--json"
+          ]
+        },
+        {
+          "label": "shape-coverage",
+          "shell": "grep -nE '1152|2048|384' {XDNA}/tests/test_aie_dequant_host.cpp"
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "\\[DEQUANT Q8_0\\].*PASS",
+          "\\[GEMM q80_.*PASS",
+          "\"g_clk\""
+        ]
+      }
+    },
+    {
+      "id": "W2-nvfp4-t1",
+      "item": "W2",
+      "status": "deferred",
+      "reason": "Plan v2: NPU T1 NVFP4 kernel/dispatch is not a current acceptance row. Vulkan NVFP4 .scale correctness is covered by V0 and V1 on real output.",
+      "name": "NVFP4 T1 dequant + GEMM vs FP64 (ue4m3 LUT, .scale, K 1152/2048, zero NaN)",
+      "binary": "ggml-xdna",
+      "requires_model": false,
+      "timeout_sec": 1200,
+      "commands": [
+        {
+          "label": "host-tests",
+          "argv": [
+            "{XDNA_BUILD}/test_aie_dequant_host"
+          ]
+        },
+        {
+          "label": "probe",
+          "argv": [
+            "{XDNA_BUILD}/xdna-probe",
+            "--quick",
+            "--json"
+          ]
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "(?i)\\[dequant nvfp4\\].*PASS",
+          "(?i)\\[gemm nvfp4.*PASS",
+          "(?i)ue4m3",
+          "\"g_clk\""
+        ],
+        "none": [
+          "\\bNaN\\b"
+        ]
+      }
+    },
+    {
+      "id": "W3-expert-route",
+      "item": "W3",
+      "name": "Expert route: HAX + seq validator + MUL_MAT_ID batching and src[3..4] aliasing",
+      "binary": "ggml-xdna",
+      "requires_model": false,
+      "timeout_sec": 900,
+      "commands": [
+        {
+          "label": "hax-routing",
+          "argv": [
+            "{XDNA_BUILD}/test_hax_routing"
+          ],
+          "min_mem_available_gib": 3.5
+        },
+        {
+          "label": "seq-validator",
+          "argv": [
+            "{XDNA_BUILD}/test_seq_validator"
+          ]
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "=== \\d+ checks, 0 failure\\(s\\) ===",
+          "RESULT: PASS",
+          "\\[test\\] MUL_MAT_ID supports_op routing: plain accept, ids required, ACCEL M gate: PASS",
+          "\\[test\\] MUL_MAT_ID src\\[3\\] weight scale rejected: PASS",
+          "\\[test\\] MUL_MAT_ID src\\[4\\] activation scale rejected: PASS",
+          "\\[test\\] MUL_MAT_ID graph fallback counters: plain node above/below threshold: PASS",
+          "\\[test\\] MUL_MAT_ID scaled graph \\(src\\[3\\]\\+src\\[4\\]\\): HAX route, parity with CPU: PASS",
+          "\\[test\\] MUL_MAT_ID two MUL_MAT_ID nodes share weights: fallback counters and CPU parity: PASS",
+          "\\[test\\] MUL_MAT_ID token counts, expert counts, -1 ids, ids view, strided activations: CPU parity: PASS",
+          "\\[test\\] MUL_MAT_ID src\\[3\\]/src\\[4\\] scale layouts, dtypes, zero shapes, off/auto/accel routing: PASS",
+          "\\[test\\] MUL_MAT_ID neg-ids-stock-cpu: KNOWN-BUG \\(aborts in CPU fallback\\)"
+        ]
+      }
+    },
+    {
+      "id": "W4-profile",
+      "item": "W4",
+      "name": "Inkling profile auto-detect (48 virtual / 24 physical layers) and XDNA_Host RAM budget",
+      "binary": "ggml-xdna",
+      "requires_model": false,
+      "timeout_sec": 900,
+      "commands": [
+        {
+          "label": "python-suite",
+          "argv": [
+            "{PY}",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "ggml-xdna/tests/py",
+            "-t",
+            "ggml-xdna"
+          ],
+          "cwd": "{REPO}"
+        },
+        {
+          "label": "profile-list",
+          "argv": [
+            "{PY}",
+            "{XDNA}/scripts/build_model_profile.py",
+            "--list-profiles"
+          ]
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "^OK",
+          "inkling2-mini",
+          "inkling2_loop"
+        ]
+      }
+    },
+    {
+      "id": "W5-cohercer-build",
+      "item": "W5",
+      "name": "Cohercer/build: ./run_tests.sh, v3 CMake cache points at stock llama.cpp-inkling, API version declared 2|3",
+      "binary": "ggml-xdna",
+      "requires_model": false,
+      "timeout_sec": 3600,
+      "commands": [
+        {
+          "label": "run-tests",
+          "argv": [
+            "bash",
+            "{REPO}/run_tests.sh"
+          ],
+          "cwd": "{REPO}",
+          "min_mem_available_gib": 3.5
+        },
+        {
+          "label": "v3-cmake-cache",
+          "shell": "grep -nE '^LLAMA_CPP_DIR:PATH=.*/llama\\.cpp-inkling$' {XDNA_BUILD_V3}/CMakeCache.txt"
+        },
+        {
+          "label": "api-version-decl",
+          "shell": "grep -nE 'static_assert\\(GGML_BACKEND_API_VERSION == 2 \\|\\| GGML_BACKEND_API_VERSION == 3' {XDNA}/CMakeLists.txt"
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "100% tests passed",
+          "LLAMA_CPP_DIR:PATH=.*/llama\\.cpp-inkling$",
+          "static_assert\\(GGML_BACKEND_API_VERSION == 2"
+        ]
+      }
+    },
+    {
+      "id": "W6-suite-coverage",
+      "item": "W6",
+      "name": "All five CTest binaries pass on v2 and v3 builds (exactly 5/5 selected and passed on each)",
+      "binary": "ggml-xdna",
+      "requires_model": false,
+      "timeout_sec": 900,
+      "commands": [
+        {
+          "label": "ctest-v2",
+          "argv": [
+            "ctest",
+            "--test-dir",
+            "{XDNA_BUILD}",
+            "--output-on-failure",
+            "-R",
+            "^(ref_gemm_fp64|test_weights_usage|test_seq_validator|test_aie_dequant_host|test_hax_routing)$"
+          ],
+          "min_mem_available_gib": 3.5
+        },
+        {
+          "label": "ctest-v3",
+          "argv": [
+            "ctest",
+            "--test-dir",
+            "{XDNA_BUILD_V3}",
+            "--output-on-failure",
+            "-R",
+            "^(ref_gemm_fp64|test_weights_usage|test_seq_validator|test_aie_dequant_host|test_hax_routing)$"
+          ],
+          "min_mem_available_gib": 3.5
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "at_least": [
+          {
+            "pattern": "100% tests passed out of 5",
+            "count": 2
+          }
+        ],
+        "none": [
+          "tests failed out of [1-9]",
+          "No tests were found"
+        ]
+      }
+    },
+    {
+      "id": "V0-vulkan-scale",
+      "item": "V0",
+      "name": "Vulkan NVFP4 .scale MUL_MAT_ID cases (n 1..512, k 1152, scale_gran 1/2, skip, dup, BF16 acc)",
+      "binary": "vkscale",
+      "requires_model": false,
+      "timeout_sec": 1800,
+      "commands": [
+        {
+          "label": "support-probe",
+          "argv": [
+            "{VKSCALE_BIN}/test-backend-ops",
+            "support",
+            "-b",
+            "Vulkan0",
+            "-o",
+            "MUL_MAT_ID"
+          ]
+        },
+        {
+          "label": "nvfp4-tests",
+          "argv": [
+            "{VKSCALE_BIN}/test-backend-ops",
+            "test",
+            "-b",
+            "Vulkan0",
+            "-o",
+            "MUL_MAT_ID",
+            "-p",
+            "type_a=nvfp4"
+          ]
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "Backend Vulkan0: .*OK",
+          "MUL_MAT_ID\\(type_a=nvfp4[^)]*scale_gran=1",
+          "MUL_MAT_ID\\(type_a=nvfp4[^)]*scale_gran=2",
+          "MUL_MAT_ID\\(type_a=nvfp4[^)]*skip=1",
+          "MUL_MAT_ID\\(type_a=nvfp4[^)]*ids_offset=1",
+          "MUL_MAT_ID\\(type_a=nvfp4[^)]*scale_view=1",
+          "MUL_MAT_ID\\(type_a=nvfp4[^)]*k=1152",
+          "MUL_MAT_ID\\(type_a=nvfp4[^)]*n=512",
+          "MUL_MAT_ID\\(type_a=nvfp4[^)]*b=0",
+          "MUL_MAT_ID\\(type_a=nvfp4[^)]*b=1",
+          "nvfp4.*OK"
+        ]
+      }
+    },
+    {
+      "id": "APIv3-safety",
+      "item": "API v3",
+      "name": "API v3 safety: weights usage + >2 GiB multi_buffer / set_tensor_n / zero-size probe",
+      "binary": "ggml-xdna",
+      "requires_model": false,
+      "timeout_sec": 900,
+      "commands": [
+        {
+          "label": "weights-usage",
+          "argv": [
+            "{XDNA_BUILD_V3}/test_weights_usage"
+          ]
+        },
+        {
+          "label": "api-v3-hardening",
+          "argv": [
+            "{XDNA_BUILD_V3}/test_api_v3_hardening"
+          ]
+        },
+        {
+          "label": "coverage",
+          "shell": "grep -nE 'multi_buffer|set_tensor_n|get_base|zero-size|size == 0' {XDNA}/tests/test_api_v3_hardening.cpp"
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "RESULT: PASS",
+          "GGML_BACKEND_API_VERSION=3",
+          "multi_buffer",
+          "set_tensor_n",
+          "get_base"
+        ]
+      }
+    },
+    {
+      "id": "cohercer-preflight",
+      "item": "preflight",
+      "name": "cohercer preflight --json: parseable JSON, schema and keys valid, exit 0/2 consistent with fits (header only, no model load)",
+      "binary": "ggml-xdna (cohercer CLI)",
+      "requires_model": false,
+      "timeout_sec": 300,
+      "requires_binaries": [
+        "{REPO}/cohercer"
+      ],
+      "commands": [
+        {
+          "label": "preflight-json",
+          "shell": "\"{REPO}/cohercer\" preflight --model \"{MODEL}\" --json > \"{WORK}/preflight.json\"; rc=$?; \"{PY}\" \"{HARNESS}/check_preflight.py\" \"{WORK}/preflight.json\" --rc \"$rc\"",
+          "cwd": "{REPO}"
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "PREFLIGHT JSON: PASS"
+        ]
+      }
+    },
+    {
+      "id": "V1-transcript-match",
+      "item": "V1",
+      "name": "Real model: greedy 64-token transcript, stock llama.cpp-inkling vs patched llama.cpp-vkscale (exact detokenised text; token IDs not measured)",
+      "binary": "stock-inkling vs vkscale",
+      "requires_model": true,
+      "timeout_sec": 3600,
+      "requires_binaries": [
+        "{INKLING_BIN}/llama-cli",
+        "{VKSCALE_BIN}/llama-cli"
+      ],
+      "commands": [],
+      "compares": [
+        {
+          "label": "transcript-64-stock-vs-vkscale",
+          "helper": "check_greedy_match.py",
+          "title": "greedy 64-token decode, stock vs vkscale, exact transcript (detokenised text, not token IDs)",
+          "timeout": 1800,
+          "gate": {
+            "require_exact": true,
+            "min_match": 64,
+            "of": 64,
+            "expected_pairs": 1
+          },
+          "runs": [
+            {
+              "label": "stock",
+              "argv": [
+                "{INKLING_BIN}/llama-cli",
+                "-m",
+                "{MODEL}",
+                "-p",
+                "The capital of France is",
+                "-n",
+                "64",
+                "--temp",
+                "0",
+                "--top-k",
+                "1",
+                "--top-p",
+                "1",
+                "--min-p",
+                "0",
+                "--seed",
+                "42",
+                "--no-display-prompt",
+                "--simple-io",
+                "--no-warmup",
+                "--no-perf",
+                "-st",
+                "-ngl",
+                "99",
+                "-ncmoe",
+                "7",
+                "-dev",
+                "Vulkan0",
+                "-fa",
+                "on",
+                "-c",
+                "4096"
+              ],
+              "unset_env": [
+                "GGML_BACKEND_PATH",
+                "GGML_XDNA_MODE",
+                "GGML_XDNA_PROFILE",
+                "GGML_XDNA_FAST_MATH"
+              ]
+            },
+            {
+              "label": "vkscale",
+              "argv": [
+                "{VKSCALE_BIN}/llama-cli",
+                "-m",
+                "{MODEL}",
+                "-p",
+                "The capital of France is",
+                "-n",
+                "64",
+                "--temp",
+                "0",
+                "--top-k",
+                "1",
+                "--top-p",
+                "1",
+                "--min-p",
+                "0",
+                "--seed",
+                "42",
+                "--no-display-prompt",
+                "--simple-io",
+                "--no-warmup",
+                "--no-perf",
+                "-st",
+                "-ngl",
+                "99",
+                "-ncmoe",
+                "7",
+                "-dev",
+                "Vulkan0",
+                "-fa",
+                "on",
+                "-c",
+                "4096"
+              ],
+              "unset_env": [
+                "GGML_BACKEND_PATH",
+                "GGML_XDNA_MODE",
+                "GGML_XDNA_PROFILE",
+                "GGML_XDNA_FAST_MATH"
+              ]
+            }
+          ],
+          "pairs": [
+            [
+              "stock",
+              "vkscale"
+            ]
+          ]
+        }
+      ],
+      "pass": {
+        "exit_zero": true
+      }
+    },
+    {
+      "id": "V1-real-quality",
+      "item": "V1",
+      "name": "Real model: perplexity quality on fixtures/ppl_2k.txt, stock vs vkscale (G-K3: mean KLD <= 0.003, dPPL <= +0.3%, top-1 >= 98.5%)",
+      "binary": "stock-inkling vs vkscale",
+      "requires_model": true,
+      "timeout_sec": 3600,
+      "requires_binaries": [
+        "{LLAMA_PPL}",
+        "{VKSCALE_PPL}"
+      ],
+      "commands": [],
+      "compares": [
+        {
+          "label": "ppl-kld-stock-vs-vkscale",
+          "helper": "check_perplexity.py",
+          "title": "2K-token quality, stock base logits vs vkscale candidate",
+          "mode": "quality",
+          "timeout": 3600,
+          "gate": {
+            "max_mean_kld": 0.003,
+            "max_dppl_pct": 0.3,
+            "min_top1_pct": 98.5
+          },
+          "logits_file": "{WORK}/quality-base.logits",
+          "runs": [
+            {
+              "label": "stock",
+              "argv": [
+                "{LLAMA_PPL}",
+                "-m",
+                "{MODEL}",
+                "-f",
+                "{HARNESS}/fixtures/ppl_2k.txt",
+                "-c",
+                "2048",
+                "--chunks",
+                "1",
+                "-ngl",
+                "99",
+                "-ncmoe",
+                "7",
+                "-dev",
+                "Vulkan0",
+                "-fa",
+                "on"
+              ],
+              "unset_env": [
+                "GGML_BACKEND_PATH",
+                "GGML_XDNA_MODE",
+                "GGML_XDNA_PROFILE",
+                "GGML_XDNA_FAST_MATH"
+              ]
+            },
+            {
+              "label": "vkscale",
+              "argv": [
+                "{VKSCALE_PPL}",
+                "-m",
+                "{MODEL}",
+                "-f",
+                "{HARNESS}/fixtures/ppl_2k.txt",
+                "-c",
+                "2048",
+                "--chunks",
+                "1",
+                "-ngl",
+                "99",
+                "-ncmoe",
+                "7",
+                "-dev",
+                "Vulkan0",
+                "-fa",
+                "on"
+              ],
+              "unset_env": [
+                "GGML_BACKEND_PATH",
+                "GGML_XDNA_MODE",
+                "GGML_XDNA_PROFILE",
+                "GGML_XDNA_FAST_MATH"
+              ]
+            }
+          ],
+          "pairs": [
+            [
+              "stock",
+              "vkscale"
+            ]
+          ]
+        }
+      ],
+      "pass": {
+        "exit_zero": true
+      }
+    },
+    {
+      "id": "V1-placement",
+      "item": "V1",
+      "name": "Real model, patched build: every expert MUL_MAT_ID op kind of every model layer is on Vulkan0 (inventory from GGUF, complete-run marker required)",
+      "binary": "vkscale",
+      "requires_model": true,
+      "timeout_sec": 1800,
+      "requires_binaries": [
+        "{VKSCALE_BIN}/llama-cli"
+      ],
+      "commands": [
+        {
+          "label": "sched-debug-run",
+          "shell": "\"{VKSCALE_BIN}/llama-cli\" -m \"{MODEL}\" -p \"The capital of France is\" -n 8 --temp 0 --top-k 1 --seed 42 --no-display-prompt --simple-io --no-warmup --no-perf -st -ngl 99 -dev Vulkan0 -fa on -c 4096 --verbose > \"{WORK}/sched.log\" 2>&1; rc=$?; echo \"HARNESS_RUN_COMPLETE rc=$rc\" >> \"{WORK}/sched.log\"; exit $rc",
+          "env": {
+            "GGML_SCHED_DEBUG": "2"
+          },
+          "unset_env": [
+            "GGML_BACKEND_PATH",
+            "GGML_XDNA_MODE",
+            "GGML_XDNA_PROFILE",
+            "GGML_XDNA_FAST_MATH"
+          ]
+        },
+        {
+          "label": "placement-assert",
+          "argv": [
+            "{PY}",
+            "{HARNESS}/check_placement.py",
+            "--log",
+            "{WORK}/sched.log",
+            "--expect",
+            "Vulkan0",
+            "--gguf",
+            "{MODEL}",
+            "--op",
+            "MUL_MAT_ID"
+          ]
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "PLACEMENT: PASS"
+        ]
+      }
+    },
+    {
+      "id": "W7-live-run",
+      "item": "W7",
+      "status": "deferred",
+      "reason": "Live NPU (GGML_XDNA_MODE=accel) arms are gated by plan v2 P4 on P0/P1/P3 and host eligibility. Off-only placement and real-output checks are V1-*. Not current acceptance.",
+      "name": "Live run: greedy 64-token match, PPL on/off, hybrid log gates (npu_t1_dispatches, hw_faults)",
+      "binary": "stock-inkling",
+      "requires_model": true,
+      "requires_npu_lock": true,
+      "requires_binaries": [
+        "{LLAMA_PPL}"
+      ],
+      "timeout_sec": 5400,
+      "compares": [
+        {
+          "label": "greedy-token-match",
+          "helper": "check_greedy_match.py",
+          "title": "greedy 64-token decode, XDNA off vs accel",
+          "timeout": 1800,
+          "gate": {
+            "min_match": 63,
+            "of": 64,
+            "require_exact": false,
+            "expected_pairs": 3
+          },
+          "runs": [
+            {
+              "label": "off/p1",
+              "argv": [
+                "{INKLING_BIN}/llama-cli",
+                "-m",
+                "{MODEL}",
+                "-p",
+                "The capital of France is",
+                "-n",
+                "64",
+                "--temp",
+                "0",
+                "--top-k",
+                "1",
+                "--top-p",
+                "1",
+                "--min-p",
+                "0",
+                "--seed",
+                "42",
+                "--no-display-prompt",
+                "--simple-io",
+                "--no-warmup",
+                "--no-perf",
+                "-st",
+                "-ngl",
+                "99",
+                "-ncmoe",
+                "7",
+                "-dev",
+                "Vulkan0",
+                "-fa",
+                "on",
+                "-c",
+                "4096"
+              ],
+              "env": {
+                "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+                "GGML_XDNA_MODE": "off",
+                "GGML_XDNA_PROFILE": "inkling2-mini"
+              }
+            },
+            {
+              "label": "accel/p1",
+              "argv": [
+                "{INKLING_BIN}/llama-cli",
+                "-m",
+                "{MODEL}",
+                "-p",
+                "The capital of France is",
+                "-n",
+                "64",
+                "--temp",
+                "0",
+                "--top-k",
+                "1",
+                "--top-p",
+                "1",
+                "--min-p",
+                "0",
+                "--seed",
+                "42",
+                "--no-display-prompt",
+                "--simple-io",
+                "--no-warmup",
+                "--no-perf",
+                "-st",
+                "-ngl",
+                "99",
+                "-ncmoe",
+                "7",
+                "-dev",
+                "Vulkan0",
+                "-fa",
+                "on",
+                "-c",
+                "4096"
+              ],
+              "env": {
+                "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+                "GGML_XDNA_MODE": "accel",
+                "GGML_XDNA_PROFILE": "inkling2-mini",
+                "GGML_XDNA_FAST_MATH": "1"
+              }
+            },
+            {
+              "label": "off/p2",
+              "argv": [
+                "{INKLING_BIN}/llama-cli",
+                "-m",
+                "{MODEL}",
+                "-p",
+                "Write a Python function named add that returns the sum of two numbers: ",
+                "-n",
+                "64",
+                "--temp",
+                "0",
+                "--top-k",
+                "1",
+                "--top-p",
+                "1",
+                "--min-p",
+                "0",
+                "--seed",
+                "42",
+                "--no-display-prompt",
+                "--simple-io",
+                "--no-warmup",
+                "--no-perf",
+                "-st",
+                "-ngl",
+                "99",
+                "-ncmoe",
+                "7",
+                "-dev",
+                "Vulkan0",
+                "-fa",
+                "on",
+                "-c",
+                "4096"
+              ],
+              "env": {
+                "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+                "GGML_XDNA_MODE": "off",
+                "GGML_XDNA_PROFILE": "inkling2-mini"
+              }
+            },
+            {
+              "label": "accel/p2",
+              "argv": [
+                "{INKLING_BIN}/llama-cli",
+                "-m",
+                "{MODEL}",
+                "-p",
+                "Write a Python function named add that returns the sum of two numbers: ",
+                "-n",
+                "64",
+                "--temp",
+                "0",
+                "--top-k",
+                "1",
+                "--top-p",
+                "1",
+                "--min-p",
+                "0",
+                "--seed",
+                "42",
+                "--no-display-prompt",
+                "--simple-io",
+                "--no-warmup",
+                "--no-perf",
+                "-st",
+                "-ngl",
+                "99",
+                "-ncmoe",
+                "7",
+                "-dev",
+                "Vulkan0",
+                "-fa",
+                "on",
+                "-c",
+                "4096"
+              ],
+              "env": {
+                "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+                "GGML_XDNA_MODE": "accel",
+                "GGML_XDNA_PROFILE": "inkling2-mini",
+                "GGML_XDNA_FAST_MATH": "1"
+              }
+            },
+            {
+              "label": "off/p3",
+              "argv": [
+                "{INKLING_BIN}/llama-cli",
+                "-m",
+                "{MODEL}",
+                "-p",
+                "In one sentence, explain why the sky is blue:",
+                "-n",
+                "64",
+                "--temp",
+                "0",
+                "--top-k",
+                "1",
+                "--top-p",
+                "1",
+                "--min-p",
+                "0",
+                "--seed",
+                "42",
+                "--no-display-prompt",
+                "--simple-io",
+                "--no-warmup",
+                "--no-perf",
+                "-st",
+                "-ngl",
+                "99",
+                "-ncmoe",
+                "7",
+                "-dev",
+                "Vulkan0",
+                "-fa",
+                "on",
+                "-c",
+                "4096"
+              ],
+              "env": {
+                "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+                "GGML_XDNA_MODE": "off",
+                "GGML_XDNA_PROFILE": "inkling2-mini"
+              }
+            },
+            {
+              "label": "accel/p3",
+              "argv": [
+                "{INKLING_BIN}/llama-cli",
+                "-m",
+                "{MODEL}",
+                "-p",
+                "In one sentence, explain why the sky is blue:",
+                "-n",
+                "64",
+                "--temp",
+                "0",
+                "--top-k",
+                "1",
+                "--top-p",
+                "1",
+                "--min-p",
+                "0",
+                "--seed",
+                "42",
+                "--no-display-prompt",
+                "--simple-io",
+                "--no-warmup",
+                "--no-perf",
+                "-st",
+                "-ngl",
+                "99",
+                "-ncmoe",
+                "7",
+                "-dev",
+                "Vulkan0",
+                "-fa",
+                "on",
+                "-c",
+                "4096"
+              ],
+              "env": {
+                "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+                "GGML_XDNA_MODE": "accel",
+                "GGML_XDNA_PROFILE": "inkling2-mini",
+                "GGML_XDNA_FAST_MATH": "1"
+              }
+            }
+          ],
+          "pairs": [
+            [
+              "off/p1",
+              "accel/p1"
+            ],
+            [
+              "off/p2",
+              "accel/p2"
+            ],
+            [
+              "off/p3",
+              "accel/p3"
+            ]
+          ]
+        },
+        {
+          "label": "perplexity-on-vs-off",
+          "helper": "check_perplexity.py",
+          "title": "2K-token PPL, XDNA off vs accel (informational PPL delta)",
+          "mode": "ppl",
+          "timeout": 3600,
+          "gate": {
+            "max_rel_pct": 0.5
+          },
+          "runs": [
+            {
+              "label": "off",
+              "argv": [
+                "{LLAMA_PPL}",
+                "-m",
+                "{MODEL}",
+                "-f",
+                "{HARNESS}/fixtures/ppl_2k.txt",
+                "-c",
+                "2048",
+                "--chunks",
+                "1",
+                "-ngl",
+                "99",
+                "-ncmoe",
+                "7",
+                "-dev",
+                "Vulkan0",
+                "-fa",
+                "on"
+              ],
+              "env": {
+                "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+                "GGML_XDNA_MODE": "off",
+                "GGML_XDNA_PROFILE": "inkling2-mini"
+              }
+            },
+            {
+              "label": "accel",
+              "argv": [
+                "{LLAMA_PPL}",
+                "-m",
+                "{MODEL}",
+                "-f",
+                "{HARNESS}/fixtures/ppl_2k.txt",
+                "-c",
+                "2048",
+                "--chunks",
+                "1",
+                "-ngl",
+                "99",
+                "-ncmoe",
+                "7",
+                "-dev",
+                "Vulkan0",
+                "-fa",
+                "on"
+              ],
+              "env": {
+                "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+                "GGML_XDNA_MODE": "accel",
+                "GGML_XDNA_PROFILE": "inkling2-mini",
+                "GGML_XDNA_FAST_MATH": "1"
+              }
+            }
+          ],
+          "pairs": [
+            [
+              "off",
+              "accel"
+            ]
+          ]
+        }
+      ],
+      "commands": [
+        {
+          "label": "hybrid-live-log",
+          "argv": [
+            "{INKLING_BIN}/llama-cli",
+            "-m",
+            "{MODEL}",
+            "-p",
+            "List three prime numbers.",
+            "-n",
+            "64",
+            "--temp",
+            "0",
+            "--seed",
+            "42",
+            "--no-display-prompt",
+            "--simple-io",
+            "--no-warmup",
+            "--no-perf",
+            "-st",
+            "-ngl",
+            "99",
+            "-ncmoe",
+            "7",
+            "-dev",
+            "Vulkan0",
+            "-fa",
+            "on",
+            "-c",
+            "4096"
+          ],
+          "env": {
+            "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+            "GGML_XDNA_MODE": "accel",
+            "GGML_XDNA_PROFILE": "inkling2-mini",
+            "GGML_XDNA_FAST_MATH": "1"
+          }
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "hw_faults=0",
+          "npu_t1_dispatches=([1-9][0-9]*)"
+        ],
+        "none": [
+          "hw_faults=[1-9]"
+        ]
+      }
+    },
+    {
+      "id": "W8-stock-baseline",
+      "item": "W8",
+      "name": "Non-NPU stock baseline (llama-bench pp512/tg128 on stock llama.cpp-inkling, XDNA unset): report ok, rows present, positive t/s (fails closed)",
+      "binary": "stock-inkling",
+      "requires_model": true,
+      "timeout_sec": 3600,
+      "commands": [
+        {
+          "label": "stock-baselines",
+          "argv": [
+            "{PY}",
+            "{XDNA}/scripts/run_stock_baselines.py",
+            "--model",
+            "{MODEL}",
+            "--llama-bench",
+            "{INKLING_BIN}/llama-bench",
+            "--ngl",
+            "99",
+            "--prompt-sizes",
+            "512",
+            "--gen-sizes",
+            "128",
+            "--out",
+            "{WORK}/stock.json"
+          ],
+          "unset_env": [
+            "GGML_BACKEND_PATH",
+            "GGML_XDNA_MODE",
+            "GGML_XDNA_PROFILE",
+            "GGML_XDNA_FAST_MATH"
+          ]
+        },
+        {
+          "label": "stock-report-gate",
+          "argv": [
+            "{PY}",
+            "{HARNESS}/check_reports.py",
+            "--stock-only",
+            "--stock",
+            "{WORK}/stock.json"
+          ]
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "STOCK BASELINE: PASS"
+        ]
+      }
+    },
+    {
+      "id": "W8-speed-gate",
+      "item": "W8",
+      "status": "deferred",
+      "reason": "Speed gate with the NPU+Vulkan hybrid arm is gated by plan v2 P4. Non-NPU stock baseline measurement stays in P0/P2 and is not represented by this row yet.",
+      "name": "Speed gate: hybrid NPU+Vulkan strictly beats best non-NPU baseline over soak",
+      "binary": "stock-inkling",
+      "requires_model": true,
+      "requires_npu_lock": true,
+      "timeout_sec": 7200,
+      "commands": [
+        {
+          "label": "stock-baselines",
+          "argv": [
+            "{PY}",
+            "{XDNA}/scripts/run_stock_baselines.py",
+            "--model",
+            "{MODEL}",
+            "--llama-bench",
+            "{INKLING_BIN}/llama-bench",
+            "--ngl",
+            "99",
+            "--prompt-sizes",
+            "512",
+            "--gen-sizes",
+            "128",
+            "--out",
+            "{WORK}/stock.json"
+          ],
+          "env": {
+            "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+            "GGML_XDNA_MODE": "off",
+            "GGML_XDNA_PROFILE": "inkling2-mini"
+          }
+        },
+        {
+          "label": "e2e-benchmarks",
+          "argv": [
+            "{PY}",
+            "{XDNA}/scripts/run_e2e_benchmarks.py",
+            "--model",
+            "{MODEL}",
+            "--llama-bench",
+            "{INKLING_BIN}/llama-bench",
+            "--llama-cli",
+            "{INKLING_BIN}/llama-cli",
+            "--llama-perplexity",
+            "{LLAMA_PPL}",
+            "--skip-k3",
+            "--out",
+            "{WORK}/e2e.json"
+          ],
+          "env": {
+            "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+            "GGML_XDNA_MODE": "accel",
+            "GGML_XDNA_PROFILE": "inkling2-mini",
+            "GGML_XDNA_FAST_MATH": "1"
+          }
+        },
+        {
+          "label": "soak",
+          "argv": [
+            "{PY}",
+            "{XDNA}/scripts/run_soak_test.py",
+            "--cases",
+            "weights,backend-ops",
+            "--iterations",
+            "3",
+            "--device",
+            "XDNA0",
+            "--plugin",
+            "{XDNA_BUILD_V3}/libggml-xdna.so",
+            "--test-weights",
+            "{XDNA_BUILD_V3}/test_weights_usage",
+            "--test-backend-ops",
+            "{VKSCALE_BIN}/test-backend-ops",
+            "--out",
+            "{WORK}/soak.json"
+          ],
+          "env": {
+            "GGML_BACKEND_PATH": "{XDNA_BUILD_V3}/libggml-xdna.so",
+            "GGML_XDNA_MODE": "accel",
+            "GGML_XDNA_PROFILE": "inkling2-mini",
+            "GGML_XDNA_FAST_MATH": "1"
+          }
+        },
+        {
+          "label": "speed-gate-report",
+          "argv": [
+            "{PY}",
+            "{HARNESS}/check_reports.py",
+            "--stock",
+            "{WORK}/stock.json",
+            "--e2e",
+            "{WORK}/e2e.json",
+            "--soak",
+            "{WORK}/soak.json"
+          ]
+        }
+      ],
+      "pass": {
+        "exit_zero": true,
+        "all": [
+          "SPEED GATE: PASS"
+        ]
+      }
+    }
+  ]
+}

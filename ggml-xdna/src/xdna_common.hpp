@@ -390,7 +390,9 @@ public:
     XdnaExecEngine & operator=(const XdnaExecEngine &) = delete;
 
     bool has_xclbin_for_dtype(ggml_type wtype) const noexcept;
-    bool supports_mul_mat_shape(const struct ggml_tensor * op) const noexcept;
+    // no_npu_kernel (optional): set when the op is otherwise eligible but no compiled kernel
+    // path can run its shape, so the caller can still count it as a CPU fallback.
+    bool supports_mul_mat_shape(const struct ggml_tensor * op, bool * no_npu_kernel = nullptr) const noexcept;
     bool supports_flash_attn_shape(const struct ggml_tensor * op) const noexcept;
 
     XdnaDispatchStatus execute_mul_mat(

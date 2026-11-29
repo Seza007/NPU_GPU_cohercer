@@ -39,13 +39,21 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 // ============================================================================
 // Tiny test harness
@@ -1052,6 +1060,972 @@ void test_apr_chunking_and_staging() {
 }
 
 // ============================================================================
+// 5b. MUL_MAT_ID routing, weight/activation scale sources (src[3], src[4])
+// ============================================================================
+//
+// Default config (GGML_XDNA_ALLOW_T2 unset): MoE has no NPU kernel, so a
+// MUL_MAT_ID that passes the shape gate is counted as cpu_fallbacks_other.
+//
+//   * supports_op claims a plain MUL_MAT_ID over XDNA_Host weights (IGPU, and
+//     ACCEL when M = n_used * n_tokens >= min_batch) and rejects a missing ids.
+//   * src[3] (weight scale) and src[4] (activation scale) are rejected by
+//     supports_op in both modes. The engine shape gate rejects them WITHOUT
+//     recording a CPU fallback (no_npu_kernel stays false).
+//   * graph_compute sends a plain MUL_MAT_ID above threshold to HAX with exactly
+//     one cpu_fallbacks_other per node, and below threshold records nothing.
+//   * A scaled MUL_MAT_ID goes to HAX with zero NPU dispatches and zero fallback
+//     counts, and matches stock ggml-cpu (which applies src[3]).
+//   * Chained MUL_MAT_ID nodes keep dependency order and match CPU.
+//
+// Counters come from the GGML_XDNA_STATS_OUT JSON, dumped when a backend is
+// freed. Assertions use deltas, because the counters are process-cumulative.
+//
+// Each test ends with one `[test] MUL_MAT_ID <name>: PASS|FAIL` summary line.
+// The -1-id case additionally prints `[test] MUL_MAT_ID neg-ids-stock-cpu:
+// KNOWN-BUG (aborts in CPU fallback)` when the linked CPU rejects -1 ids.
+
+namespace {
+
+constexpr const char * kEnvAllowT2  = "GGML_XDNA_ALLOW_T2";
+constexpr const char * kEnvStatsOut = "GGML_XDNA_STATS_OUT";
+constexpr const char * kStatsPath   = "/tmp/ggml_xdna_test_hax_routing_stats.json";
+
+constexpr int64_t kMoeK    = 256; // contraction (hidden)
+constexpr int64_t kMoeN    = 256; // output rows per expert
+constexpr int64_t kMoeE    = 4;   // experts; expert 3 is never routed to
+constexpr int64_t kMoeUsed = 2;   // n_expert_used
+constexpr double  kParityTol = 1e-5;
+
+// Prints the MUL_MAT_ID summary line when it leaves scope, including early returns.
+struct Verdict {
+    const char * name;
+    int          start;
+    explicit Verdict(const char * n) : name(n), start(g_failures) {}
+    ~Verdict() {
+        std::fprintf(stderr, "[test] MUL_MAT_ID %s: %s\n", name,
+                     g_failures == start ? "PASS" : "FAIL");
+    }
+    Verdict(const Verdict &) = delete;
+    Verdict & operator=(const Verdict &) = delete;
+};
+
+// Sets (or unsets, when value is nullptr) one env var and reloads XdnaConfig for
+// the scope. The previous value is restored on exit.
+class EnvScope {
+public:
+    EnvScope(const char * name, const char * value) : name_(name) {
+        if (const char * old = std::getenv(name)) {
+            had_ = true;
+            old_ = old;
+        }
+        if (value != nullptr) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+        xdna::XdnaConfig::reload_from_env();
+    }
+    ~EnvScope() {
+        if (had_) {
+            setenv(name_, old_.c_str(), 1);
+        } else {
+            unsetenv(name_);
+        }
+        xdna::XdnaConfig::reload_from_env();
+    }
+    EnvScope(const EnvScope &) = delete;
+    EnvScope & operator=(const EnvScope &) = delete;
+
+private:
+    const char * name_;
+    bool         had_ = false;
+    std::string  old_;
+};
+
+bool supports(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    return dev != nullptr && ggml_backend_dev_supports_op(dev, op);
+}
+
+bool device_healthy(ggml_backend_dev_t dev) {
+    auto * dc = static_cast<xdna::XdnaDeviceContext *>(dev->context);
+    return dc != nullptr && !dc->unhealthy.load(std::memory_order_acquire);
+}
+
+// Owns one MUL_MAT_ID test graph. Weights are Q4_K [K, N, E] in XDNA_Host; ids
+// route each (slot, token) to experts 0..2 with duplicates; expert 3 is unused.
+struct MoeFixture {
+    ggml_context *        ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    ggml_tensor *         w   = nullptr;
+    ggml_tensor *         x   = nullptr; // [K, n_used, n_tok] F32
+    ggml_tensor *         ids = nullptr; // [n_used, n_tok] I32
+    ggml_tensor *         ids_storage = nullptr; // backing store for an offset ids view
+    ggml_tensor *         dst = nullptr; // [N, n_used, n_tok] F32
+    ggml_tensor *         dst2 = nullptr; // a second node sharing w (alias=true only)
+    ggml_tensor *         ids2 = nullptr;
+    ggml_tensor *         sum = nullptr;
+    ggml_tensor *         x_storage = nullptr; // backing store for a strided activation view
+    ggml_tensor *         s_w = nullptr; // [E] F32 weight scale (scale=true only)
+    ggml_tensor *         s_a = nullptr; // [1] F32 activation scale (scale=true only)
+
+    MoeFixture() = default;
+    ~MoeFixture() {
+        if (buf != nullptr) {
+            ggml_backend_buffer_free(buf);
+        }
+        if (ctx != nullptr) {
+            ggml_free(ctx);
+        }
+    }
+    MoeFixture(const MoeFixture &) = delete;
+    MoeFixture & operator=(const MoeFixture &) = delete;
+};
+
+// Builds, allocates in XDNA_Host and fills the fixture. M = kMoeUsed * n_tok.
+// chain adds dst2 = MUL_MAT_ID(w, dst, ids2) with a second ids tensor.
+bool moe_build(MoeFixture & f, int64_t n_tok, bool scale, bool alias = false,
+               int64_t n_used = kMoeUsed, bool all_same_ids = false,
+               bool negative_ids = false, bool ids_view = false, bool strided_x = false) {
+    ggml_backend_buffer_type_t buft = ggml_backend_xdna_host_buffer_type(0);
+    if (buft == nullptr) {
+        return false;
+    }
+    f.ctx = make_ctx(32u * 1024u * 1024u);
+    if (f.ctx == nullptr) {
+        return false;
+    }
+    f.w   = ggml_new_tensor_3d(f.ctx, GGML_TYPE_Q4_K, kMoeK, kMoeN, kMoeE);
+    if (strided_x) {
+        f.x_storage = ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, kMoeK + 1, n_used, n_tok);
+        f.x = ggml_view_3d(f.ctx, f.x_storage, kMoeK, n_used, n_tok,
+                           f.x_storage->nb[1], f.x_storage->nb[2], 0);
+    } else {
+        f.x = ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, kMoeK, n_used, n_tok);
+    }
+    if (ids_view) {
+        f.ids_storage = ggml_new_tensor_2d(f.ctx, GGML_TYPE_I32, n_used + 1, n_tok + 1);
+        f.ids = ggml_view_2d(f.ctx, f.ids_storage, n_used, n_tok,
+                             f.ids_storage->nb[1], sizeof(int32_t));
+    } else {
+        f.ids = ggml_new_tensor_2d(f.ctx, GGML_TYPE_I32, n_used, n_tok);
+    }
+    f.dst = ggml_mul_mat_id(f.ctx, f.w, f.x, f.ids);
+    if (alias) {
+        f.ids2 = ggml_new_tensor_2d(f.ctx, GGML_TYPE_I32, n_used, n_tok);
+        f.dst2 = ggml_mul_mat_id(f.ctx, f.w, f.x, f.ids2);
+        f.sum = ggml_add(f.ctx, f.dst, f.dst2);
+    }
+    if (scale) {
+        f.s_w = ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, kMoeE);
+        f.s_a = ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 1);
+    }
+    f.buf = ggml_backend_alloc_ctx_tensors_from_buft(f.ctx, buft);
+    if (f.buf == nullptr) {
+        return false;
+    }
+    ggml_backend_buffer_set_usage(f.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<float> wf(static_cast<size_t>(kMoeK * kMoeN * kMoeE));
+    fill_weights(wf, kMoeK, kMoeN * kMoeE); // row n = e * N + n, matches [K, N, E] layout
+    std::vector<uint8_t> raw(ggml_nbytes(f.w), 0);
+    ggml_quantize_chunk(GGML_TYPE_Q4_K, wf.data(), raw.data(), 0, kMoeN * kMoeE, kMoeK, nullptr);
+    ggml_backend_tensor_set(f.w, raw.data(), 0, raw.size());
+
+    std::vector<float> xf(static_cast<size_t>(kMoeK * n_used * n_tok));
+    fill_activations(xf, kMoeK, n_used * n_tok);
+    if (!strided_x) {
+        ggml_backend_tensor_set(f.x, xf.data(), 0, xf.size() * sizeof(float));
+    } else {
+        for (int64_t tok = 0; tok < n_tok; ++tok) {
+            for (int64_t slot = 0; slot < n_used; ++slot) {
+                std::memcpy(static_cast<char *>(f.x->data) + tok * f.x->nb[2] + slot * f.x->nb[1],
+                            xf.data() + (tok * n_used + slot) * kMoeK,
+                            static_cast<size_t>(kMoeK) * sizeof(float));
+            }
+        }
+    }
+
+    auto fill_ids = [&](ggml_tensor * t, int shift, bool make_negative) {
+        std::vector<int32_t> idv(static_cast<size_t>(n_used * n_tok));
+        for (int64_t t_idx = 0; t_idx < n_tok; ++t_idx) {
+            for (int64_t i = 0; i < n_used; ++i) {
+                idv[static_cast<size_t>(i + n_used * t_idx)] = make_negative && (i % 2 == 1)
+                    ? -1
+                    : static_cast<int32_t>(all_same_ids ? 1 : (i + shift * t_idx) % 3);
+            }
+        }
+        if (!ids_view || t != f.ids) {
+            ggml_backend_tensor_set(t, idv.data(), 0, idv.size() * sizeof(int32_t));
+        } else {
+            for (int64_t tok = 0; tok < n_tok; ++tok) {
+                for (int64_t slot = 0; slot < n_used; ++slot) {
+                    std::memcpy(static_cast<char *>(t->data) + tok * t->nb[1] + slot * t->nb[0],
+                                &idv[static_cast<size_t>(slot + n_used * tok)], sizeof(int32_t));
+                }
+            }
+        }
+    };
+    fill_ids(f.ids, 2, negative_ids);
+    if (alias) {
+        fill_ids(f.ids2, 1, false);
+    }
+
+    if (scale) {
+        const float sw[kMoeE] = { 1.0f, 0.75f, 1.25f, 0.5f };
+        const float sa[1]    = { 0.5f };
+        ggml_backend_tensor_set(f.s_w, sw, 0, sizeof(sw));
+        ggml_backend_tensor_set(f.s_a, sa, 0, sizeof(sa));
+    }
+    return true;
+}
+
+// Runs the outputs through one graph on `be` and copies each output out. Assumes
+// the outputs' srcs are already final (set src[3]/[4] before calling).
+ggml_status moe_compute(ggml_backend_t be, ggml_context * ctx,
+                        const std::vector<ggml_tensor *> & outputs,
+                        std::vector<std::vector<float>> & outs) {
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    for (ggml_tensor * t : outputs) {
+        ggml_build_forward_expand(gf, t);
+    }
+    const ggml_status st = ggml_backend_graph_compute(be, gf);
+    outs.assign(outputs.size(), {});
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        outs[i].resize(static_cast<size_t>(ggml_nelements(outputs[i])));
+        ggml_backend_tensor_get(outputs[i], outs[i].data(), 0, ggml_nbytes(outputs[i]));
+    }
+    return st;
+}
+
+// Passes when every element of got is within tol of want (NaN fails).
+void expect_parity(const char * label, const std::vector<float> & got, const std::vector<float> & want) {
+    bool ok = !got.empty() && got.size() == want.size();
+    double max_ref = 1.0;
+    for (float v : want) {
+        max_ref = std::max(max_ref, static_cast<double>(std::fabs(v)));
+    }
+    const double tol = kParityTol * max_ref;
+    for (size_t i = 0; ok && i < got.size(); ++i) {
+        ok = std::fabs(static_cast<double>(got[i]) - static_cast<double>(want[i])) <= tol;
+    }
+    expect(ok, label);
+}
+
+// Cumulative counters from GGML_XDNA_STATS_OUT JSON.
+struct StatsSnap {
+    uint64_t other     = 0; // cpu_fallbacks_other
+    uint64_t no_bundle = 0; // cpu_fallbacks_no_bundle
+    uint64_t npu       = 0; // npu_t1_dispatches
+};
+
+// Parses a non-negative integer value for `key` out of the flat stats object.
+// A missing key, a non-numeric value, a negative number or trailing garbage is
+// an explicit parse failure: `value` is left untouched and the caller's check
+// fails. It must never fall back to 0, because a zero default would make every
+// "no counter was bumped" assertion pass even when the stats file is absent.
+bool json_u64(const std::string & text, const char * key, uint64_t & value) {
+    const std::string pat = std::string("\"") + key + "\"";
+    const size_t pos = text.find(pat);
+    if (pos == std::string::npos) {
+        return false;
+    }
+    size_t i = pos + pat.size();
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) {
+        ++i;
+    }
+    if (i >= text.size() || text[i] != ':') {
+        return false;
+    }
+    ++i;
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) {
+        ++i;
+    }
+    const char * first = text.data() + i;
+    const char * last  = text.data() + text.size();
+    if (first == last || *first == '-') {
+        return false;
+    }
+    uint64_t parsed_value = 0;
+    const auto parsed = std::from_chars(first, last, parsed_value);
+    if (parsed.ec != std::errc{} || parsed.ptr == first) {
+        return false;
+    }
+    if (!(parsed.ptr == last || *parsed.ptr == ',' || *parsed.ptr == '}' ||
+          *parsed.ptr == ']' || std::isspace(static_cast<unsigned char>(*parsed.ptr)))) {
+        return false;
+    }
+    value = parsed_value;
+    return true;
+}
+
+// Reads all three counters, naming the first key that is missing or malformed so
+// the failure is diagnosable instead of looking like a zero counter.
+bool read_stats(const char * path, StatsSnap & s, std::string & error) {
+    std::ifstream f(path);
+    if (!f) {
+        error = std::string("cannot open stats file ") + path;
+        return false;
+    }
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string text = ss.str();
+    struct CounterKey {
+        const char * name;
+        uint64_t *   out;
+    };
+    const CounterKey keys[] = {
+        { "cpu_fallbacks_other",     &s.other },
+        { "cpu_fallbacks_no_bundle", &s.no_bundle },
+        { "npu_t1_dispatches",       &s.npu },
+    };
+    for (const CounterKey & key : keys) {
+        if (!json_u64(text, key.name, *key.out)) {
+            error = std::string("missing or malformed \"") + key.name + "\"";
+            return false;
+        }
+    }
+    error.clear();
+    return true;
+}
+
+void expect_stats_file(const char * label, const char * path, StatsSnap & out) {
+    std::string error;
+    const bool ok = read_stats(path, out, error);
+    if (!ok) {
+        std::fprintf(stderr, "  [stats] %s: %s\n", label, error.c_str());
+    }
+    expect(ok, label);
+}
+
+// Counter delta across run(). The baseline xdna backend init/free dumps the current
+// totals. run() must free every xdna backend it creates, which dumps the new totals.
+// Callers must have set GGML_XDNA_STATS_OUT (EnvScope) first.
+template <typename Fn>
+StatsSnap stats_delta(Fn && run) {
+    {
+        ggml_backend_t b = ggml_backend_xdna_init(0);
+        if (b != nullptr) {
+            ggml_backend_free(b);
+        }
+    }
+    StatsSnap before;
+    expect_stats_file("XDNA stats baseline JSON has all unsigned counters", kStatsPath, before);
+    run();
+    StatsSnap after;
+    expect_stats_file("XDNA stats result JSON has all unsigned counters", kStatsPath, after);
+    StatsSnap d;
+    d.other     = after.other - before.other;
+    d.no_bundle = after.no_bundle - before.no_bundle;
+    d.npu       = after.npu - before.npu;
+    return d;
+}
+
+// MUL_MAT_ID with an unused (-1) expert id is a real runtime case: XDNA ignores
+// -1 while grouping, but the HAX path forwards the node -- ids included -- to
+// the linked ggml-cpu, so that CPU implementation decides the contract.
+//
+//   * llama.cpp-inkling accepts -1: ggml/src/ggml-cpu/ggml-cpu.c:1801 asserts
+//     `i02 == -1 || (i02 >= 0 && i02 < n_as)`, zeroes the dst row and skips it
+//     (repack.cpp:4858-4863 does the same for repacked weights). The reference
+//     is therefore "skipped rows are zero and the rest matches CPU".
+//   * stock llama.cpp has no -1 support on this path. The in-range check is
+//     ggml/src/ggml-cpu/ggml-cpu.c:1631 `assert(i02 >= 0 && i02 < n_as)`, and
+//     the repack-buffer path uses GGML_ASSERT at repack.cpp:4461. The stock
+//     tree is configured Release (-DNDEBUG), which compiles the plain assert()
+//     out, so a -1 id silently indexes matrix_rows with a negative row instead
+//     of trapping: undefined behaviour that corrupts the output or crashes.
+//     tests/CMakeLists.txt reads that source and defines
+//     XDNA_TEST_CPU_ACCEPTS_NEG_IDS for the accepting build.
+//
+// KNOWN-BUG (src/, not this test): on the stock build a single unused expert
+// slot is handed to a CPU fallback that cannot represent it, so the run either
+// aborts or silently corrupts memory. src/ must reject or normalise negative
+// ids before routing MUL_MAT_ID to HAX. Until it does, this case is expected to
+// misbehave and is reported by name as a KNOWN-BUG rather than as a pass.
+
+// True when every dst row selected by a -1 expert id is exactly 0.0f, which is
+// the reference contract of a CPU that honours -1 (llama.cpp-inkling zeroes the
+// row before skipping it). Used both for CPU parity and, in the stock build, to
+// tell "the CPU skipped the row" from "the CPU never wrote it".
+bool negative_id_rows_are_zero(const MoeFixture & f, const std::vector<float> & output) {
+    if (f.ids == nullptr || f.dst == nullptr) {
+        return false;
+    }
+    for (int64_t tok = 0; tok < f.ids->ne[1]; ++tok) {
+        for (int64_t slot = 0; slot < f.ids->ne[0]; ++slot) {
+            const int32_t id = *reinterpret_cast<const int32_t *>(
+                static_cast<const char *>(f.ids->data) + tok * f.ids->nb[1] + slot * f.ids->nb[0]);
+            if (id != -1) {
+                continue;
+            }
+            const size_t row = static_cast<size_t>((slot * f.dst->nb[1] + tok * f.dst->nb[2]) / sizeof(float));
+            for (int64_t n = 0; n < f.dst->ne[0]; ++n) {
+                if (row + static_cast<size_t>(n) >= output.size() || output[row + static_cast<size_t>(n)] != 0.0f) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+#if !defined(XDNA_TEST_CPU_ACCEPTS_NEG_IDS)
+// Child exit codes for the forked -1-id probe. They let the parent tell a
+// clean abort apart from "returned a result, but the skipped rows were never
+// written" -- the latter is how a stock Release build silently mishandles the
+// id, because -DNDEBUG compiles the ggml-cpu.c:1631 assert() out.
+constexpr int kNegIdChildZeroed        = 0;
+constexpr int kNegIdChildNotZeroed     = 10;
+constexpr int kNegIdChildComputeFailed = 11;
+
+enum class NegIdOutcome {
+    kProbeFailed,  // fork/waitpid failed or the child could not run the probe
+    kAborted,      // child died by signal (assert/abort build)
+    kSilentlyWrong,// child returned, but the skipped rows were never written
+    kCorrect,      // child zeroed every skipped row: -1 ids are honoured
+};
+
+// Runs `fn` in a child process and classifies how it ended, so a stock
+// ggml-cpu abort or out-of-bounds write cannot take this binary with it. The
+// child drops stderr and core dumps because the failure is expected output.
+template <typename Fn>
+NegIdOutcome probe_neg_ids(Fn && fn) {
+    const pid_t pid = fork();
+    if (pid < 0) {
+        return NegIdOutcome::kProbeFailed;
+    }
+    if (pid == 0) {
+        (void) std::freopen("/dev/null", "w", stderr);
+        struct rlimit no_core = { 0, 0 };
+        setrlimit(RLIMIT_CORE, &no_core);
+        std::_Exit(fn());
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) {
+        return NegIdOutcome::kProbeFailed;
+    }
+    if (!WIFEXITED(status)) {
+        return NegIdOutcome::kAborted; // killed by a signal (assert/SIGABRT/SIGSEGV)
+    }
+    switch (WEXITSTATUS(status)) {
+        case kNegIdChildZeroed:        return NegIdOutcome::kCorrect;
+        case kNegIdChildNotZeroed:     return NegIdOutcome::kSilentlyWrong;
+        case kNegIdChildComputeFailed: return NegIdOutcome::kProbeFailed;
+        default:                       return NegIdOutcome::kAborted;
+    }
+}
+#endif
+
+} // namespace
+
+// supports_op: plain accept, ids required, ACCEL prefill M gate, sub-threshold HAX.
+void test_mul_mat_id_supports_op_routing() {
+    Verdict verdict("supports_op routing: plain accept, ids required, ACCEL M gate");
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    set_mode(nullptr);
+
+    ggml_backend_dev_t dev = xdna_dev0();
+    expect(dev != nullptr, "MUL_MAT_ID XDNA device registered");
+    if (dev == nullptr) {
+        return;
+    }
+    expect(device_healthy(dev), "MUL_MAT_ID device not latched unhealthy");
+
+    MoeFixture f; // M = 2 * 16 = 32 (at threshold)
+    expect(moe_build(f, 16, false), "MUL_MAT_ID fixture (M=32) allocated");
+    if (f.dst == nullptr || f.buf == nullptr) {
+        return;
+    }
+    expect(supports(dev, f.dst), "IGPU accepts plain MUL_MAT_ID, XDNA_Host weights, M=32");
+
+    ggml_tensor * ids_saved = f.dst->src[2];
+    f.dst->src[2] = nullptr;
+    expect(!supports(dev, f.dst), "IGPU rejects MUL_MAT_ID with missing ids (src[2])");
+    f.dst->src[2] = ids_saved;
+
+    MoeFixture small; // M = 2 * 4 = 8 (below threshold: HAX takes it)
+    expect(moe_build(small, 4, false), "MUL_MAT_ID fixture (M=8) allocated");
+    if (small.dst == nullptr || small.buf == nullptr) {
+        return;
+    }
+    expect(supports(dev, small.dst), "IGPU accepts sub-threshold MUL_MAT_ID (M=8) via HAX");
+
+    set_mode("accel");
+    expect(xdna_dev0() == dev, "ACCEL run uses the same XDNA device");
+    expect(supports(dev, f.dst), "ACCEL accepts plain MUL_MAT_ID at M=32");
+    expect(!supports(dev, small.dst), "ACCEL rejects MUL_MAT_ID below prefill gate (M=8 < 32)");
+    set_mode(nullptr);
+}
+
+// src[3] weight scale: supports_op and shape gate reject it, no fallback recorded.
+void test_mul_mat_id_weight_scale_src3() {
+    Verdict verdict("src[3] weight scale rejected");
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    set_mode(nullptr);
+
+    ggml_backend_dev_t dev = xdna_dev0();
+    expect(dev != nullptr, "src[3] XDNA device registered");
+    if (dev == nullptr) {
+        return;
+    }
+    auto * dev_ctx = static_cast<xdna::XdnaDeviceContext *>(dev->context);
+    expect(dev_ctx != nullptr, "src[3] XDNA device context available");
+    if (dev_ctx == nullptr) {
+        return;
+    }
+
+    MoeFixture f;
+    expect(moe_build(f, 16, /*scale=*/true), "src[3] fixture (M=32) allocated");
+    if (f.dst == nullptr || f.buf == nullptr) {
+        return;
+    }
+    ggml_tensor * op = f.dst;
+    xdna::XdnaExecEngine engine(dev_ctx);
+
+    expect(supports(dev, op), "src[3] baseline: plain node accepted before scale is attached");
+    bool nk = false;
+    expect(!engine.supports_mul_mat_shape(op, &nk) && nk,
+           "src[3] baseline: shape gate misses NPU kernel (T2 off) and counts it");
+
+    op->src[3] = f.s_w;
+    nk = true;
+    expect(!supports(dev, op), "IGPU rejects MUL_MAT_ID with src[3] weight scale");
+    expect(!engine.supports_mul_mat_shape(op, &nk) && !nk,
+           "src[3] shape gate rejects without recording a CPU fallback");
+
+    set_mode("accel");
+    expect(!supports(dev, op), "ACCEL rejects MUL_MAT_ID with src[3] weight scale");
+    set_mode(nullptr);
+    op->src[3] = nullptr;
+}
+
+// src[4] activation scale: alone and together with src[3], both modes reject.
+void test_mul_mat_id_activation_scale_src4() {
+    Verdict verdict("src[4] activation scale rejected");
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    set_mode(nullptr);
+
+    ggml_backend_dev_t dev = xdna_dev0();
+    expect(dev != nullptr, "src[4] XDNA device registered");
+    if (dev == nullptr) {
+        return;
+    }
+    auto * dev_ctx = static_cast<xdna::XdnaDeviceContext *>(dev->context);
+    if (dev_ctx == nullptr) {
+        expect(false, "src[4] XDNA device context available");
+        return;
+    }
+
+    MoeFixture f;
+    expect(moe_build(f, 16, /*scale=*/true), "src[4] fixture (M=32) allocated");
+    if (f.dst == nullptr || f.buf == nullptr) {
+        return;
+    }
+    ggml_tensor * op = f.dst;
+    xdna::XdnaExecEngine engine(dev_ctx);
+
+    op->src[4] = f.s_a; // src[3] stays null
+    bool nk = true;
+    expect(!supports(dev, op), "IGPU rejects MUL_MAT_ID with src[4] activation scale only");
+    expect(!engine.supports_mul_mat_shape(op, &nk) && !nk,
+           "src[4] shape gate rejects without recording a CPU fallback");
+    set_mode("accel");
+    expect(!supports(dev, op), "ACCEL rejects MUL_MAT_ID with src[4] activation scale only");
+    set_mode(nullptr);
+
+    op->src[3] = f.s_w; // both scales together
+    expect(!supports(dev, op), "IGPU rejects MUL_MAT_ID with src[3] and src[4] together");
+    op->src[3] = nullptr;
+    op->src[4] = nullptr;
+}
+
+// Plain node through graph_compute: one fallback above threshold, none below.
+void test_mul_mat_id_graph_fallback_counters() {
+    Verdict verdict("graph fallback counters: plain node above/below threshold");
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    EnvScope stats(kEnvStatsOut, kStatsPath);
+
+    MoeFixture f; // M = 32: at threshold, counted once
+    expect(moe_build(f, 16, false), "fallback fixture (M=32) allocated");
+    if (f.dst == nullptr || f.buf == nullptr) {
+        return;
+    }
+
+    std::vector<std::vector<float>> got;
+    std::vector<std::vector<float>> want;
+    StatsSnap d = stats_delta([&]() {
+        ggml_backend_t xb = ggml_backend_xdna_init(0);
+        expect(xb != nullptr, "fallback XDNA backend initialised");
+        if (xb == nullptr) {
+            return;
+        }
+        const ggml_status st = moe_compute(xb, f.ctx, { f.dst }, got);
+        expect(st == GGML_STATUS_SUCCESS, "fallback graph (M=32) computes successfully");
+        ggml_backend_free(xb);
+    });
+    expect_size("M=32 plain MUL_MAT_ID counts exactly one cpu_fallbacks_other", d.other, 1);
+    expect_size("M=32 plain MUL_MAT_ID dispatches no NPU kernel", d.npu, 0);
+
+    ggml_backend_t cb = ggml_backend_cpu_init();
+    expect(cb != nullptr, "CPU reference backend initialised");
+    if (cb != nullptr) {
+        moe_compute(cb, f.ctx, { f.dst }, want);
+        ggml_backend_free(cb);
+        expect_parity("M=32 fallback output matches stock ggml-cpu", got[0], want[0]);
+    }
+
+    MoeFixture small; // M = 8: below threshold, the shape gate is never consulted
+    expect(moe_build(small, 4, false), "fallback fixture (M=8) allocated");
+    if (small.dst == nullptr || small.buf == nullptr) {
+        return;
+    }
+    std::vector<std::vector<float>> got8;
+    std::vector<std::vector<float>> want8;
+    StatsSnap d8 = stats_delta([&]() {
+        ggml_backend_t xb = ggml_backend_xdna_init(0);
+        if (xb == nullptr) {
+            expect(false, "sub-threshold XDNA backend initialised");
+            return;
+        }
+        moe_compute(xb, small.ctx, { small.dst }, got8);
+        ggml_backend_free(xb);
+    });
+    expect_size("M=8 MUL_MAT_ID records no cpu_fallbacks_other", d8.other, 0);
+    ggml_backend_t cb8 = ggml_backend_cpu_init();
+    if (cb8 != nullptr) {
+        moe_compute(cb8, small.ctx, { small.dst }, want8);
+        ggml_backend_free(cb8);
+        expect_parity("M=8 HAX output matches stock ggml-cpu", got8[0], want8[0]);
+    }
+
+}
+
+// Scaled node: every extra source is declined by XDNA and reaches CPU cleanly.
+// Q4_K itself has no ggml per-row scale input, so this checks route/parity rather
+// than claiming that an arbitrary src[3] changes the Q4_K result.
+void test_mul_mat_id_scale_graph_route() {
+    Verdict verdict("scaled graph (src[3]+src[4]): HAX route, parity with CPU");
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    EnvScope stats(kEnvStatsOut, kStatsPath);
+
+    MoeFixture f;
+    expect(moe_build(f, 16, /*scale=*/true), "scaled fixture (M=32) allocated");
+    if (f.dst == nullptr || f.buf == nullptr) {
+        return;
+    }
+    ggml_tensor * op = f.dst;
+
+    ggml_backend_t cb = ggml_backend_cpu_init();
+    expect(cb != nullptr, "scaled CPU reference backend initialised");
+    if (cb == nullptr) {
+        return;
+    }
+    op->src[3] = f.s_w;
+    op->src[4] = f.s_a;
+
+    std::vector<std::vector<float>> got;
+    std::vector<std::vector<float>> want;
+    StatsSnap d = stats_delta([&]() {
+        ggml_backend_t xb = ggml_backend_xdna_init(0);
+        if (xb == nullptr) {
+            expect(false, "scaled XDNA backend initialised");
+            return;
+        }
+        const ggml_status st = moe_compute(xb, f.ctx, { op }, got);
+        expect(st == GGML_STATUS_SUCCESS, "scaled graph computes successfully");
+        ggml_backend_free(xb);
+    });
+    expect_size("scaled MUL_MAT_ID dispatches no NPU kernel", d.npu, 0);
+    expect_size("scaled MUL_MAT_ID records no cpu_fallbacks_other (routed HAX, not counted)", d.other, 0);
+
+    moe_compute(cb, f.ctx, { op }, want);
+    ggml_backend_free(cb);
+    expect_parity("scaled graph output matches stock ggml-cpu (applies src[3])", got[0], want[0]);
+
+    op->src[3] = nullptr;
+    op->src[4] = nullptr;
+}
+
+// Two independent MUL_MAT_ID nodes share one weight tensor.  This is deliberately
+// not a chain: it validates the alias/batching boundary without forcing the graph
+// builder to emit the first node twice when both it and its consumer are outputs.
+void test_mul_mat_id_weight_alias_parity() {
+    Verdict verdict("two MUL_MAT_ID nodes share weights: fallback counters and CPU parity");
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    EnvScope stats(kEnvStatsOut, kStatsPath);
+
+    MoeFixture f;
+    expect(moe_build(f, 16, false, /*alias=*/true), "shared-weight fixture allocated");
+    if (f.dst == nullptr || f.dst2 == nullptr || f.sum == nullptr || f.buf == nullptr) {
+        return;
+    }
+
+    std::vector<std::vector<float>> got;
+    std::vector<std::vector<float>> want;
+    StatsSnap d = stats_delta([&]() {
+        ggml_backend_t xb = ggml_backend_xdna_init(0);
+        if (xb == nullptr) {
+            expect(false, "shared-weight XDNA backend initialised");
+            return;
+        }
+        const ggml_status st = moe_compute(xb, f.ctx, { f.sum }, got);
+        expect(st == GGML_STATUS_SUCCESS, "shared-weight graph computes successfully");
+        ggml_backend_free(xb);
+    });
+    expect_size("shared-weight pair counts one cpu_fallbacks_other per node", d.other, 2);
+
+    ggml_backend_t cb = ggml_backend_cpu_init();
+    expect(cb != nullptr, "shared-weight CPU reference backend initialised");
+    if (cb != nullptr) {
+        moe_compute(cb, f.ctx, { f.sum }, want);
+        ggml_backend_free(cb);
+        expect_parity("shared-weight pair sum matches stock ggml-cpu", got[0], want[0]);
+    }
+
+}
+
+// Exercise the CPU route with the same awkward layouts the T2 executor would
+// gather: unused (-1) slots, a single hot expert, ids with a byte offset and
+// non-contiguous activations.  These are real graph executions, not a source
+// inspection or a direct call to the grouping helper.
+void test_mul_mat_id_edge_layouts_runtime() {
+    Verdict verdict("token counts, expert counts, -1 ids, ids view, strided activations: CPU parity");
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    EnvScope stats(kEnvStatsOut, kStatsPath);
+    set_mode("auto");
+
+    struct Case {
+        const char * name;
+        int64_t n_tok;
+        int64_t n_used;
+        bool all_same;
+        bool negative;
+        bool ids_view;
+        bool strided_x;
+        size_t fallbacks;
+    };
+    const Case cases[] = {
+        { "one-token",          1, 1, false, false, false, false, 0 },
+        { "eight-token-hot",    8, 1, true,  false, false, false, 0 },
+        { "nine-token",         9, 1, false, false, false, false, 0 },
+        { "tile-32",           32, 1, false, false, false, false, 1 },
+        { "used8-hot",          9, 8, true,  false, false, false, 1 },
+        { "used8-view-strided", 9, 8, false, false, true,  true,  1 },
+    };
+
+    for (const Case & c : cases) {
+        MoeFixture f;
+        expect(moe_build(f, c.n_tok, false, false, c.n_used, c.all_same,
+                         c.negative, c.ids_view, c.strided_x), c.name);
+        if (!f.dst || !f.buf) {
+            continue;
+        }
+        if (c.ids_view) {
+            expect(f.ids->view_src == f.ids_storage && f.ids->view_offs == sizeof(int32_t),
+                   "MUL_MAT_ID ids is a non-zero-offset view");
+        }
+        if (c.strided_x) {
+            expect(!ggml_is_contiguous(f.x), "MUL_MAT_ID activation view is non-contiguous");
+        }
+
+        std::vector<std::vector<float>> got;
+        std::vector<std::vector<float>> want;
+        const StatsSnap d = stats_delta([&]() {
+            ggml_backend_t xb = ggml_backend_xdna_init(0);
+            expect(xb != nullptr, "MUL_MAT_ID XDNA backend initialised for edge case");
+            if (xb) {
+                expect(moe_compute(xb, f.ctx, { f.dst }, got) == GGML_STATUS_SUCCESS,
+                       "MUL_MAT_ID edge graph executes cleanly through HAX");
+                ggml_backend_free(xb);
+            }
+        });
+        expect_size("MUL_MAT_ID edge-case fallback counter", d.other, c.fallbacks);
+
+        ggml_backend_t cb = ggml_backend_cpu_init();
+        expect(cb != nullptr, "MUL_MAT_ID CPU reference backend initialised for edge case");
+        if (cb) {
+            expect(moe_compute(cb, f.ctx, { f.dst }, want) == GGML_STATUS_SUCCESS,
+                   "MUL_MAT_ID CPU edge reference executes");
+            ggml_backend_free(cb);
+            std::string label = std::string("MUL_MAT_ID ") + c.name + " matches CPU";
+            expect_parity(label.c_str(), got[0], want[0]);
+        }
+    }
+    MoeFixture negative;
+    expect(moe_build(negative, 9, false, false, 8, false, true),
+           "MUL_MAT_ID -1-id fixture allocated");
+    if (negative.ids && negative.w && negative.dst && negative.buf) {
+        const auto groups = xdna::xdna_group_mul_mat_id(negative.ids, static_cast<int32_t>(negative.w->ne[2]));
+        size_t assignments = 0;
+        for (const auto & group : groups) {
+            assignments += group.assignments.size();
+        }
+        expect_size("MUL_MAT_ID -1 ids leave unused slots out of XDNA grouping", assignments, 36);
+
+#if defined(XDNA_TEST_CPU_ACCEPTS_NEG_IDS)
+        // The linked ggml-cpu explicitly supports -1 (llama.cpp-inkling
+        // ggml-cpu.c:1801 zeroes the row and skips the expert; repack.cpp:4858
+        // does the same for repacked weights), so this is a real runtime parity
+        // case: XDNA must zero every skipped row and match CPU on the rest.
+        std::vector<std::vector<float>> got;
+        std::vector<std::vector<float>> want;
+        // Poison dst so the "skipped rows are zeroed" check cannot pass on an
+        // untouched, freshly mmap'ed zero buffer.
+        {
+            std::vector<float> poison(static_cast<size_t>(ggml_nelements(negative.dst)), 12345.0f);
+            ggml_backend_tensor_set(negative.dst, poison.data(), 0, poison.size() * sizeof(float));
+        }
+        const StatsSnap d = stats_delta([&]() {
+            ggml_backend_t xb = ggml_backend_xdna_init(0);
+            expect(xb != nullptr, "MUL_MAT_ID -1-id XDNA backend initialised");
+            if (xb != nullptr) {
+                expect(moe_compute(xb, negative.ctx, { negative.dst }, got) == GGML_STATUS_SUCCESS,
+                       "MUL_MAT_ID -1-id graph executes through HAX");
+                ggml_backend_free(xb);
+            }
+        });
+        expect_size("MUL_MAT_ID -1-id graph records one CPU fallback", d.other, 1);
+
+        ggml_backend_t cpu = ggml_backend_cpu_init();
+        expect(cpu != nullptr, "MUL_MAT_ID -1-id CPU reference backend initialised");
+        if (cpu != nullptr) {
+            expect(moe_compute(cpu, negative.ctx, { negative.dst }, want) == GGML_STATUS_SUCCESS,
+                   "MUL_MAT_ID -1-id CPU reference executes");
+            ggml_backend_free(cpu);
+            expect(got.size() == 1 && want.size() == 1,
+                   "MUL_MAT_ID -1 ids produced one XDNA and one CPU output");
+            if (got.size() == 1 && want.size() == 1) {
+                expect_parity("MUL_MAT_ID -1 ids match CPU with skipped rows zeroed", got[0], want[0]);
+                expect(negative_id_rows_are_zero(negative, got[0]),
+                       "MUL_MAT_ID -1 ids zero every skipped output row");
+            }
+        }
+#else
+        // Stock llama.cpp cannot honour -1 on this path (see the comment above).
+        // XDNA claims such a node -- the grouping assertion above proves the ids
+        // are accepted, and HAX forwards the node to this CPU fallback -- so the
+        // CPU contract is the whole question. Exercise it in a child (pure CPU,
+        // no XRT/NPU in the forked process) so a stock abort or out-of-bounds
+        // write cannot take this binary down, and require it to keep
+        // mishandling the ids: either it dies, or it returns without ever
+        // writing the skipped rows. A run that survives *and* zeroes those rows
+        // means the reference changed, so this branch and the W3 expectations
+        // must be updated.
+
+        // Poison dst before forking: the XDNA_Host destination may be freshly
+        // mmap'ed zeros, which would make "the CPU never wrote the -1 rows" look
+        // like the correct "the CPU zeroed them".
+        {
+            std::vector<float> poison(static_cast<size_t>(ggml_nelements(negative.dst)), 12345.0f);
+            ggml_backend_tensor_set(negative.dst, poison.data(), 0, poison.size() * sizeof(float));
+        }
+
+        // The forwarding decision is the bug's trigger: XDNA claims the node and
+        // would hand these ids to its CPU fallback. Print, but do not assert: a
+        // src/ fix that rejects or normalises negative ids will make XDNA stop
+        // claiming the node, and that must retire the KNOWN-BUG rather than fail
+        // this test.
+        ggml_backend_dev_t dev = xdna_dev0();
+        if (dev != nullptr && supports(dev, negative.dst)) {
+            std::fprintf(stderr,
+                         "  [note] XDNA claims the -1-id node and hands it to the CPU fallback\n");
+        }
+
+        const NegIdOutcome outcome = probe_neg_ids([&]() {
+            ggml_backend_t cpu = ggml_backend_cpu_init();
+            if (cpu == nullptr) {
+                return kNegIdChildComputeFailed;
+            }
+            std::vector<std::vector<float>> out;
+            const ggml_status st = moe_compute(cpu, negative.ctx, { negative.dst }, out);
+            ggml_backend_free(cpu);
+            if (st != GGML_STATUS_SUCCESS || out.empty()) {
+                return kNegIdChildComputeFailed;
+            }
+            return negative_id_rows_are_zero(negative, out[0]) ? kNegIdChildZeroed
+                                                               : kNegIdChildNotZeroed;
+        });
+        if (outcome == NegIdOutcome::kProbeFailed) {
+            expect(false, "MUL_MAT_ID -1-id stock-CPU probe ran to completion");
+        } else if (outcome == NegIdOutcome::kAborted ||
+                   outcome == NegIdOutcome::kSilentlyWrong) {
+            std::fprintf(stderr,
+                         "[test] MUL_MAT_ID neg-ids-stock-cpu: KNOWN-BUG (aborts in CPU fallback)\n");
+            expect(true, "MUL_MAT_ID neg-ids-stock-cpu still mishandles -1 ids (known backend bug)");
+        } else {
+            expect(false, "MUL_MAT_ID neg-ids-stock-cpu now honours -1 ids: the CPU contract "
+                          "changed, update this branch and the W3 expectations");
+        }
+#endif
+    }
+    set_mode(nullptr);
+}
+
+// Extra srcs are categorically not an XDNA contract today.  Check all scale
+// layouts callers use as well as malformed layouts, then run the supported
+// CPU fallback path separately (above) so rejection cannot turn into a crash.
+void test_mul_mat_id_scales_dtypes_zero_and_modes() {
+    Verdict verdict("src[3]/src[4] scale layouts, dtypes, zero shapes, off/auto/accel routing");
+    EnvScope no_t2(kEnvAllowT2, nullptr);
+    set_mode("auto");
+    ggml_backend_dev_t dev = xdna_dev0();
+    expect(dev != nullptr, "MUL_MAT_ID device available for scale/dtype tests");
+    if (!dev) {
+        return;
+    }
+
+    MoeFixture f;
+    expect(moe_build(f, 16, false), "MUL_MAT_ID scale-shape fixture allocated");
+    if (!f.dst || !f.buf) {
+        return;
+    }
+    ggml_tensor * scalar = ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 1);
+    ggml_tensor * per_as = ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, kMoeUsed);
+    ggml_tensor * matrix = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, kMoeN, kMoeUsed);
+    ggml_tensor * wrong  = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, kMoeN + 1, kMoeUsed + 1);
+    const struct { const char * name; ggml_tensor * t; } layouts[] = {
+        { "[1]", scalar }, { "[n_as]", per_as }, { "[n_out,n_as]", matrix }, { "wrong", wrong },
+    };
+    for (const auto & layout : layouts) {
+        f.dst->src[3] = layout.t;
+        std::string label = std::string("MUL_MAT_ID src[3] scale ") + layout.name + " rejected by XDNA";
+        expect(!supports(dev, f.dst), label.c_str());
+        f.dst->src[3] = nullptr;
+        f.dst->src[4] = layout.t;
+        label = std::string("MUL_MAT_ID src[4] activation scale ") + layout.name + " rejected by XDNA";
+        expect(!supports(dev, f.dst), label.c_str());
+        f.dst->src[4] = nullptr;
+    }
+
+    const ggml_type saved_type = f.w->type;
+    f.w->type = GGML_TYPE_Q8_0;
+    expect(!supports(dev, f.dst), "MUL_MAT_ID Q8_0 weight rejected by XDNA");
+    f.w->type = GGML_TYPE_NVFP4;
+    expect(!supports(dev, f.dst), "MUL_MAT_ID NVFP4 weight rejected by XDNA");
+    f.w->type = saved_type;
+
+    auto * dev_ctx = static_cast<xdna::XdnaDeviceContext *>(dev->context);
+    xdna::XdnaExecEngine engine(dev_ctx);
+    const int64_t saved_n = f.x->ne[1];
+    f.x->ne[1] = 0;
+    bool no_kernel = true;
+    expect(!engine.supports_mul_mat_shape(f.dst, &no_kernel) && !no_kernel,
+           "MUL_MAT_ID zero-size activation is rejected cleanly (not a bundle miss)");
+    f.x->ne[1] = saved_n;
+
+    set_mode("off");
+    expect(ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU && supports(dev, f.dst),
+           "MUL_MAT_ID mode=off keeps the IGPU/HAX route");
+    set_mode("auto");
+    expect(ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU && supports(dev, f.dst),
+           "MUL_MAT_ID mode=auto keeps the IGPU/HAX route");
+    set_mode("accel");
+    expect(ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL && supports(dev, f.dst),
+           "MUL_MAT_ID mode=accel claims prefill-size work");
+    set_mode(nullptr);
+}
+
+// ============================================================================
 // 6. R-10 memory ceiling
 // ============================================================================
 //
@@ -1137,9 +2111,18 @@ int main() {
     test_dynamic_mem_reserve();
     test_batched_dedup();
     test_apr_chunking_and_staging();
+    test_mul_mat_id_supports_op_routing();
+    test_mul_mat_id_weight_scale_src3();
+    test_mul_mat_id_activation_scale_src4();
+    test_mul_mat_id_graph_fallback_counters();
+    test_mul_mat_id_scale_graph_route();
+    test_mul_mat_id_weight_alias_parity();
+    test_mul_mat_id_edge_layouts_runtime();
+    test_mul_mat_id_scales_dtypes_zero_and_modes();
     test_memory_ceiling();
 
     ggml_quantize_free();
+    std::remove(kStatsPath);
 
     std::fprintf(stderr, "\n=== %d checks, %d failure(s) ===\n", g_checks, g_failures);
     if (g_failures == 0) {

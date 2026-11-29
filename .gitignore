@@ -20,8 +20,12 @@ slot-*.bin
 
 # ggml-xdna CMake build artifacts & Python bytecode (R-10)
 ggml-xdna/build/
+ggml-xdna/build-v3/
 **/__pycache__/
 *.pyc
+
+# Inkling bench: raw run logs are large (139 MB) and regenerable
+bench/inkling/logs/
 
 # AI agent configs, notes, drafts, council reviews & generated docs
 .commandcode/
