@@ -20,7 +20,7 @@ struct XdnaBuftContext {
 
 static size_t align_up_page(size_t size) noexcept {
     if (size == 0) {
-        return XDNA_PAGE_ALIGNMENT;
+        return 0;
     }
     if (size > std::numeric_limits<size_t>::max() - (XDNA_PAGE_ALIGNMENT - 1)) {
         return 0;
@@ -53,7 +53,7 @@ static void xdna_buffer_free_buffer(ggml_backend_buffer_t buffer) noexcept {
     }
 
     try {
-        if (ctx->dev_ctx) {
+        if (ctx->dev_ctx && ctx->mapped_bytes > 0) {
             ctx->dev_ctx->allocated_bytes.fetch_sub(ctx->mapped_bytes, std::memory_order_relaxed);
         }
 
@@ -104,7 +104,9 @@ static void xdna_buffer_memset_tensor(
         std::memset(static_cast<char *>(tensor->data) + offset, value, size);
     }
     if (auto * ctx = static_cast<XdnaBufferContext *>(buffer->context)) {
-        ctx->weights_dirty.store(true, std::memory_order_release);
+        if (ctx->size > 0) {
+            ctx->weights_dirty.store(true, std::memory_order_release);
+        }
     }
 }
 
@@ -121,7 +123,9 @@ static void xdna_buffer_set_tensor(
         std::memcpy(static_cast<char *>(tensor->data) + offset, data, size);
     }
     if (auto * ctx = static_cast<XdnaBufferContext *>(buffer->context)) {
-        ctx->weights_dirty.store(true, std::memory_order_release);
+        if (ctx->size > 0) {
+            ctx->weights_dirty.store(true, std::memory_order_release);
+        }
     }
 }
 
@@ -156,7 +160,9 @@ static bool xdna_buffer_cpy_tensor(
             std::memcpy(dst->data, src->data, nbytes);
         }
         if (auto * dst_ctx = static_cast<XdnaBufferContext *>(buffer->context)) {
-            dst_ctx->weights_dirty.store(true, std::memory_order_release);
+            if (dst_ctx->size > 0) {
+                dst_ctx->weights_dirty.store(true, std::memory_order_release);
+            }
         }
         return true;
     } catch (...) {
@@ -169,10 +175,12 @@ static void xdna_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) noexc
         return;
     }
     auto * ctx = static_cast<XdnaBufferContext *>(buffer->context);
-    if (ctx->base_ptr && ctx->size > 0) {
-        std::memset(ctx->base_ptr, value, ctx->size);
+    if (ctx->size > 0) {
+        if (ctx->base_ptr) {
+            std::memset(ctx->base_ptr, value, ctx->size);
+        }
+        ctx->weights_dirty.store(true, std::memory_order_release);
     }
-    ctx->weights_dirty.store(true, std::memory_order_release);
 }
 
 static const struct ggml_backend_buffer_i g_xdna_buffer_iface = {
@@ -187,6 +195,11 @@ static const struct ggml_backend_buffer_i g_xdna_buffer_iface = {
     /* .cpy_tensor    = */ xdna_buffer_cpy_tensor,
     /* .clear         = */ xdna_buffer_clear,
     /* .reset         = */ nullptr,
+#if GGML_BACKEND_API_VERSION >= 3
+    /* .set_tensor_n  = */ nullptr,
+    /* .get_tensor_n  = */ nullptr,
+    /* .cpy_tensor_n  = */ nullptr,
+#endif
 };
 
 // ============================================================================
@@ -232,6 +245,38 @@ static ggml_backend_buffer_t xdna_buft_alloc_buffer(
 
     auto * buft_ctx = static_cast<XdnaBuftContext *>(buft->context);
     XdnaDeviceContext * dev_ctx = buft_ctx->dev_ctx;
+
+    if (size == 0) {
+        std::unique_ptr<XdnaBufferContext> ctx(new (std::nothrow) XdnaBufferContext());
+        if (!ctx) {
+            return nullptr;
+        }
+        ctx->dev_ctx        = dev_ctx;
+        ctx->base_ptr       = nullptr;
+        ctx->size           = 0;
+        ctx->mapped_bytes   = 0;
+        ctx->bo_kind        = XdnaBoKind::ANON_MMAP_FALLBACK;
+        ctx->bo_dev_addr    = 0;
+        ctx->usage          = GGML_BACKEND_BUFFER_USAGE_ANY;
+        ctx->is_excl_repack = buft_ctx->is_excl;
+        ctx->owns_mmap      = false;
+        ctx->weights_dirty.store(false, std::memory_order_release);
+
+        try {
+            ggml_backend_buffer_t buf = ggml_backend_buffer_init(
+                buft,
+                g_xdna_buffer_iface,
+                ctx.get(),
+                0);
+            if (!buf) {
+                return nullptr;
+            }
+            ctx.release();
+            return buf;
+        } catch (...) {
+            return nullptr;
+        }
+    }
 
     const size_t aligned_size = align_up_page(size);
     if (aligned_size == 0) {
@@ -409,9 +454,15 @@ static ggml_backend_buffer_type_t create_buft_common(
         /* .iface = */ {
             /* .get_name       = */ is_excl ? xdna_excl_buft_get_name : xdna_host_buft_get_name,
             /* .alloc_buffer   = */ xdna_buft_alloc_buffer,
+#if GGML_BACKEND_API_VERSION >= 3
+            /* .alloc_buffer_n = */ nullptr,
+#endif
             /* .get_alignment  = */ xdna_buft_get_alignment,
             /* .get_max_size   = */ xdna_buft_get_max_size,
             /* .get_alloc_size = */ nullptr, // R-2: native GGUF bytes (or size-preserving SoA)
+#if GGML_BACKEND_API_VERSION >= 3
+            /* .get_alloc_size_n = */ nullptr,
+#endif
             /* .is_host        = */ is_excl ? xdna_excl_buft_is_host : xdna_host_buft_is_host,
         },
         /* .device  = */ dev,

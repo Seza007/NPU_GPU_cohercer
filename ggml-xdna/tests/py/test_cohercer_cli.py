@@ -606,6 +606,9 @@ class CohercerInstallDoctorStatusChatTests(unittest.TestCase):
             messages=msgs,
             no_think=False,
         )
+        inkling = self.coh.build_chat_payload("inkling-2-mini", msgs, no_think=True)
+        self.assertEqual(inkling["chat_template_kwargs"]["reasoning_effort"], 0)
+        self.assertNotIn("reasoning_effort", inkling)
         self.assertNotIn("chat_template_kwargs", payload_think)
 
     def test_cmd_chat_single_shot_preserves_messages_and_no_think(self) -> None:
@@ -674,6 +677,7 @@ class CohercerHarnessOpenCodeTests(unittest.TestCase):
             ctx_9b=65536,
             output_limit=8192,
         )
+        self.assertIn("inkling-2-mini", cfg["models"])
         self.assertEqual(cfg["npm"], "@ai-sdk/openai-compatible")
         self.assertEqual(cfg["options"]["baseURL"], "http://127.0.0.1:8080/v1")
         self.assertEqual(cfg["options"]["timeout"], False)
@@ -713,6 +717,87 @@ class CohercerHarnessOpenCodeTests(unittest.TestCase):
         self.assertIn('"@ai-sdk/openai-compatible"', proc.stdout)
         self.assertIn("http://127.0.0.1:8080/v1", proc.stdout)
         self.assertIn("opencode -m cohercer/qwen3.8-27b", proc.stdout)
+
+
+class CohercerServeModeRoutingTests(unittest.TestCase):
+    """`serve` runs the memory check that belongs to the selected model mode."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.coh = _load_cohercer()
+
+    def setUp(self) -> None:
+        for key in ("LLAMA_ARG_N_CPU_MOE", "LLAMA_ARG_CPU_MOE", "LLAMA_CPP_DIR", "GGML_BACKEND_PATH"):
+            os.environ.pop(key, None)
+
+    def _serve(self, preset_key: str, args: list[str], patches: list) -> tuple[int, str, str]:
+        preset = self.coh.PRESETS[preset_key]
+        model_path = Path("/models/fake.gguf")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            stack.enter_context(mock.patch.object(
+                self.coh, "resolve_model_and_preset", return_value=(model_path, preset)
+            ))
+            stack.enter_context(mock.patch.object(
+                self.coh, "select_serve_toolchain", return_value=(Path("llama-server"), COHERCER_SCRIPT)
+            ))
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = self.coh.main(["serve", "--preset", preset_key, *args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_qwen_mode_runs_dense_check_not_moe_preflight(self) -> None:
+        for preset_key in ("27b", "9b"):
+            with self.subTest(preset=preset_key):
+                patches = [
+                    mock.patch.object(
+                        self.coh, "check_serve_memory_preflight",
+                        side_effect=self.coh.CohercerError("dense-check-called"),
+                    ),
+                    mock.patch.object(
+                        self.coh, "_resolve_serve_cpu_moe",
+                        side_effect=AssertionError("MoE preflight must not run for a Qwen mode"),
+                    ),
+                ]
+                rc, _, err = self._serve(preset_key, [], patches)
+                self.assertEqual(rc, 1)
+                self.assertIn("dense-check-called", err)
+
+    def test_inkling_mode_runs_moe_preflight_not_dense_check(self) -> None:
+        report = {"applicable": True, "fits": True, "selected_n": 3, "best_effort_n": 3}
+        captured: dict[str, object] = {}
+        resolve = mock.patch.object(self.coh, "_resolve_serve_cpu_moe", return_value=(3, report))
+        dense = mock.patch.object(
+            self.coh, "check_serve_memory_preflight",
+            side_effect=AssertionError("dense check must not run for the inkling MoE mode"),
+        )
+
+        def _capture_build(**kwargs):
+            captured.update(kwargs)
+            raise self.coh.CohercerError("build-called")
+
+        rc, _, err = self._serve(
+            "inkling", [],
+            [resolve, dense, mock.patch.object(self.coh, "build_serve_command", side_effect=_capture_build)],
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("build-called", err)
+        self.assertEqual(captured["n_cpu_moe"], 3)
+
+    def test_inkling_dry_run_embeds_moe_preflight(self) -> None:
+        report = {"applicable": True, "fits": True, "selected_n": 3, "best_effort_n": 3}
+        resolve = mock.patch.object(self.coh, "_resolve_serve_cpu_moe", return_value=(3, report))
+        rc, out, err = self._serve("inkling", ["--dry-run", "--json"], [resolve])
+        self.assertEqual(rc, 0, err)
+        plan = json.loads(out)
+        self.assertTrue(_has_pair(plan["argv"], "--n-cpu-moe", "3"))
+        self.assertEqual(plan["moe_preflight"]["selected_n"], 3)
+
+    def test_presets_declare_explicit_moe_mode(self) -> None:
+        self.assertFalse(self.coh.PRESETS["27b"]["moe"])
+        self.assertFalse(self.coh.PRESETS["9b"]["moe"])
+        self.assertTrue(self.coh.PRESETS["inkling"]["moe"])
 
 
 if __name__ == "__main__":

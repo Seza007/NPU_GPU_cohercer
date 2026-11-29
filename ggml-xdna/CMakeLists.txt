@@ -8,7 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(LLAMA_CPP_DIR "$ENV{HOME}/llama.cpp" CACHE PATH "Path to llama.cpp source tree")
 set(LLAMA_BUILD_BIN_DIR "${LLAMA_CPP_DIR}/build/bin" CACHE PATH "Path to llama.cpp build/bin libraries")
 option(GGML_XDNA_ENABLE_XRT "Enable XRT / amdxdna NPU support" ON)
-option(GGML_XDNA_ALLOW_ABI_DRIFT "Allow building against a llama.cpp commit other than ece963f41b0b" OFF)
+option(GGML_XDNA_ALLOW_ABI_DRIFT "Allow building against a llama.cpp commit outside GGML_XDNA_ALLOWED_LLAMA_COMMITS" OFF)
 
 include(CheckCXXSourceCompiles)
 include(CheckCXXCompilerFlag)
@@ -16,8 +16,9 @@ include(CheckCXXCompilerFlag)
 find_package(Threads REQUIRED)
 find_package(Git QUIET)
 
-# Verify llama.cpp commit lock (R-4: expected ece963f41b0b)
-set(GGML_XDNA_EXPECTED_LLAMA_COMMIT "ece963f41b0b")
+# Verify llama.cpp commit lock (R-4: allowed v2/v3 commits)
+set(GGML_XDNA_ALLOWED_LLAMA_COMMITS "ece963f41b0b" "115deee8")
+string(JOIN ", " _ggml_xdna_allowed_str ${GGML_XDNA_ALLOWED_LLAMA_COMMITS})
 if(GIT_EXECUTABLE AND EXISTS "${LLAMA_CPP_DIR}/.git")
     execute_process(
         COMMAND "${GIT_EXECUTABLE}" -C "${LLAMA_CPP_DIR}" rev-parse HEAD
@@ -27,36 +28,41 @@ if(GIT_EXECUTABLE AND EXISTS "${LLAMA_CPP_DIR}/.git")
         OUTPUT_STRIP_TRAILING_WHITESPACE
     )
     if(_ggml_xdna_git_rc EQUAL 0 AND _ggml_xdna_git_head)
-        string(LENGTH "${_ggml_xdna_git_head}" _ggml_xdna_git_len)
-        set(_ggml_xdna_git_short "${_ggml_xdna_git_head}")
-        if(_ggml_xdna_git_len GREATER_EQUAL 12)
-            string(SUBSTRING "${_ggml_xdna_git_head}" 0 12 _ggml_xdna_git_short)
-        endif()
-        if(NOT _ggml_xdna_git_short STREQUAL "${GGML_XDNA_EXPECTED_LLAMA_COMMIT}")
+        set(_ggml_xdna_commit_matched FALSE)
+        set(_ggml_xdna_matched_prefix "")
+        foreach(_allowed_commit IN LISTS GGML_XDNA_ALLOWED_LLAMA_COMMITS)
+            string(FIND "${_ggml_xdna_git_head}" "${_allowed_commit}" _match_pos)
+            if(_match_pos EQUAL 0)
+                set(_ggml_xdna_commit_matched TRUE)
+                set(_ggml_xdna_matched_prefix "${_allowed_commit}")
+                break()
+            endif()
+        endforeach()
+        if(NOT _ggml_xdna_commit_matched)
             if(GGML_XDNA_ALLOW_ABI_DRIFT)
                 message(WARNING
-                    "ggml-xdna: llama.cpp commit '${_ggml_xdna_git_head}' does not match locked '${GGML_XDNA_EXPECTED_LLAMA_COMMIT}' "
+                    "ggml-xdna: llama.cpp commit '${_ggml_xdna_git_head}' is not in allowed commits [${_ggml_xdna_allowed_str}] "
                     "(proceeding because GGML_XDNA_ALLOW_ABI_DRIFT=ON)")
             else()
                 message(FATAL_ERROR
-                    "ggml-xdna: llama.cpp commit '${_ggml_xdna_git_head}' does not match locked '${GGML_XDNA_EXPECTED_LLAMA_COMMIT}' (R-4). "
+                    "ggml-xdna: llama.cpp commit '${_ggml_xdna_git_head}' is not in allowed commits [${_ggml_xdna_allowed_str}] (R-4). "
                     "Pass -DGGML_XDNA_ALLOW_ABI_DRIFT=ON to override.")
             endif()
         else()
-            message(STATUS "ggml-xdna: verified llama.cpp commit lock (${_ggml_xdna_git_short})")
+            message(STATUS "ggml-xdna: verified llama.cpp commit lock (${_ggml_xdna_matched_prefix})")
         endif()
     else()
         message(WARNING
             "ggml-xdna: failed to query git HEAD in ${LLAMA_CPP_DIR} (${_ggml_xdna_git_err}); "
-            "skipping commit lock check against ${GGML_XDNA_EXPECTED_LLAMA_COMMIT}")
+            "skipping commit lock check against [${_ggml_xdna_allowed_str}]")
     endif()
 else()
     message(WARNING
         "ggml-xdna: git executable or ${LLAMA_CPP_DIR}/.git not found; "
-        "skipping commit lock check against ${GGML_XDNA_EXPECTED_LLAMA_COMMIT}")
+        "skipping commit lock check against [${_ggml_xdna_allowed_str}]")
 endif()
 
-# Verify GGML_BACKEND_API_VERSION == 2 against the unmodified llama.cpp headers (R-4)
+# Verify GGML_BACKEND_API_VERSION is 2 or 3 against the unmodified llama.cpp headers (R-4)
 set(_saved_req_includes "${CMAKE_REQUIRED_INCLUDES}")
 set(CMAKE_REQUIRED_INCLUDES
     "${LLAMA_CPP_DIR}/ggml/include"
@@ -64,13 +70,13 @@ set(CMAKE_REQUIRED_INCLUDES
 )
 check_cxx_source_compiles("
 #include \"ggml-backend-impl.h\"
-static_assert(GGML_BACKEND_API_VERSION == 2, \"Expected GGML_BACKEND_API_VERSION == 2\");
+static_assert(GGML_BACKEND_API_VERSION == 2 || GGML_BACKEND_API_VERSION == 3, \"Expected GGML_BACKEND_API_VERSION 2 or 3\");
 int main() { return 0; }
 " GGML_XDNA_BACKEND_API_V2)
 set(CMAKE_REQUIRED_INCLUDES "${_saved_req_includes}")
 
 if(NOT GGML_XDNA_BACKEND_API_V2)
-    message(FATAL_ERROR "GGML_BACKEND_API_VERSION != 2 in ${LLAMA_CPP_DIR}/ggml/src/ggml-backend-impl.h (R-4)")
+    message(FATAL_ERROR "GGML_BACKEND_API_VERSION is not 2 or 3 in ${LLAMA_CPP_DIR}/ggml/src/ggml-backend-impl.h (R-4)")
 endif()
 
 # CPU tuning: prefer -march=znver5 (Krackan 1 / Zen 5), fall back to -march=native
@@ -243,3 +249,5 @@ foreach(_test_src IN LISTS GGML_XDNA_TEST_FILES)
         add_test(NAME ${_test_name} COMMAND ${_test_name})
     endif()
 endforeach()
+
+add_subdirectory(tests)

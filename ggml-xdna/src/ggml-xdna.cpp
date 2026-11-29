@@ -40,7 +40,8 @@
 #    define GGML_XDNA_HAS_AMDXDNA_IOCTL 0
 #endif
 
-static_assert(GGML_BACKEND_API_VERSION == 2, "ggml-xdna requires GGML_BACKEND_API_VERSION == 2");
+static_assert(GGML_BACKEND_API_VERSION == 2 || GGML_BACKEND_API_VERSION == 3,
+              "ggml-xdna supports GGML_BACKEND_API_VERSION 2 (llama.cpp ece963f) and 3 (Inkling-era llama.cpp)");
 
 namespace xdna {
 
@@ -704,15 +705,23 @@ enum ggml_status ggml_backend_xdna_graph_compute(ggml_backend_t backend, struct 
                 !dev_ctx->unhealthy.load(std::memory_order_acquire) &&
                 ((node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0)) {
                 const int64_t M = cfg.accel_mode ? compute_accel_batch(node) : compute_effective_batch(node);
+                bool no_npu_kernel = false;
                 if (node->op == GGML_OP_MUL_MAT) {
                     if (ggml_get_op_params_i32(node, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
                         M >= threshold &&
-                        bctx->exec_engine->supports_mul_mat_shape(node)) {
+                        bctx->exec_engine->supports_mul_mat_shape(node, &no_npu_kernel)) {
                         route = NodeRoute::NPU_MUL_MAT;
                     }
+                    if (no_npu_kernel) {
+                        // In T1 mode this is the documented "no bundle" CPU fallback.
+                        xdna::xdna_stats_record_fallback(cfg.accel_mode && cfg.t1.profile != "off");
+                    }
                 } else if (node->op == GGML_OP_MUL_MAT_ID) {
-                    if (M >= threshold && bctx->exec_engine->supports_mul_mat_shape(node)) {
+                    if (M >= threshold && bctx->exec_engine->supports_mul_mat_shape(node, &no_npu_kernel)) {
                         route = NodeRoute::NPU_MUL_MAT_ID;
+                    }
+                    if (no_npu_kernel) {
+                        xdna::xdna_stats_record_fallback(false);
                     }
                 } else if (node->op == GGML_OP_FLASH_ATTN_EXT) {
                     if (cfg.enable_fa &&
@@ -865,6 +874,9 @@ void ggml_backend_xdna_device_get_props(ggml_backend_dev_t dev, struct ggml_back
         /* .buffer_from_host_ptr = */ false,
         /* .events               = */ false,
         /* .mmap_support         = */ false,
+#if GGML_BACKEND_API_VERSION >= 3
+        /* .fast_async_host_input = */ false,
+#endif
     };
 }
 
@@ -992,6 +1004,98 @@ bool ggml_backend_xdna_device_offload_op(ggml_backend_dev_t dev, const struct gg
     return false;
 }
 
+namespace {
+
+bool is_npu_supported_weight_dtype(ggml_type t) noexcept {
+    if (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_NVFP4) {
+        return false;
+    }
+#if GGML_BACKEND_API_VERSION >= 3
+    if (ggml_needs_scale(t)) {
+        return false;
+    }
+#endif
+    return xdna::xdna_dtype_supported_by_npu(t);
+}
+
+bool op_has_unsupported_extra_srcs(const struct ggml_tensor * op) noexcept {
+    if (!op) {
+        return true;
+    }
+    if (op->op == GGML_OP_MUL_MAT) {
+        for (int i = 2; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != nullptr) {
+                return true;
+            }
+        }
+    } else if (op->op == GGML_OP_MUL_MAT_ID) {
+        for (int i = 3; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != nullptr) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool op_requests_f32_prec(const struct ggml_tensor * op) noexcept {
+    if (!op) {
+        return false;
+    }
+#if GGML_BACKEND_API_VERSION >= 3
+    if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) {
+        return ggml_prec_get_acc(op) == GGML_PREC_F32 ||
+               ggml_prec_get_src(op, 1) == GGML_PREC_F32;
+    }
+    if (op->op == GGML_OP_FLASH_ATTN_EXT) {
+        return ggml_prec_get_acc(op) == GGML_PREC_F32;
+    }
+#else
+    if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) {
+        return static_cast<enum ggml_prec>(ggml_get_op_params_i32(op, 0)) == GGML_PREC_F32;
+    }
+    if (op->op == GGML_OP_FLASH_ATTN_EXT) {
+        return ggml_flash_attn_ext_get_prec(op) == GGML_PREC_F32;
+    }
+#endif
+    return false;
+}
+
+bool op_has_unsupported_dtype(const struct ggml_tensor * op) noexcept {
+    if (!op) {
+        return true;
+    }
+    if (op->type == GGML_TYPE_NVFP4) {
+        return true;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != nullptr && op->src[i]->type == GGML_TYPE_NVFP4) {
+            return true;
+        }
+    }
+    if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) {
+        if (!op->src[0] || !op->src[1]) {
+            return true;
+        }
+        if (op->op == GGML_OP_MUL_MAT_ID && !op->src[2]) {
+            return true;
+        }
+        if (op->type == GGML_TYPE_Q8_0 ||
+            op->src[0]->type == GGML_TYPE_Q8_0 ||
+            op->src[1]->type == GGML_TYPE_Q8_0) {
+            return true;
+        }
+#if GGML_BACKEND_API_VERSION >= 3
+        if (ggml_needs_scale(op->src[0]->type) || ggml_needs_scale(op->src[1]->type)) {
+            return true;
+        }
+#endif
+    }
+    return false;
+}
+
+} // namespace
+
 bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     if (!dev || !op) {
         return false;
@@ -1008,6 +1112,14 @@ bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const struct g
 
     // R-6: Always reject Hadamard-hinted MUL_MAT
     if (op->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+        return false;
+    }
+
+    // Never claim ops with unimplemented scale/input_scale/extra srcs, explicit F32 precision,
+    // or unsupported dtypes (Q8_0, NVFP4, scaled types) in either ACCEL or IGPU mode.
+    if (op_has_unsupported_extra_srcs(op) ||
+        op_requests_f32_prec(op) ||
+        op_has_unsupported_dtype(op)) {
         return false;
     }
 
@@ -1061,7 +1173,7 @@ bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const struct g
         if (op->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
             return false;
         }
-        if (!xdna::xdna_dtype_supported_by_npu(op->src[0]->type)) {
+        if (!is_npu_supported_weight_dtype(op->src[0]->type)) {
             return false;
         }
         if (!ggml_is_contiguous(op->src[0]) || ggml_is_transposed(op->src[0])) {
@@ -1111,7 +1223,7 @@ bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const struct g
         op->src[1]->type == GGML_TYPE_F32 &&
         ggml_is_contiguous(op->src[0]) &&
         !ggml_is_transposed(op->src[0]) &&
-        xdna::xdna_dtype_supported_by_npu(op->src[0]->type)) {
+        is_npu_supported_weight_dtype(op->src[0]->type)) {
         if (op->op == GGML_OP_MUL_MAT_ID && !op->src[2]) {
             return false;
         }

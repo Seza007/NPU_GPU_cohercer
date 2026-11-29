@@ -5,6 +5,7 @@ Subcommands:
   doctor      Inspect kernel, /dev/accel/accel0, xrt-smi, GTT/UMA, binaries, and profiles.
   install     Build libggml-xdna.so, run CTest, and optionally install IRON/profiles.
   ctx-budget  Compute exact GTT/UMA memory budgets and safe context tiers from GGUF metadata.
+  preflight   Estimate MoE GTT/RAM needs from a GGUF header and pick --n-cpu-moe.
   serve       Launch unmodified llama-server with Vulkan0 + XDNA0 Mode 2a NPU offload.
   harness     Configure open-source CLI/coding agent harnesses (e.g. OpenCode).
   status      Inspect running server health, memory pressure, and NPU telemetry.
@@ -47,6 +48,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "ctx": 16384,
         "kv_type": "q8_0",
         "alias": "qwen3.8-27b",
+        "moe": False,
     },
     "9b": {
         "name": "9b",
@@ -57,10 +59,26 @@ PRESETS: dict[str, dict[str, Any]] = {
         "ctx": 32768,
         "kv_type": "q8_0",
         "alias": "qwen3.5-9b",
+        "moe": False,
+    },
+    "inkling": {
+        "name": "inkling", "preferred_filename": "Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "globs": ("*Inkling*2*Mini*.gguf", "*inkling2*.gguf"), "profile": "auto",
+        "ngl": 99, "ctx": 32768, "kv_type": "q8_0", "alias": "inkling-2-mini",
+        "moe": True,
     },
 }
 
+MODEL_MODE_HELP: str = (
+    "Model modes (serve presets):\n"
+    "  27b      Qwen 3.8 27B dense (qwen38-27b profile) - dense memory check\n"
+    "  9b       Qwen 3.5 9B dense (qwen35-9b profile) - dense memory check\n"
+    "  inkling  Inkling 2 Mini MoE (auto profile) - MoE --n-cpu-moe preflight"
+)
+
 KV_BPE: dict[str, float] = {
+    "f32": 4.0,
+    "bf16": 2.0,
     "f16": 2.0,
     "q8_0": 34.0 / 32.0,
     "q4_0": 18.0 / 32.0,
@@ -98,6 +116,66 @@ _GGUF_SCALAR_FMT: dict[int, str] = {
 
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
+
+# ggml tensor type id -> (name, elements per block, bytes per block). Values match
+# ggml_blck_size()/ggml_type_size(); removed ids (4, 5, 31-33, 36-38) are absent.
+GGML_TYPE_LAYOUT: dict[int, tuple[str, int, int]] = {
+    0: ("f32", 1, 4),
+    1: ("f16", 1, 2),
+    2: ("q4_0", 32, 18),
+    3: ("q4_1", 32, 20),
+    6: ("q5_0", 32, 22),
+    7: ("q5_1", 32, 24),
+    8: ("q8_0", 32, 34),
+    9: ("q8_1", 32, 36),
+    10: ("q2_k", 256, 84),
+    11: ("q3_k", 256, 110),
+    12: ("q4_k", 256, 144),
+    13: ("q5_k", 256, 176),
+    14: ("q6_k", 256, 210),
+    15: ("q8_k", 256, 292),
+    16: ("iq2_xxs", 256, 66),
+    17: ("iq2_xs", 256, 74),
+    18: ("iq3_xxs", 256, 98),
+    19: ("iq1_s", 256, 50),
+    20: ("iq4_nl", 32, 18),
+    21: ("iq3_s", 256, 110),
+    22: ("iq2_s", 256, 82),
+    23: ("iq4_xs", 256, 136),
+    24: ("i8", 1, 1),
+    25: ("i16", 1, 2),
+    26: ("i32", 1, 4),
+    27: ("i64", 1, 8),
+    28: ("f64", 1, 8),
+    29: ("iq1_m", 256, 56),
+    30: ("bf16", 1, 2),
+    34: ("tq1_0", 256, 54),
+    35: ("tq2_0", 256, 66),
+    39: ("mxfp4", 32, 17),
+    40: ("nvfp4", 64, 36),  # 4 UE4M3 scales + 32 bytes of packed E2M1 values
+    41: ("q1_0", 128, 18),
+    42: ("q2_0", 64, 18),
+    43: ("f8_e4m3", 1, 1),
+}
+
+# Per-layer metadata arrays that must be kept even for models with many blocks.
+_GGUF_PER_LAYER_SUFFIXES: tuple[str, ...] = (
+    ".attention.head_count",
+    ".attention.head_count_kv",
+    ".attention.sliding_window_pattern",
+)
+
+# Same pattern llama.cpp uses for --n-cpu-moe (LLM_FFN_EXPS_REGEX).
+_MOE_EXPERT_TENSOR_RE = re.compile(r"^blk\.(\d+)\.ffn_(?:up|down|gate|gate_up)_(?:ch|)exps")
+
+MOE_COMPUTE_MARGIN_BYTES = _GIB // 2
+MOE_RAM_MARGIN_BYTES = _GIB // 2
+CPU_MOE_ALL = -1
+# Present only in a llama.cpp tree whose Vulkan backend can run NVFP4 weights with .scale.
+VULKAN_NVFP4_SCALE_MARKER = Path("ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_scale.comp")
+# Matmul weight types ggml-xdna claims in accel mode (is_npu_supported_weight_dtype in
+# src/ggml-xdna.cpp: the k_types table of src/xdna-seq.cpp minus q8_0 and nvfp4).
+XDNA_WEIGHT_TYPES = frozenset({"bf16", "f16", "q4_0", "q4_k", "q5_k", "q6_k"})
 
 
 class CohercerError(RuntimeError):
@@ -190,14 +268,37 @@ def discover_llama_cpp_root(
     env_llama = os.environ.get("LLAMA_CPP_DIR", "").strip()
     if env_llama:
         candidates.append(Path(env_llama).expanduser())
+    # llama.cpp-inkling (backend API v3) is a fallback only: `install` builds the
+    # default ggml-xdna/build against this root, which the API v2 presets load.
     candidates.extend([
         Path.home() / "llama.cpp",
         root / "llama.cpp",
+        Path.home() / "llama.cpp-inkling",
     ])
     for cand in candidates:
         if (cand / "CMakeLists.txt").is_file() or (cand / "ggml" / "include").is_dir():
             return cand
     return None
+
+
+def select_serve_toolchain(
+    preset: dict[str, Any] | None,
+    repo_root: Path,
+) -> tuple[Path | None, Path]:
+    """Return (llama-server, backend .so) for serving; the pair must share a backend API.
+
+    The inkling preset needs ~/llama.cpp-inkling (API v3) with ggml-xdna/build-v3.
+    LLAMA_CPP_DIR and GGML_BACKEND_PATH still override either half.
+    """
+    llama_dir: Path | None = None
+    backend_so = discover_backend_so(repo_root=repo_root)
+    inkling_dir = Path.home() / "llama.cpp-inkling"
+    if preset and preset["name"] == "inkling" and (inkling_dir / "build" / "bin" / "llama-server").is_file():
+        if not os.environ.get("LLAMA_CPP_DIR", "").strip():
+            llama_dir = inkling_dir
+        if not os.environ.get("GGML_BACKEND_PATH", "").strip():
+            backend_so = repo_root / "ggml-xdna" / "build-v3" / "libggml-xdna.so"
+    return discover_llama_binary("llama-server", repo_root=repo_root, llama_dir=llama_dir), backend_so
 
 
 def discover_models_dirs(repo_root: Path | None = None) -> list[Path]:
@@ -243,12 +344,36 @@ def get_cache_dir() -> Path:
     return Path.home() / ".cache" / "ggml-xdna"
 
 
+def is_moe_model_mode(preset: dict[str, Any] | None, model_path: str | Path | None = None) -> bool:
+    """True when the selected model mode is MoE and needs the MoE preflight.
+
+    A built-in preset declares its own mode. Only an unknown model (no preset)
+    falls back to its GGUF header: ``expert_count`` > 0 or expert tensors.
+    """
+    if preset is not None:
+        return bool(preset.get("moe", False))
+    if model_path is None:
+        return False
+    try:
+        gguf = read_gguf_model_tensors(model_path)
+    except CohercerError:
+        return False
+    meta = gguf["metadata"]
+    arch = str(meta.get("general.architecture", "llama"))
+    if int(meta.get(f"{arch}.expert_count", 0) or 0) > 0:
+        return True
+    # Some MoE GGUFs omit expert_count; fall back to the expert tensor names.
+    return bool(moe_expert_bytes_by_layer(gguf.get("tensors") or []))
+
+
 def _match_preset_from_filename(model_path: Path) -> dict[str, Any] | None:
     name_lower = model_path.name.lower()
     if "27b" in name_lower:
         return PRESETS["27b"]
     if "9b" in name_lower:
         return PRESETS["9b"]
+    if "inkling" in name_lower:
+        return PRESETS["inkling"]
     return None
 
 
@@ -264,7 +389,9 @@ def _find_preset_gguf(preset: dict[str, Any], models_dirs: list[Path]) -> Path |
         if not d.is_dir():
             continue
         for pat in preset["globs"]:
-            matches = sorted(m for m in d.glob(pat) if m.is_file())
+            matches = sorted(
+                m for m in d.glob(pat) if m.is_file() and not m.name.lower().startswith("mmproj")
+            )
             if matches:
                 return matches[0]
     return None
@@ -339,10 +466,17 @@ def resolve_model_and_preset(
             raise CohercerError(f"Model file not found: {p}")
         if chosen_preset is None:
             chosen_preset = _match_preset_from_filename(p)
+            if chosen_preset is None:
+                try:
+                    arch = parse_gguf_metadata(p)["metadata"].get("general.architecture", "")
+                    if arch in ("inkling2", "inkling2_loop"):
+                        chosen_preset = PRESETS["inkling"]
+                except CohercerError:
+                    pass
         return p, chosen_preset
 
     if chosen_preset is None:
-        raise CohercerError("Specify --preset <auto|27b|9b> or --model <path-to-gguf>")
+        raise CohercerError("Specify --preset <auto|27b|9b|inkling> or --model <path-to-gguf>")
 
     found = _find_preset_gguf(chosen_preset, dirs)
     if found is not None:
@@ -398,21 +532,24 @@ def read_proc_meminfo(path: str | Path = "/proc/meminfo") -> dict[str, int]:
     return out
 
 
-def find_amdgpu_drm_device() -> Path | None:
-    """Find the DRM card device sysfs directory exposing amdgpu mem_info_gtt_total."""
-    drm_root = Path("/sys/class/drm")
-    if not drm_root.is_dir():
+def find_amdgpu_drm_device(drm_root: str | Path = "/sys/class/drm") -> Path | None:
+    """Find the amdgpu DRM card device sysfs directory (largest GTT pool if several)."""
+    root = Path(drm_root)
+    if not root.is_dir():
         return None
-    # Prefer card1 if present, else scan sorted card* entries.
-    candidates = [drm_root / "card1" / "device"]
-    for card in sorted(drm_root.glob("card[0-9]*")):
+    best: Path | None = None
+    best_total = -1
+    for card in sorted(root.glob("card[0-9]*")):
         dev = card / "device"
-        if dev not in candidates:
-            candidates.append(dev)
-    for dev in candidates:
-        if (dev / "mem_info_gtt_total").is_file():
-            return dev
-    return None
+        if not (dev / "mem_info_gtt_total").is_file():
+            continue
+        vendor = _read_text(dev / "vendor")
+        if vendor is not None and vendor.lower() != "0x1002":
+            continue
+        total = _read_int(dev / "mem_info_gtt_total") or 0
+        if total > best_total:
+            best, best_total = dev, total
+    return best
 
 
 def read_gpu_memory_info(drm_device: Path | None = None) -> dict[str, int | None]:
@@ -485,7 +622,7 @@ def _skip_gguf_str(fh: Any) -> None:
     fh.seek(length, os.SEEK_CUR)
 
 
-def _read_or_skip_gguf_val(fh: Any, vtype: int, keep: bool) -> Any:
+def _read_or_skip_gguf_val(fh: Any, vtype: int, keep: bool, max_items: int = 64) -> Any:
     if vtype in _GGUF_SCALAR_SIZES:
         size = _GGUF_SCALAR_SIZES[vtype]
         if not keep:
@@ -501,10 +638,10 @@ def _read_or_skip_gguf_val(fh: Any, vtype: int, keep: bool) -> Any:
         elem_type, count = struct.unpack("<IQ", _read_exact(fh, 12))
         if count > 128 * 1024 * 1024:
             raise GgufMetadataError(f"Implausible GGUF array length: {count}")
-        if elem_type in _GGUF_SCALAR_SIZES and (not keep or count > 64):
+        if elem_type in _GGUF_SCALAR_SIZES and (not keep or count > max_items):
             fh.seek(count * _GGUF_SCALAR_SIZES[elem_type], os.SEEK_CUR)
             return None
-        if not keep or count > 64:
+        if not keep or count > max_items:
             for _ in range(count):
                 _read_or_skip_gguf_val(fh, elem_type, False)
             return None
@@ -512,8 +649,12 @@ def _read_or_skip_gguf_val(fh: Any, vtype: int, keep: bool) -> Any:
     raise GgufMetadataError(f"Unsupported GGUF metadata value type: {vtype}")
 
 
-def parse_gguf_metadata(path: str | Path) -> dict[str, Any]:
-    """Read GGUF v2/v3 header metadata without loading tensor weights or large tokenizer arrays."""
+def parse_gguf_metadata(path: str | Path, with_tensors: bool = False) -> dict[str, Any]:
+    """Read GGUF v2/v3 header metadata without loading tensor weights or large tokenizer arrays.
+
+    With ``with_tensors=True`` the tensor info table is read too and returned as
+    ``tensors``: name, dims, ggml type id/name and byte size (weights are never read).
+    """
     p = Path(path)
     if not p.is_file():
         raise GgufMetadataError(f"GGUF file does not exist: {p}")
@@ -530,11 +671,14 @@ def parse_gguf_metadata(path: str | Path) -> dict[str, Any]:
             key = _read_gguf_str(fh)
             (vtype,) = struct.unpack("<I", _read_exact(fh, 4))
             keep = not key.startswith("tokenizer.")
-            val = _read_or_skip_gguf_val(fh, vtype, keep=keep)
+            max_items = 4096 if key.endswith(_GGUF_PER_LAYER_SUFFIXES) else 64
+            val = _read_or_skip_gguf_val(fh, vtype, keep=keep, max_items=max_items)
             if keep and val is not None:
                 metadata[key] = val
 
-    return {
+        tensors = _read_gguf_tensor_infos(fh, n_tensors, p) if with_tensors else None
+
+    result: dict[str, Any] = {
         "path": str(p),
         "file_size_bytes": p.stat().st_size,
         "version": version,
@@ -542,11 +686,78 @@ def parse_gguf_metadata(path: str | Path) -> dict[str, Any]:
         "n_kv": n_kv,
         "metadata": metadata,
     }
+    if tensors is not None:
+        result["tensors"] = tensors
+    return result
+
+
+def ggml_tensor_nbytes(type_id: int, dims: list[int]) -> int:
+    """Return the storage size of a ggml tensor (rows of ``dims[0]`` elements, block quantized)."""
+    layout = GGML_TYPE_LAYOUT.get(type_id)
+    if layout is None:
+        raise GgufMetadataError(f"Unknown ggml tensor type id {type_id}; cannot size tensor")
+    name, block, block_bytes = layout
+    row = dims[0] if dims else 1
+    if row % block != 0:
+        raise GgufMetadataError(f"Tensor row length {row} is not a multiple of {name} block size {block}")
+    return math.prod(dims[1:]) * (row // block) * block_bytes
+
+
+def _read_gguf_tensor_infos(fh: Any, n_tensors: int, path: Path) -> list[dict[str, Any]]:
+    if n_tensors > 1_000_000:
+        raise GgufMetadataError(f"{path}: implausible GGUF tensor count: {n_tensors}")
+    tensors: list[dict[str, Any]] = []
+    for _ in range(n_tensors):
+        name = _read_gguf_str(fh)
+        (n_dims,) = struct.unpack("<I", _read_exact(fh, 4))
+        if n_dims > 4:
+            raise GgufMetadataError(f"{path}: tensor {name!r} has implausible n_dims={n_dims}")
+        dims = list(struct.unpack(f"<{n_dims}Q", _read_exact(fh, 8 * n_dims)))
+        type_id, _offset = struct.unpack("<IQ", _read_exact(fh, 12))
+        nbytes = ggml_tensor_nbytes(type_id, dims)
+        tensors.append({
+            "name": name,
+            "dims": dims,
+            "type_id": type_id,
+            "type": GGML_TYPE_LAYOUT[type_id][0],
+            "nbytes": nbytes,
+        })
+    return tensors
+
+
+def read_gguf_model_tensors(path: str | Path) -> dict[str, Any]:
+    """Header-only metadata + tensor table, merging ``-0000N-of-0000M.gguf`` split files."""
+    p = Path(path)
+    match = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", p.name)
+    if match is None:
+        return parse_gguf_metadata(p, with_tensors=True)
+    total = int(match.group(2))
+    prefix = p.name[: match.start()]
+    merged: dict[str, Any] | None = None
+    for idx in range(1, total + 1):
+        part = parse_gguf_metadata(p.with_name(f"{prefix}-{idx:05d}-of-{total:05d}.gguf"), with_tensors=True)
+        if merged is None:
+            merged = part
+        else:
+            merged["tensors"].extend(part["tensors"])
+            merged["file_size_bytes"] += part["file_size_bytes"]
+    if merged is None:
+        raise GgufMetadataError(f"{p}: split GGUF declares zero parts")
+    merged["path"] = str(p)
+    return merged
 
 
 # ---------------------------------------------------------------------------
 # Context Budget Calculator
 # ---------------------------------------------------------------------------
+def _meta_scalar_int(meta: dict[str, Any], key: str, default: int) -> int:
+    """Integer metadata value; per-layer arrays collapse to their maximum."""
+    val = meta.get(key, default)
+    if isinstance(val, list):
+        return max((int(v) for v in val), default=default)
+    return int(val)
+
+
 def compute_ctx_budget(
     gguf_meta: dict[str, Any],
     ngl: int | None = None,
@@ -581,8 +792,8 @@ def compute_ctx_budget(
     context_length = int(meta.get(f"{arch}.context_length", 32768))
     block_count = int(meta.get(f"{arch}.block_count", 32))
     embedding_length = int(meta.get(f"{arch}.embedding_length", 4096))
-    head_count = int(meta.get(f"{arch}.attention.head_count", 32))
-    head_count_kv = int(meta.get(f"{arch}.attention.head_count_kv", head_count))
+    head_count = _meta_scalar_int(meta, f"{arch}.attention.head_count", 32)
+    head_count_kv = _meta_scalar_int(meta, f"{arch}.attention.head_count_kv", head_count)
     default_head_dim = (embedding_length // head_count) if head_count > 0 else 128
     key_length = int(meta.get(f"{arch}.attention.key_length", default_head_dim))
     value_length = int(meta.get(f"{arch}.attention.value_length", key_length))
@@ -810,6 +1021,489 @@ def check_serve_memory_preflight(
 
 
 # ---------------------------------------------------------------------------
+# MoE --n-cpu-moe Memory Preflight
+# ---------------------------------------------------------------------------
+def moe_expert_bytes_by_layer(tensors: list[dict[str, Any]]) -> dict[int, int]:
+    """Map block index to the bytes that ``--n-cpu-moe`` would keep on the CPU for it."""
+    out: dict[int, int] = {}
+    for tensor in tensors:
+        match = _MOE_EXPERT_TENSOR_RE.match(tensor["name"])
+        if match:
+            layer = int(match.group(1))
+            out[layer] = out.get(layer, 0) + int(tensor["nbytes"])
+    return out
+
+
+def probe_vulkan_nvfp4_scale(llama_server: str | Path | None) -> tuple[bool, str]:
+    """Return (capable, reason) from the source tree that holds ``llama_server``.
+
+    Looks only for the scale shader of the patched Vulkan backend; nothing is
+    loaded or executed. An unknown tree counts as a stock build.
+    """
+    if llama_server is None:
+        return False, "no llama-server found; assuming a stock Vulkan build"
+    for parent in Path(llama_server).expanduser().resolve().parents:
+        # The build directory mirrors ggml/src/ggml-vulkan, so look for the source file.
+        if (parent / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp").is_file():
+            if (parent / VULKAN_NVFP4_SCALE_MARKER).is_file():
+                return True, f"{parent} has {VULKAN_NVFP4_SCALE_MARKER.name} (source check, build not inspected)"
+            return False, f"{parent} lacks {VULKAN_NVFP4_SCALE_MARKER.name} (stock Vulkan build)"
+    return False, f"no llama.cpp source tree above {llama_server}; assuming a stock Vulkan build"
+
+
+def xdna_backend_active(backend_so: Path | None) -> bool:
+    """True when ``serve`` will register ggml-xdna: the plugin exists and is not disabled."""
+    return (
+        backend_so is not None
+        and backend_so.is_file()
+        and os.environ.get("GGML_XDNA_DISABLE", "").strip() != "1"
+    )
+
+
+def _i_gpu_start(n_slots: int, ngl: int | None) -> int:
+    """First cache slot on the GPU (llama.cpp: ``max(n_layer_all + 1 - ngl, 0)``)."""
+    if ngl is None or ngl < 0:
+        return 0
+    return max(n_slots + 1 - ngl, 0)
+
+
+def place_moe_tensors(
+    tensors: list[dict[str, Any]],
+    n_cpu_moe: int,
+    *,
+    n_slots: int,
+    ngl: int | None = None,
+    vulkan_nvfp4_scale: bool = False,
+    mmap: bool = False,
+    no_host: bool = False,
+    xdna_types: frozenset[str] | None = None,
+) -> dict[str, int]:
+    """Model buffer bytes per type (``vulkan0``, ``vulkan_host``, ``xdna_host``, ``cpu``).
+
+    Mirrors llama.cpp weight buffer selection on a single Vulkan iGPU: a CPU-list
+    tensor (input layer, non-offloaded layer, ``--n-cpu-moe`` expert) goes to the
+    first of XDNA_Host (RAM; only when ``xdna_types`` is given, for matmul weights
+    of those types), Vulkan_Host (pinned GTT) and CPU that can use it.
+    A stock Vulkan backend cannot use NVFP4 weights that carry a ``.scale``.
+    With mmap, llama.cpp replaces the Vulkan host buffer with the CPU buffer.
+    """
+    scaled = {t["name"][: -len(".scale")] for t in tensors if t["name"].endswith(".scale")}
+    unsupported: set[str] = set()
+    if not vulkan_nvfp4_scale:
+        for t in tensors:
+            stem, _, suffix = t["name"].rpartition(".")
+            if suffix == "weight" and stem in scaled and t.get("type") == "nvfp4":
+                unsupported.add(stem)
+
+    first_gpu = _i_gpu_start(n_slots, ngl)
+    out = {"vulkan0": 0, "vulkan_host": 0, "xdna_host": 0, "cpu": 0}
+    for t in tensors:
+        name = t["name"]
+        block = re.match(r"^blk\.(\d+)\.", name)
+        if block:
+            cpu_list = int(block.group(1)) < first_gpu
+            if _MOE_EXPERT_TENSOR_RE.match(name) and int(block.group(1)) < n_cpu_moe:
+                cpu_list = True
+        elif name.startswith("token_embd"):
+            cpu_list = True
+        else:
+            cpu_list = n_slots < first_gpu
+        if name.rpartition(".")[0] in unsupported:
+            dest = "cpu"
+        elif (
+            cpu_list and xdna_types and t.get("type") in xdna_types
+            and name.endswith(".weight") and not name.startswith("token_embd")
+        ):
+            dest = "xdna_host"
+        elif cpu_list:
+            dest = "cpu" if mmap or no_host else "vulkan_host"
+        else:
+            dest = "vulkan0"
+        out[dest] += int(t["nbytes"])
+    return out
+
+
+def compute_kv_cache_bytes(
+    meta: dict[str, Any],
+    ctx: int,
+    kv_type: str,
+    parallel: int = 1,
+    swa_full: bool = False,
+    ubatch: int = 512,
+    kv_unified: bool = False,
+    ngl: int | None = None,
+) -> dict[str, Any]:
+    """KV cache size: cells x streams x n_head_kv x (key_length + value_length) x bytes per element.
+
+    Cell counts follow llama.cpp: one shared stream when unified, else one stream
+    per sequence of ``ctx / parallel`` cells (both padded to 256). Sliding-window
+    layers hold ``pad(min(cells, window x sequences_per_stream + ubatch), 256)``.
+    ``inkling2_loop`` allocates one cache slot per layer *visit*, so its looped
+    core layers hold one KV cache per pass. Slots below the ``ngl`` boundary stay
+    in CPU RAM (``cpu_bytes``).
+    """
+    if kv_type not in KV_BPE:
+        raise CohercerError(f"Unsupported kv_type {kv_type!r}; expected one of {tuple(KV_BPE)}")
+    arch = str(meta.get("general.architecture", "llama"))
+    n_layers = int(meta.get(f"{arch}.block_count", 0) or 0)
+    if n_layers <= 0:
+        raise GgufMetadataError(f"GGUF metadata lacks a positive {arch}.block_count")
+
+    slots = list(range(n_layers))
+    if arch == "inkling2_loop":
+        start = int(meta.get(f"{arch}.loop.start", 0) or 0)
+        end = int(meta.get(f"{arch}.loop.end", 0) or 0)
+        passes = int(meta.get(f"{arch}.loop.count", 1) or 1)
+        if 0 <= start < end <= n_layers:
+            slots.extend(list(range(start, end)) * max(passes - 1, 0))
+
+    def _layer_value(key: str, layer: int, default: int) -> int:
+        val = meta.get(f"{arch}.{key}", default)
+        if isinstance(val, list):
+            if layer >= len(val):
+                raise GgufMetadataError(f"{arch}.{key} has {len(val)} entries, need layer {layer}")
+            return int(val[layer])
+        return int(val)
+
+    embd = int(meta.get(f"{arch}.embedding_length", 0) or 0)
+    sliding_window = meta.get(f"{arch}.attention.sliding_window", 0)
+    sliding_window = int(sliding_window) if isinstance(sliding_window, int) else 0
+    pattern = meta.get(f"{arch}.attention.sliding_window_pattern")
+
+    def _pad(value: int) -> int:
+        return (value + 255) // 256 * 256
+
+    n_seq = max(parallel, 1)
+    streams = 1 if kv_unified else n_seq
+    base_cells = _pad(ctx) if kv_unified else _pad(_pad(ctx) // n_seq)
+    swa_cells = base_cells
+    if not swa_full:
+        window_cells = sliding_window * (n_seq if kv_unified else 1) + ubatch
+        swa_cells = _pad(min(base_cells, window_cells))
+    first_gpu = _i_gpu_start(len(slots), ngl)
+
+    full_total = swa_total = cpu_total = 0.0
+    n_swa_slots = 0
+    for slot, layer in enumerate(slots):
+        heads = _layer_value("attention.head_count", layer, 0)
+        heads_kv = _layer_value("attention.head_count_kv", layer, heads)
+        head_dim = embd // heads if heads > 0 else 128
+        key_len = _layer_value("attention.key_length", layer, head_dim)
+        value_len = _layer_value("attention.value_length", layer, key_len)
+        cells = base_cells
+        # Without an explicit per-layer pattern, assume full-context KV (conservative).
+        is_swa = (
+            not swa_full
+            and sliding_window > 0
+            and isinstance(pattern, list)
+            and layer < len(pattern)
+            and bool(pattern[layer])
+        )
+        if is_swa:
+            n_swa_slots += 1
+            key_len = _layer_value("attention.key_length_swa", layer, key_len)
+            value_len = _layer_value("attention.value_length_swa", layer, value_len)
+            cells = swa_cells
+        size = cells * streams * heads_kv * (key_len + value_len) * KV_BPE[kv_type]
+        if is_swa:
+            swa_total += size
+        else:
+            full_total += size
+        if slot < first_gpu:
+            cpu_total += size
+
+    return {
+        "bytes": int(math.ceil(full_total + swa_total)),
+        "full_bytes": int(math.ceil(full_total)),
+        "swa_bytes": int(math.ceil(swa_total)),
+        "cpu_bytes": int(math.ceil(cpu_total)),
+        "slots": len(slots),
+        "full_slots": len(slots) - n_swa_slots,
+        "swa_slots": n_swa_slots,
+        "full_tokens": base_cells * streams,
+        "swa_tokens": swa_cells * streams if n_swa_slots else 0,
+    }
+
+
+def compute_moe_preflight(
+    gguf: dict[str, Any],
+    ctx: int,
+    kv_type: str,
+    gtt_free_bytes: int | None,
+    mem_available_bytes: int | None,
+    explicit_n: int | None = None,
+    parallel: int = 1,
+    swa_full: bool = False,
+    *,
+    ngl: int | None = None,
+    ubatch: int = 512,
+    kv_unified: bool = False,
+    vulkan_nvfp4_scale: bool = False,
+    mmap: bool = False,
+    no_host: bool = False,
+    xdna: bool = False,
+) -> dict[str, Any]:
+    """Estimate GTT/RAM needs for every ``--n-cpu-moe`` N and pick the smallest that fits.
+
+    Pure function of a header-only GGUF dict (``read_gguf_model_tensors``) and the
+    free memory figures. A ``None`` figure is treated as unlimited and reported.
+    GTT (Vulkan0 + Vulkan_Host) and anonymous RAM share the same physical memory,
+    so their sum must also fit MemAvailable. mmap'd weights are page cache and
+    only produce a warning. Returns ``{"applicable": False}`` without experts.
+    """
+    tensors = gguf.get("tensors") or []
+    experts = moe_expert_bytes_by_layer(tensors)
+    if not experts:
+        return {"applicable": False}
+
+    meta = gguf["metadata"]
+    kv = compute_kv_cache_bytes(
+        meta, ctx, kv_type, parallel=parallel, swa_full=swa_full,
+        ubatch=ubatch, kv_unified=kv_unified, ngl=ngl,
+    )
+    arch = str(meta.get("general.architecture", "llama"))
+    block_count = int(meta[f"{arch}.block_count"])
+    weights = sum(int(t["nbytes"]) for t in tensors)
+
+    xdna_types = XDNA_WEIGHT_TYPES if xdna else None
+
+    def _row(n: int) -> dict[str, Any]:
+        placed = place_moe_tensors(
+            tensors, n, n_slots=kv["slots"], ngl=ngl,
+            vulkan_nvfp4_scale=vulkan_nvfp4_scale, mmap=mmap, no_host=no_host, xdna_types=xdna_types,
+        )
+        gtt = (placed["vulkan0"] + placed["vulkan_host"] + kv["bytes"] - kv["cpu_bytes"]
+               + MOE_COMPUTE_MARGIN_BYTES)
+        file_backed = placed["cpu"] if mmap else 0
+        ram = (placed["cpu"] - file_backed + placed["xdna_host"] + kv["cpu_bytes"]
+               + MOE_RAM_MARGIN_BYTES)
+        gtt_short = 0 if gtt_free_bytes is None else max(gtt - gtt_free_bytes, 0)
+        ram_short = shared_short = 0
+        if mem_available_bytes is not None:
+            ram_short = max(ram - mem_available_bytes, 0)
+            shared_short = max(gtt + ram - mem_available_bytes, 0)
+        return {
+            "n_cpu_moe": n,
+            "expert_override_bytes": sum(size for layer, size in experts.items() if layer < n),
+            "vulkan0_bytes": placed["vulkan0"],
+            "vulkan_host_bytes": placed["vulkan_host"],
+            "xdna_host_bytes": placed["xdna_host"],
+            "cpu_bytes": placed["cpu"],
+            "file_backed_bytes": file_backed,
+            "gtt_need_bytes": gtt,
+            "ram_need_bytes": ram,
+            "gtt_short_bytes": gtt_short,
+            "ram_short_bytes": ram_short,
+            "shared_short_bytes": shared_short,
+            "fits": gtt_short == 0 and shared_short == 0,
+        }
+
+    rows = [_row(n) for n in range(block_count + 1)]
+    selected = next((r["n_cpu_moe"] for r in rows if r["fits"]), None)
+    # Used only when nothing fits and the user forces a launch: smallest worst-case shortfall.
+    best_effort = min(rows, key=lambda r: (max(r["gtt_short_bytes"], r["shared_short_bytes"]), r["n_cpu_moe"]))
+
+    notes: list[str] = []
+    stock_cpu = 0
+    if not vulkan_nvfp4_scale:
+        capable = place_moe_tensors(
+            tensors, 0, n_slots=kv["slots"], ngl=ngl, vulkan_nvfp4_scale=True, mmap=mmap, no_host=no_host,
+            xdna_types=xdna_types,
+        )
+        stock_cpu = rows[0]["cpu_bytes"] - capable["cpu"]
+    if stock_cpu:
+        notes.append(
+            f"Stock Vulkan cannot run NVFP4 weights with .scale: {_fmt_gib(stock_cpu)} stays in the CPU "
+            "buffer at every N, whatever --ngl says."
+        )
+    if len(rows) > 1 and len({r["gtt_need_bytes"] for r in rows}) == 1:
+        notes.append(
+            "--n-cpu-moe frees no memory here: it only moves experts between Vulkan0 and Vulkan_Host "
+            "(both GTT) or leaves CPU tensors where they are. Pass --no-host to llama-server to move them to RAM."
+        )
+
+    if rows[-1]["xdna_host_bytes"] > rows[0]["xdna_host_bytes"]:
+        notes.append(
+            "ggml-xdna is loaded: a higher --n-cpu-moe moves supported experts to XDNA_Host (RAM). "
+            "That lowers GTT need, not the GTT+RAM total."
+        )
+
+    warnings: list[str] = []
+    if gtt_free_bytes is None:
+        warnings.append("amdgpu GTT usage unreadable; the Vulkan0 limit was not checked.")
+    if mem_available_bytes is None:
+        warnings.append("MemAvailable unreadable; the RAM limit was not checked.")
+
+    explicit: dict[str, Any] | None = None
+    if explicit_n is not None:
+        eff = block_count if explicit_n == CPU_MOE_ALL else min(explicit_n, block_count)
+        explicit = dict(rows[eff])
+        if not explicit["fits"]:
+            warnings.append(
+                f"User CPU-MoE setting (effective N={eff}) does not fit: "
+                f"GTT short {_fmt_gib(explicit['gtt_short_bytes'])}, "
+                f"shared RAM short {_fmt_gib(explicit['shared_short_bytes'])}. Keeping the user value."
+            )
+
+    chosen = explicit if explicit is not None else (rows[selected] if selected is not None else None)
+    shown = chosen if chosen is not None else best_effort
+    if shown["file_backed_bytes"] and mem_available_bytes is not None:
+        cache_room = max(mem_available_bytes - shown["gtt_need_bytes"] - shown["ram_need_bytes"], 0)
+        if shown["file_backed_bytes"] > cache_room:
+            warnings.append(
+                f"mmap: {_fmt_gib(shown['file_backed_bytes'])} of weights are page cache but only "
+                f"{_fmt_gib(cache_room)} is left for them; expect slow disk re-reads."
+            )
+
+    return {
+        "schema": "cohercer/moe-preflight/v2",
+        "applicable": True,
+        "model_path": str(gguf.get("path", "<model.gguf>")),
+        "model_name": str(meta.get("general.name", "")),
+        "architecture": arch,
+        "ctx": ctx,
+        "kv_type": kv_type,
+        "block_count": block_count,
+        "expert_layers": len(experts),
+        "weights_bytes": weights,
+        "expert_bytes": sum(experts.values()),
+        "kv": kv,
+        "ngl": ngl,
+        "parallel": parallel,
+        "vulkan_nvfp4_scale": vulkan_nvfp4_scale,
+        "mmap": mmap,
+        "no_host": no_host,
+        "xdna": xdna,
+        "notes": notes,
+        "compute_margin_bytes": MOE_COMPUTE_MARGIN_BYTES,
+        "ram_margin_bytes": MOE_RAM_MARGIN_BYTES,
+        "gtt_free_bytes": gtt_free_bytes,
+        "mem_available_bytes": mem_available_bytes,
+        "rows": rows,
+        "selected_n": selected,
+        "best_effort_n": best_effort["n_cpu_moe"],
+        "explicit_n": explicit_n,
+        "explicit": explicit,
+        "fits": chosen is not None and chosen["fits"],
+        "warnings": warnings,
+    }
+
+
+def format_moe_preflight(report: dict[str, Any]) -> str:
+    """Render a compact estimate table for a ``compute_moe_preflight`` report."""
+    kv = report["kv"]
+    swa = f", {kv['swa_slots']} sliding-window @ {kv['swa_tokens']} tok" if kv["swa_slots"] else ""
+    lines = [
+        f"MoE preflight: {report['model_name'] or Path(report['model_path']).name} "
+        f"({report['architecture']}) ctx={report['ctx']} kv={report['kv_type']}",
+        f"  weights {_fmt_gib(report['weights_bytes'])} (experts {_fmt_gib(report['expert_bytes'])} "
+        f"in {report['expert_layers']} layers) | KV {_fmt_mib(kv['bytes'])} "
+        f"({kv['slots']} cache slots: {kv['full_slots']} full{swa})",
+        f"  build: Vulkan NVFP4+scale {'yes' if report['vulkan_nvfp4_scale'] else 'no (stock)'} | "
+        f"ngl={'all' if report['ngl'] is None else report['ngl']} parallel={report['parallel']} "
+        f"load={'mmap' if report['mmap'] else 'anonymous'}{' no-host' if report['no_host'] else ''} "
+        f"ggml-xdna={'yes' if report['xdna'] else 'no'}",
+        f"  margins: GTT +{_fmt_gib(report['compute_margin_bytes'])}, RAM +{_fmt_gib(report['ram_margin_bytes'])}"
+        f" | free: GTT {_fmt_gib(report['gtt_free_bytes'])}, MemAvailable {_fmt_gib(report['mem_available_bytes'])}",
+        "  Vulkan0/Vk_Host/XDNA_Host/CPU = model buffers; GTT need and RAM need add KV and margins "
+        "and share physical memory.",
+        f"  {'N':>3}  {'Vulkan0':>10}  {'Vk_Host':>10}  {'XDNA_Host':>10}  {'CPU':>10}  "
+        f"{'GTT need':>10}  {'RAM need':>10}  fit",
+    ]
+    for row in report["rows"]:
+        if row["fits"]:
+            verdict = "yes"
+        else:
+            keys = (("GTT", "gtt_short_bytes"), ("RAM", "ram_short_bytes"), ("GTT+RAM", "shared_short_bytes"))
+            verdict = "no (" + ", ".join(name for name, key in keys if row[key]) + " short)"
+        cells = (row[key] for key in (
+            "vulkan0_bytes", "vulkan_host_bytes", "xdna_host_bytes", "cpu_bytes",
+            "gtt_need_bytes", "ram_need_bytes"))
+        lines.append(f"  {row['n_cpu_moe']:>3}  " + "  ".join(f"{_fmt_gib(v):>10}" for v in cells) + f"  {verdict}")
+    if report["explicit_n"] is not None:
+        shown = "all layers" if report["explicit_n"] == CPU_MOE_ALL else f"N={report['explicit_n']}"
+        lines.append(f"  User override: {shown} ({'fits' if report['fits'] else 'DOES NOT FIT'})")
+    elif report["selected_n"] is not None:
+        lines.append(f"  Selected: --n-cpu-moe {report['selected_n']} (smallest N that fits)")
+    else:
+        best = report["rows"][report["best_effort_n"]]
+        lines.append(
+            f"  NO N FITS the estimate. Closest is N={best['n_cpu_moe']}: GTT short "
+            f"{_fmt_gib(best['gtt_short_bytes'])}, shared RAM short {_fmt_gib(best['shared_short_bytes'])}. "
+            "Free memory or lower --ctx (serve warns and launches unless --strict-preflight)."
+        )
+    lines.extend(f"  NOTE: {msg}" for msg in report["notes"])
+    lines.extend(f"  WARNING: {msg}" for msg in report["warnings"])
+    return "\n".join(lines)
+
+
+def parse_user_cpu_moe(extra_args: list[str] | None, env: dict[str, str] | None = None) -> int | None:
+    """Return the CPU-MoE setting the user passes to llama-server, if any.
+
+    ``CPU_MOE_ALL`` for ``--cpu-moe``; otherwise the largest ``--n-cpu-moe`` value
+    (llama.cpp accumulates the overrides). ``env`` supplies the LLAMA_ARG_* forms.
+    """
+    values: list[int] = []
+
+    def _count(raw: str) -> int:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = -1
+        if value < 0:
+            raise CohercerError(f"--n-cpu-moe needs a non-negative integer, got {raw!r}")
+        return value
+
+    tokens = list(extra_args or [])
+    for idx, token in enumerate(tokens):
+        flag, eq, inline = token.partition("=")
+        if flag.startswith("--"):
+            flag = flag.replace("_", "-")
+        if flag in ("-cmoe", "--cpu-moe"):
+            values.append(CPU_MOE_ALL)
+        elif flag in ("-ncmoe", "--n-cpu-moe"):
+            values.append(_count(inline if eq else (tokens[idx + 1] if idx + 1 < len(tokens) else "")))
+    if env:
+        if env.get("LLAMA_ARG_CPU_MOE", "").strip().lower() in ("1", "true", "on", "enabled"):
+            values.append(CPU_MOE_ALL)
+        if env.get("LLAMA_ARG_N_CPU_MOE", "").strip():
+            values.append(_count(env["LLAMA_ARG_N_CPU_MOE"].strip()))
+    if CPU_MOE_ALL in values:
+        return CPU_MOE_ALL
+    return max(values) if values else None
+
+
+def run_moe_preflight(
+    model_path: str | Path,
+    ctx: int,
+    kv_type: str,
+    explicit_n: int | None = None,
+    parallel: int = 1,
+    swa_full: bool = False,
+    **placement: Any,
+) -> dict[str, Any]:
+    """Read the GGUF header plus live GTT/MemAvailable and run ``compute_moe_preflight``.
+
+    ``placement`` passes the keyword-only build and offload settings through.
+    """
+    gguf = read_gguf_model_tensors(model_path)
+    gpu = read_gpu_memory_info()
+    total, used = gpu.get("gtt_total_bytes"), gpu.get("gtt_used_bytes")
+    gtt_free = max(total - used, 0) if total is not None and used is not None else None
+    return compute_moe_preflight(
+        gguf,
+        ctx=ctx,
+        kv_type=kv_type,
+        gtt_free_bytes=gtt_free,
+        mem_available_bytes=read_proc_meminfo().get("MemAvailable"),
+        explicit_n=explicit_n,
+        parallel=parallel,
+        swa_full=swa_full,
+        **placement,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Command / Payload Builders (cleanly unit-testable)
 # ---------------------------------------------------------------------------
 def build_serve_command(
@@ -832,6 +1526,7 @@ def build_serve_command(
     webui: bool = True,
     log_level: str | int | None = None,
     extra_args: list[str] | None = None,
+    n_cpu_moe: int | None = None,
 ) -> dict[str, Any]:
     """Build exact llama-server argv and GGML_XDNA_* environment for hybrid Vulkan0+XDNA0 serving."""
     sdir = Path(state_dir)
@@ -858,6 +1553,9 @@ def build_serve_command(
     ]
     if alias:
         argv.extend(["--alias", alias])
+    # A user-supplied CPU-MoE flag in extra_args always wins over the computed value.
+    if n_cpu_moe is not None and parse_user_cpu_moe(extra_args) is None:
+        argv.extend(["--n-cpu-moe", str(int(n_cpu_moe))])
     if reasoning:
         argv.extend(["--reasoning", reasoning])
     if reasoning_format:
@@ -918,6 +1616,12 @@ def build_opencode_provider_config(
                 "tool_call": True,
                 "interleaved": {"field": "reasoning_content"},
                 "limit": {"context": int(ctx_9b), "output": int(output_limit)},
+                "modalities": {"input": ["text"], "output": ["text"]},
+            },
+            "inkling-2-mini": {
+                "name": "Inkling 2 Mini UD", "reasoning": True, "tool_call": True,
+                "interleaved": {"field": "reasoning_content"},
+                "limit": {"context": 32768, "output": int(output_limit)},
                 "modalities": {"input": ["text"], "output": ["text"]},
             },
         },
@@ -1052,6 +1756,10 @@ def build_chat_payload(
     }
     if no_think:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if "inkling" in model.lower():
+            # Numeric effort only reaches the template via kwargs; llama-server
+            # drops a non-string top-level "reasoning_effort".
+            payload["chat_template_kwargs"]["reasoning_effort"] = 0
     return payload
 
 
@@ -1348,6 +2056,8 @@ def cmd_ctx_budget(args: argparse.Namespace) -> int:
     m = budget["model"]
     off = budget["offload"]
     h = budget["host"]
+    if int(gguf_meta["metadata"].get(f"{m['architecture']}.expert_count", 0) or 0) > 0:
+        print("Note         : MoE model; this dense estimate ignores --n-cpu-moe, use './cohercer preflight'.")
     print(f"Model        : {m['name']} ({Path(m['path']).name})")
     print(
         f"Architecture : {m['architecture']} | file={_fmt_gib(m['file_size_bytes'])} | "
@@ -1543,6 +2253,162 @@ def _tail_file(path: Path, lines: int = 30) -> str:
         return ""
 
 
+def _user_cpu_moe_from_args(flag_value: int | None, extra_args: list[str]) -> int | None:
+    """Combine ``--n-cpu-moe``, passthrough llama-server flags, and LLAMA_ARG_* env."""
+    if flag_value is None:
+        return parse_user_cpu_moe(extra_args, env=dict(os.environ))
+    if flag_value < 0:
+        raise CohercerError(f"--n-cpu-moe needs a non-negative integer, got {flag_value}")
+    if parse_user_cpu_moe(extra_args) is not None:
+        raise CohercerError("Give --n-cpu-moe once: either the cohercer flag or the llama-server passthrough.")
+    return parse_user_cpu_moe(["--n-cpu-moe", str(flag_value)], env=dict(os.environ))
+
+
+def _last_flag_value(argv: list[str], flags: tuple[str, ...], default: str) -> str:
+    value = default
+    for idx, token in enumerate(argv[:-1]):
+        if token in flags:
+            value = argv[idx + 1]
+    return value
+
+
+def _resolve_serve_cpu_moe(
+    args: argparse.Namespace,
+    model_path: Path,
+    ngl: int,
+    ctx: int,
+    kv_type: str,
+    llama_server: Path | None = None,
+    backend_so: Path | None = None,
+) -> tuple[int | None, dict[str, Any] | None]:
+    """Return (``--n-cpu-moe`` value to add, MoE preflight report or None for non-MoE).
+
+    Passthrough ``-c``/``-ngl``/``-ctk``/``-ctv``/``-np``/``-ub``/``-kvu``/``-lm``/
+    ``--no-host``/``--swa-full`` change the estimate because llama-server honors
+    them over the cohercer defaults. The estimate only warns; it refuses a launch
+    only with ``--strict-preflight`` (and not ``--force``).
+    """
+    user_n = _user_cpu_moe_from_args(args.n_cpu_moe, args.extra_arg)
+    extra = list(args.extra_arg)
+    try:
+        eff_ctx = int(_last_flag_value(extra, ("-c", "--ctx-size"), str(ctx)))
+        parallel = int(_last_flag_value(extra, ("-np", "--parallel"), str(args.parallel)))
+        eff_ngl = int(_last_flag_value(extra, ("-ngl", "--gpu-layers", "--n-gpu-layers"), str(ngl)))
+        ubatch = int(_last_flag_value(extra, ("-ub", "--ubatch-size"), str(args.ubatch)))
+    except ValueError as exc:
+        raise CohercerError(f"Invalid integer in llama-server passthrough arguments: {exc}") from exc
+    # llama-server: automatic slot count means 4 slots sharing one KV stream.
+    kv_unified = parallel < 0
+    if parallel < 0:
+        parallel = 4
+    unified_flags = [t for t in extra if t in ("-kvu", "--kv-unified", "-no-kvu", "--no-kv-unified")]
+    if unified_flags:
+        kv_unified = unified_flags[-1] in ("-kvu", "--kv-unified")
+    load_mode = _last_flag_value(extra, ("-lm", "--load-mode"), os.environ.get("LLAMA_ARG_LOAD_MODE", "auto"))
+    no_host = "--no-host" in extra or bool(os.environ.get("LLAMA_ARG_NO_HOST", "").strip())
+    if args.assume_vulkan_nvfp4_scale:
+        capable, reason = True, "--assume-vulkan-nvfp4-scale"
+    else:
+        capable, reason = probe_vulkan_nvfp4_scale(llama_server)
+    kv_types = (
+        _last_flag_value(extra, ("-ctk", "--cache-type-k"), kv_type),
+        _last_flag_value(extra, ("-ctv", "--cache-type-v"), kv_type),
+    )
+    # Size K and V with the wider of the two types. llama.cpp cache types missing
+    # from KV_BPE are all narrower than f16, so f16 is a safe upper bound.
+    eff_kv = max(kv_types, key=lambda name: KV_BPE.get(name, KV_BPE["f16"]))
+    if eff_kv not in KV_BPE:
+        print(f"warning: MoE preflight sizes KV type {eff_kv!r} as f16.", file=sys.stderr)
+        eff_kv = "f16"
+
+    report: dict[str, Any] | None = None
+    if model_path.is_file():
+        try:
+            report = run_moe_preflight(
+                model_path,
+                ctx=eff_ctx,
+                kv_type=eff_kv,
+                explicit_n=user_n,
+                parallel=parallel,
+                swa_full="--swa-full" in extra,
+                ngl=eff_ngl,
+                ubatch=ubatch,
+                kv_unified=kv_unified,
+                vulkan_nvfp4_scale=capable,
+                # AUTO resolves to no mmap on this iGPU, so only an explicit mode maps the file.
+                mmap=load_mode in ("mmap", "mmap+mlock"),
+                no_host=no_host,
+                xdna=xdna_backend_active(backend_so),
+            )
+        except GgufMetadataError as exc:
+            # Unreadable header: the dense preflight / llama-server will report it.
+            print(f"warning: MoE preflight skipped: {exc}", file=sys.stderr)
+    if report is None or not report["applicable"]:
+        return args.n_cpu_moe, None
+
+    report["vulkan_probe"] = reason
+    print(format_moe_preflight(report), file=sys.stderr)
+    print(f"  probe: {reason}", file=sys.stderr)
+
+    if not report["fits"]:
+        if args.strict_preflight and not args.force and not args.dry_run:
+            raise CohercerError(
+                "Preflight MoE memory check failed (--strict-preflight): the estimate does not fit live GTT "
+                "and MemAvailable (table above). Close heavy applications, lower --ctx, or drop --strict-preflight."
+            )
+        print(
+            "warning: the MoE estimate does not fit; launching may still work but can swap or OOM"
+            + (" (a real --strict-preflight serve would refuse)." if args.strict_preflight and not args.force else "."),
+            file=sys.stderr,
+        )
+    if user_n is not None:
+        return args.n_cpu_moe, report
+    chosen = report["selected_n"] if report["selected_n"] is not None else report["best_effort_n"]
+    return chosen or None, report
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    """Header-only MoE estimate; exit 0 if it fits (or not MoE), 2 if it does not."""
+    model_path, preset = resolve_model_and_preset(
+        model_arg=args.model,
+        preset_arg=args.preset,
+        models_dirs=discover_models_dirs(),
+    )
+    ctx = args.ctx if args.ctx is not None else (int(preset["ctx"]) if preset else 16384)
+    kv_type = args.kv_type if args.kv_type is not None else (str(preset["kv_type"]) if preset else "q8_0")
+    if args.assume_vulkan_nvfp4_scale:
+        capable, reason = True, "--assume-vulkan-nvfp4-scale"
+    else:
+        # Probe exactly the tree the user names, even if it has no llama-server built.
+        server = (
+            Path(args.llama_dir).expanduser() / "llama-server"
+            if args.llama_dir
+            else select_serve_toolchain(preset, get_repo_root())[0]
+        )
+        capable, reason = probe_vulkan_nvfp4_scale(server)
+    report = run_moe_preflight(
+        model_path,
+        ctx=ctx,
+        kv_type=kv_type,
+        explicit_n=_user_cpu_moe_from_args(args.n_cpu_moe, []),
+        parallel=args.parallel,
+        ngl=args.ngl if args.ngl is not None else (int(preset["ngl"]) if preset else None),
+        vulkan_nvfp4_scale=capable,
+        no_host=args.no_host,
+        xdna=not args.no_xdna and xdna_backend_active(select_serve_toolchain(preset, get_repo_root())[1]),
+    )
+    if report["applicable"]:
+        report["vulkan_probe"] = reason
+    if args.json:
+        print(json.dumps(report, indent=2))
+    elif report["applicable"]:
+        print(format_moe_preflight(report))
+        print(f"  probe: {reason}")
+    else:
+        print(f"{model_path.name}: no MoE expert tensors; --n-cpu-moe does not apply (see ctx-budget).")
+    return 0 if not report["applicable"] or report["fits"] else 2
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     repo_root = get_repo_root()
     state_dir = get_state_dir()
@@ -1575,7 +2441,22 @@ def cmd_serve(args: argparse.Namespace) -> int:
     profile = args.profile if args.profile is not None else (str(preset["profile"]) if preset else "auto")
     alias = args.alias if args.alias is not None else (str(preset["alias"]) if preset else model_path.stem)
 
-    if not args.dry_run and not args.force:
+    llama_server, backend_so = select_serve_toolchain(preset, repo_root)
+    moe_mode = is_moe_model_mode(preset, model_path)
+    if moe_mode:
+        n_cpu_moe, moe_report = _resolve_serve_cpu_moe(
+            args, model_path, ngl=ngl, ctx=ctx, kv_type=kv_type, llama_server=llama_server, backend_so=backend_so
+        )
+    else:
+        # Non-MoE model modes (Qwen presets, dense GGUFs): skip the expert-aware
+        # preflight entirely and keep the dense serve memory check below. The user
+        # CPU-MoE flag is still validated and passed through to llama-server.
+        _user_cpu_moe_from_args(args.n_cpu_moe, args.extra_arg)
+        n_cpu_moe, moe_report = args.n_cpu_moe, None
+
+    # MoE modes use the expert-aware preflight above; the dense check below would
+    # count CPU-kept experts against GTT.
+    if not moe_mode and not args.dry_run and not args.force:
         check_serve_memory_preflight(
             model_path=model_path,
             ngl=ngl,
@@ -1583,11 +2464,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
             kv_type=kv_type,
         )
 
-    backend_so = discover_backend_so(repo_root=repo_root)
     if not backend_so.is_file() and not args.dry_run:
-        raise CohercerError(f"Backend plugin not found at {backend_so}; run ./cohercer install first.")
+        hint = "./cohercer install"
+        if backend_so.parent.name == "build-v3":
+            hint += " --llama-dir ~/llama.cpp-inkling --build-dir ggml-xdna/build-v3"
+        raise CohercerError(f"Backend plugin not found at {backend_so}; run {hint} first.")
 
-    llama_server = discover_llama_binary("llama-server", repo_root=repo_root)
     if llama_server is None:
         if args.dry_run:
             llama_server = Path("llama-server")
@@ -1613,6 +2495,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         parallel=args.parallel,
         webui=not args.no_webui,
         extra_args=args.extra_arg,
+        n_cpu_moe=n_cpu_moe,
     )
 
     if args.dry_run:
@@ -1633,6 +2516,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "env": plan["env"],
             "argv": plan["argv"],
         }
+        if moe_report is not None:
+            summary["moe_preflight"] = moe_report
         if args.json:
             print(json.dumps(summary, indent=2))
         else:
@@ -2061,7 +2946,7 @@ def cmd_harness_opencode(args: argparse.Namespace) -> int:
     )
     print(f"Updated OpenCode config: {written}")
     print(f"  Endpoint : {provider_cfg['options']['baseURL']}")
-    print(f"  Models   : cohercer/qwen3.8-27b (ctx={args.ctx}), cohercer/qwen3.5-9b (ctx={args.ctx_9b})")
+    print(f"  Models   : cohercer/qwen3.8-27b (ctx={args.ctx}), cohercer/qwen3.5-9b (ctx={args.ctx_9b}), cohercer/inkling-2-mini")
 
     if not args.no_reload:
         opencode_bin = _discover_opencode_binary()
@@ -2089,6 +2974,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cohercer",
         description="Portable CLI launcher for NPU_GPU_cohercer (AMD XDNA 2 NPU + Vulkan iGPU).",
+        epilog=MODEL_MODE_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {COHERCER_VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2113,8 +3000,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_ctx.set_defaults(func=cmd_ctx_budget)
 
-    p_srv = sub.add_parser("serve", help="Launch unmodified llama-server with Vulkan0 + XDNA0 Mode 2a NPU offload.")
-    p_srv.add_argument("--preset", choices=("auto", *PRESETS), help="Built-in model preset (auto, 27b, 9b; default: auto when --model is omitted).")
+    p_pre = sub.add_parser("preflight", help="Header-only MoE memory estimate and --n-cpu-moe selection (launches nothing).")
+    p_pre.add_argument("--model", help="GGUF file path or preset alias (e.g. inkling).")
+    p_pre.add_argument("--preset", choices=tuple(PRESETS), help="Built-in model preset (when --model is omitted).")
+    p_pre.add_argument("--ctx", type=int, help="Context size (default: preset ctx, else 16384).")
+    p_pre.add_argument("--kv-type", choices=("q8_0", "f16", "q4_0"), help="KV cache data type (default: preset, else q8_0).")
+    p_pre.add_argument("--parallel", type=int, default=1, help="Number of decoding slots (default: 1).")
+    p_pre.add_argument("--n-cpu-moe", type=int, default=None, help="Check this N instead of selecting one.")
+    p_pre.add_argument("--ngl", type=int, help="GPU offload layers (default: preset, else all).")
+    p_pre.add_argument("--no-host", action="store_true", help="Model llama-server --no-host (no Vulkan_Host buffer).")
+    p_pre.add_argument("--llama-dir", help="llama.cpp tree to probe for Vulkan NVFP4+scale support.")
+    p_pre.add_argument(
+        "--no-xdna", action="store_true",
+        help="Model a run without ggml-xdna (llama-bench or plain llama-server); default models './cohercer serve'.",
+    )
+    p_pre.add_argument(
+        "--assume-vulkan-nvfp4-scale", action="store_true",
+        help="Place NVFP4+scale weights as a patched Vulkan build would (skips the source probe).",
+    )
+    p_pre.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_pre.set_defaults(func=cmd_preflight)
+
+    p_srv = sub.add_parser(
+        "serve",
+        help="Launch unmodified llama-server with Vulkan0 + XDNA0 Mode 2a NPU offload.",
+        epilog=MODEL_MODE_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_srv.add_argument("--preset", choices=("auto", *PRESETS), help="Built-in model preset (auto, 27b, 9b, inkling; default: auto when --model is omitted).")
     p_srv.add_argument("--model", help="Explicit path to GGUF model file.")
     p_srv.add_argument("--profile", help="GGML_XDNA_PROFILE override (default: preset profile or auto).")
     p_srv.add_argument("--ngl", type=int, help="GPU offload layers.")
@@ -2136,7 +3049,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--no-webui", action="store_true", help="Disable llama-server Web UI.")
     p_srv.add_argument("--daemon", action="store_true", help="Run in background and wait for /health readiness.")
     p_srv.add_argument("--startup-timeout", type=int, default=180, help="Daemon health wait timeout in seconds.")
+    p_srv.add_argument(
+        "--n-cpu-moe",
+        type=int,
+        default=None,
+        help="Keep MoE expert weights of the first N layers on CPU (default for MoE models: smallest N that fits).",
+    )
     p_srv.add_argument("--force", action="store_true", default=False, help="Override live MemAvailable and GTT OOM preflight checks.")
+    p_srv.add_argument(
+        "--strict-preflight", action="store_true",
+        help="MoE models: refuse to launch when the memory estimate does not fit (default: warn and launch).",
+    )
+    p_srv.add_argument(
+        "--assume-vulkan-nvfp4-scale", action="store_true",
+        help="MoE preflight: treat the llama.cpp build as able to run NVFP4+scale weights on Vulkan.",
+    )
     p_srv.add_argument("--dry-run", action="store_true", help="Print resolved env and command without launching.")
     p_srv.add_argument("--json", action="store_true", help="Emit JSON output (for --dry-run / --daemon).")
     p_srv.add_argument("--extra-arg", action="append", default=[], help="Extra flag passed to llama-server (repeatable).")
@@ -2152,7 +3079,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_oc.add_argument("--write", action="store_true", help="Merge into ~/.config/opencode/opencode.jsonc (or --config-path).")
     p_oc.add_argument(
         "--set-default",
-        choices=("qwen3.8-27b", "qwen3.5-9b", "cohercer/qwen3.8-27b", "cohercer/qwen3.5-9b"),
+        choices=(
+            "qwen3.8-27b", "qwen3.5-9b", "inkling-2-mini",
+            "cohercer/qwen3.8-27b", "cohercer/qwen3.5-9b", "cohercer/inkling-2-mini",
+        ),
         default=None,
         help="Optionally set default top-level OpenCode model when writing config.",
     )

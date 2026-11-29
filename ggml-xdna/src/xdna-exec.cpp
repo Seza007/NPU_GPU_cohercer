@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -24,6 +25,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -477,6 +479,50 @@ std::vector<T1Bundle> t1_scan_bundles(const XdnaConfig & cfg, const char * dtype
     return out;
 }
 
+// Cache key for one (config, dtype, N, K) bundle lookup. Shared by t1_index and the shape-gate
+// cache, so both are invalidated by the same config fields. Every field is written as "<len>:<bytes>",
+// so a path or profile name that contains any byte (including '|') cannot shift a field boundary
+// and make two different tuples produce the same key.
+void t1_index_key(std::string & key, const XdnaConfig & cfg, const char * dtype, int64_t N, int64_t K) {
+    auto put = [&key](std::string_view v) {
+        key.append(std::to_string(v.size())).append(1, ':').append(v.data(), v.size());
+    };
+    key.clear();
+    put(cfg.cache_dir);
+    put(cfg.t1.profile_dir);
+    put(cfg.t1.profile);
+    put(cfg.t1.fast_math ? std::string_view("1") : std::string_view("0"));
+    put(std::string_view(dtype));
+    put(std::to_string(N));
+    put(std::to_string(K));
+}
+
+// Negative bundle answers (no bundle for a key) are re-scanned once older than this, so bundles
+// installed while the process runs are picked up. GGML_XDNA_GATE_NEG_TTL_MS: 0 = never cache a
+// negative. Unset, unparsable, or out of range (strtoll overflow) -> 10 s. Values above 1 h are
+// capped at 1 h. Read once per engine.
+std::chrono::milliseconds t1_neg_ttl_from_env() {
+    constexpr long long DEFAULT_MS = 10000;
+    constexpr long long MAX_MS     = 60LL * 60 * 1000;
+    const char * env = std::getenv("GGML_XDNA_GATE_NEG_TTL_MS");
+    if (!env || !*env) {
+        return std::chrono::milliseconds(DEFAULT_MS);
+    }
+    char * end = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(env, &end, 10);
+    if (errno == ERANGE || end == env || *end != '\0' || v < 0) {
+        return std::chrono::milliseconds(DEFAULT_MS);
+    }
+    return std::chrono::milliseconds(std::min(v, MAX_MS));
+}
+
+// A cached negative answer taken at `at` is stale once it is at least `ttl` old (ttl 0: always).
+bool t1_neg_stale(std::chrono::steady_clock::time_point at, std::chrono::steady_clock::time_point now,
+                  std::chrono::milliseconds ttl) noexcept {
+    return now - at >= ttl;
+}
+
 // Cheapest tiling first: padded rows + per-run overhead, penalising a tile larger than M.
 int64_t t1_tiling_cost(int64_t M, int64_t m_tile) noexcept {
     const int64_t runs = (M + m_tile - 1) / m_tile;
@@ -853,6 +899,8 @@ struct XdnaExecEngine::Impl {
 
     // T1 bundle caches (guarded by mu). Directories are scanned once per (config, shape).
     std::unordered_map<std::string, std::vector<T1Bundle>> t1_index;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> t1_index_neg_at; // empty entries only
+    const std::chrono::milliseconds                        t1_neg_ttl = t1_neg_ttl_from_env();
     std::unordered_map<std::string, T1Insts>               t1_insts;
     std::unordered_set<std::string>                        t1_bad_xclbins;
     bool                                                   call_no_bundle = false; // last op: no T1 match
@@ -860,6 +908,58 @@ struct XdnaExecEngine::Impl {
     // hot path does no heap allocation for the index key or the bundle ranking.
     std::string                                            t1_key_scratch;
     std::vector<const T1Bundle *>                          t1_ranked_scratch;
+    // Graph-time shape gate: has_bundle per key. Own mutex, so a gate call never waits for an op
+    // that holds mu; the mutex is a leaf (nothing else is locked while it is held, and the
+    // filesystem scan runs with it released).
+    struct T1GateEntry {
+        bool                                  has;
+        std::chrono::steady_clock::time_point at; // scan time; only negatives expire
+    };
+    std::mutex                                             t1_gate_mu;
+    std::unordered_map<std::string, T1GateEntry>           t1_gate_cache;
+
+    // Lock order (the only nesting in this file involving these mutexes):
+    //   impl_->mu  ->  t1_gate_mu   (allowed: try_execute_t1 may read the gate while holding mu)
+    // t1_gate_mu is a leaf: nothing is locked while it is held. In particular t1_gate_has_bundle
+    // must never take mu, because execute_mul_mat_batch calls supports_mul_mat_shape (-> the gate)
+    // while holding mu. The filesystem scan runs with t1_gate_mu released.
+    //
+    // True when the gate has a positive (bundle found) for key. Used by try_execute_t1 to notice a
+    // bundle the gate found after the execute-path index recorded a fresh negative.
+    bool t1_gate_positive(const std::string & key) {
+        std::lock_guard<std::mutex> lk(t1_gate_mu);
+        const auto hit = t1_gate_cache.find(key);
+        return hit != t1_gate_cache.end() && hit->second.has;
+    }
+
+    // True when any T1 bundle is installed for (dtype, N, K). Positives are cached for the life of
+    // the engine; negatives expire after t1_neg_ttl and are re-scanned, so a bundle installed at
+    // runtime is accepted once the TTL passes. Throws on scan failure, and nothing is cached then.
+    bool t1_gate_has_bundle(const XdnaConfig & cfg, const char * dtype, int64_t N, int64_t K) {
+        using clock = std::chrono::steady_clock;
+        std::string key;
+        t1_index_key(key, cfg, dtype, N, K);
+        {
+            std::lock_guard<std::mutex> lk(t1_gate_mu);
+            const auto hit = t1_gate_cache.find(key);
+            if (hit != t1_gate_cache.end() &&
+                (hit->second.has || !t1_neg_stale(hit->second.at, clock::now(), t1_neg_ttl))) {
+                return hit->second.has;
+            }
+        }
+        const auto scanned_at = clock::now();
+        const bool has = !t1_scan_bundles(cfg, dtype, N, K).empty();
+        if (!has && t1_neg_ttl.count() == 0) {
+            return false; // negatives are never cached
+        }
+        std::lock_guard<std::mutex> lk(t1_gate_mu);
+        auto ins = t1_gate_cache.try_emplace(key, T1GateEntry{ has, scanned_at });
+        if (!ins.second && !(ins.first->second.has && !has)) {
+            // Keep a positive that a concurrent scan already stored; otherwise refresh the entry.
+            ins.first->second = T1GateEntry{ has, scanned_at };
+        }
+        return ins.first->second.has;
+    }
 
     XdnaDispatchStatus cpu_fallback(struct ggml_tensor * dst, ggml_backend_t hax_cpu_backend) noexcept {
         return recompute_single_node_on_cpu(dst, hax_cpu_backend)
@@ -1198,8 +1298,74 @@ XdnaExecEngine::XdnaExecEngine(XdnaDeviceContext * dev_ctx)
 
 XdnaExecEngine::~XdnaExecEngine() = default;
 
+namespace {
+
+bool is_npu_supported_weight_dtype(ggml_type wtype) noexcept {
+    if (wtype == GGML_TYPE_Q8_0 || wtype == GGML_TYPE_NVFP4) {
+        return false;
+    }
+#if GGML_BACKEND_API_VERSION >= 3
+    if (ggml_needs_scale(wtype)) {
+        return false;
+    }
+#endif
+    return xdna_dtype_supported_by_npu(wtype);
+}
+
+bool op_has_unsupported_scale_or_prec(const struct ggml_tensor * op) noexcept {
+    if (!op) {
+        return true;
+    }
+    if (op->op == GGML_OP_MUL_MAT) {
+        for (int i = 2; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != nullptr) {
+                return true;
+            }
+        }
+#if GGML_BACKEND_API_VERSION >= 3
+        if (ggml_prec_get_acc(op) == GGML_PREC_F32 ||
+            ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
+            return true;
+        }
+#else
+        if (static_cast<enum ggml_prec>(ggml_get_op_params_i32(op, 0)) == GGML_PREC_F32) {
+            return true;
+        }
+#endif
+    } else if (op->op == GGML_OP_MUL_MAT_ID) {
+        for (int i = 3; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != nullptr) {
+                return true;
+            }
+        }
+#if GGML_BACKEND_API_VERSION >= 3
+        if (ggml_prec_get_acc(op) == GGML_PREC_F32 ||
+            ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
+            return true;
+        }
+#else
+        if (static_cast<enum ggml_prec>(ggml_get_op_params_i32(op, 0)) == GGML_PREC_F32) {
+            return true;
+        }
+#endif
+    } else if (op->op == GGML_OP_FLASH_ATTN_EXT) {
+        for (int i = 4; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != nullptr) {
+                return true;
+            }
+        }
+        // v2 and v3 both keep the FA precision in op_params[3] behind this getter.
+        if (ggml_flash_attn_ext_get_prec(op) == GGML_PREC_F32) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 bool XdnaExecEngine::has_xclbin_for_dtype(ggml_type wtype) const noexcept {
-    if (!xdna_dtype_supported_by_npu(wtype)) {
+    if (!is_npu_supported_weight_dtype(wtype)) {
         return false;
     }
     try {
@@ -1222,7 +1388,12 @@ bool XdnaExecEngine::has_xclbin_for_dtype(ggml_type wtype) const noexcept {
     return false;
 }
 
-bool XdnaExecEngine::supports_mul_mat_shape(const struct ggml_tensor * op) const noexcept {
+bool XdnaExecEngine::supports_mul_mat_shape(
+    const struct ggml_tensor * op,
+    bool *                     no_npu_kernel) const noexcept {
+    if (no_npu_kernel) {
+        *no_npu_kernel = false;
+    }
     if (!op || !op->src[0] || !op->src[1]) {
         return false;
     }
@@ -1235,11 +1406,14 @@ bool XdnaExecEngine::supports_mul_mat_shape(const struct ggml_tensor * op) const
     if (op->op == GGML_OP_MUL_MAT_ID && !op->src[2]) {
         return false;
     }
+    if (op_has_unsupported_scale_or_prec(op)) {
+        return false;
+    }
 
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
 
-    if (!xdna_dtype_supported_by_npu(src0->type)) {
+    if (!is_npu_supported_weight_dtype(src0->type)) {
         return false;
     }
     if (ggml_is_transposed(src0)) {
@@ -1249,7 +1423,7 @@ bool XdnaExecEngine::supports_mul_mat_shape(const struct ggml_tensor * op) const
         src0->nb[1] != ggml_row_size(src0->type, src0->ne[0])) {
         return false;
     }
-    if (op->type != GGML_TYPE_F32) {
+    if (op->type != GGML_TYPE_F32 || op->nb[0] != sizeof(float)) {
         return false;
     }
     if (src1->type != GGML_TYPE_F32 &&
@@ -1285,6 +1459,47 @@ bool XdnaExecEngine::supports_mul_mat_shape(const struct ggml_tensor * op) const
         }
     }
 
+    // Which dispatch path could actually run this (dtype, N, K)? Everything below mirrors the
+    // execute_*_locked paths. M never disqualifies a shape: it is padded to an M tile.
+    auto reject_no_kernel = [no_npu_kernel]() noexcept {
+        if (no_npu_kernel) {
+            *no_npu_kernel = true;
+        }
+        return false;
+    };
+    const XdnaConfig & cfg = XdnaConfig::get();
+    if (op->op == GGML_OP_MUL_MAT_ID) {
+        // No T1 bundle path for MoE: only the opt-in T2 stream, and only without K chunking.
+        if (!cfg.t1.allow_t2 || K > static_cast<int64_t>(XDNA_APR_K_CHUNK)) {
+            return reject_no_kernel();
+        }
+        return true;
+    }
+    if (cfg.t1.allow_t2) {
+        return true; // T2 pads N to the macro tile and chunks K
+    }
+    // T1 static IRON bundles only. N must be a whole number of macro tiles (cols * n_core).
+    const char * dtype = t1_dtype_tag(src0->type);
+    if (!dtype) {
+        return reject_no_kernel();
+    }
+    const int64_t n_macro = static_cast<int64_t>(xdna_pad_n_for_dtype(1, src0->type)); // 8 columns
+    if (N % n_macro != 0 || K % static_cast<int64_t>(XDNA_K_STEP) != 0) {
+        // Outside the default profile geometry (build_model_profile.py: 8 columns, K % 256). A
+        // 4-column build halves the N macro tile and xgemm_bf16.py accepts K % 64, so such a
+        // shape counts only when its bundle is really installed.
+        if (N % (n_macro / 2) != 0) {
+            return reject_no_kernel();
+        }
+        try {
+            if (!impl_->t1_gate_has_bundle(cfg, dtype, N, K)) {
+                return reject_no_kernel();
+            }
+        } catch (...) {
+            return reject_no_kernel();
+        }
+    }
+
     return true;
 }
 
@@ -1299,8 +1514,8 @@ bool XdnaExecEngine::supports_flash_attn_shape(const struct ggml_tensor * op) co
     if (!q || !k || !v) {
         return false;
     }
-    if (op->src[4] != nullptr) {
-        // Attention sinks are handled on CPU
+    if (op_has_unsupported_scale_or_prec(op)) {
+        // Attention sinks / extra srcs / GGML_PREC_F32 are handled on CPU
         return false;
     }
 
@@ -1368,6 +1583,7 @@ bool XdnaExecEngine::Impl::try_execute_t1(
     const int64_t N = src0->ne[1];
     const int64_t M = src1->ne[1];
     if (dst->op != GGML_OP_MUL_MAT || ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
+        op_has_unsupported_scale_or_prec(dst) || !is_npu_supported_weight_dtype(src0->type) ||
         dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) ||
         (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_BF16) ||
         ggml_is_transposed(src0) || src0->nb[0] != ggml_type_size(src0->type) ||
@@ -1378,20 +1594,29 @@ bool XdnaExecEngine::Impl::try_execute_t1(
 
     // Key built in a reused buffer: no allocation once its capacity has grown.
     std::string & key = t1_key_scratch;
-    {
-        char nk[48];
-        std::snprintf(nk, sizeof(nk), "|%lld|%lld", (long long) N, (long long) K);
-        key.clear();
-        key.append(cfg.cache_dir).append(1, '|').append(cfg.t1.profile_dir).append(1, '|');
-        key.append(cfg.t1.profile).append(1, '|').append(1, cfg.t1.fast_math ? '1' : '0');
-        key.append(1, '|').append(dtype).append(nk);
-    }
+    t1_index_key(key, cfg, dtype, N, K);
+    const auto now = std::chrono::steady_clock::now();
     auto idx = t1_index.find(key);
     if (idx == t1_index.end()) {
         idx = t1_index.emplace(key, t1_scan_bundles(cfg, dtype, N, K)).first;
         if (idx->second.empty()) {
+            t1_index_neg_at[key] = now;
             XDNA_LOG(LogLevel::INFO, "T1: no bundle for %s n=%lld k=%lld (profile %s); CPU fallback",
                      dtype, (long long) N, (long long) K, cfg.t1.profile.c_str());
+        }
+    } else if (idx->second.empty() &&
+               (t1_neg_stale(t1_index_neg_at[key], now, t1_neg_ttl) || t1_gate_positive(key))) {
+        // Rescan when this negative is stale, or when the gate has already found a bundle for the
+        // key (the gate's negative can expire before this one, so a fresh index negative must not
+        // hide a bundle the gate accepted). Positive entries are never re-scanned here (a dead
+        // bundle goes via t1_bad_xclbins).
+        idx->second = t1_scan_bundles(cfg, dtype, N, K);
+        if (idx->second.empty()) {
+            t1_index_neg_at[key] = now;
+            XDNA_LOG(LogLevel::INFO, "T1: no bundle for %s n=%lld k=%lld (profile %s); CPU fallback",
+                     dtype, (long long) N, (long long) K, cfg.t1.profile.c_str());
+        } else {
+            t1_index_neg_at.erase(key);
         }
     }
     if (idx->second.empty()) {
@@ -1670,6 +1895,10 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_locked(
         // 1. R-9 Fault-Injection Hook (exercises exact TDR/fault recovery & CPU failover path)
         if (!skip_fault_inject_check && is_fault_injected()) {
             return handle_fault_recovery(dst, hax_cpu_backend, nullptr, active_xclbin_path, "GGML_XDNA_INJECT_FAULT");
+        }
+
+        if (op_has_unsupported_scale_or_prec(dst) || !is_npu_supported_weight_dtype(dst->src[0]->type)) {
+            return cpu_fallback(dst, hax_cpu_backend);
         }
 
         // 2. T1 precompiled IRON bundle (ACCEL mode, profile != off)
@@ -2645,7 +2874,10 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_id_locked(
 
         const int64_t K = src0->ne[0];
         // MoE has no T1 bundle path; its host-generated T2 streams are opt-in.
-        if (!XdnaConfig::get().t1.allow_t2 || K > static_cast<int64_t>(XDNA_APR_K_CHUNK)) {
+        if (!XdnaConfig::get().t1.allow_t2 ||
+            K > static_cast<int64_t>(XDNA_APR_K_CHUNK) ||
+            op_has_unsupported_scale_or_prec(dst) ||
+            !is_npu_supported_weight_dtype(src0->type)) {
             return recompute_single_node_on_cpu(dst, hax_cpu_backend)
                 ? XdnaDispatchStatus::OK_CPU_FALLBACK
                 : XdnaDispatchStatus::FAILED_UNRECOVERABLE;

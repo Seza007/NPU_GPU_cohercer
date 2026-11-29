@@ -5,6 +5,21 @@ Zero-fork ABI v2 dynamic backend (`libggml-xdna.so`) targeting AMD Ryzen AI 300 
 > [!TIP]
 > For end-to-end model serving, context sizing, and host diagnostics, use the top-level [`../cohercer`](../cohercer) CLI (`./cohercer doctor`, `./cohercer install`, `./cohercer ctx-budget`, `./cohercer serve`, `./cohercer chat`).
 
+## Cohercer CLI Presets & Dual ABI (`build` / `build-v3`)
+
+Supported model modes (`./cohercer serve --preset <mode>`), one line each:
+
+- `27b` — Qwen 3.8 27B dense: profile `qwen38-27b`, `~/llama.cpp` (API v2), `ggml-xdna/build/libggml-xdna.so`, dense serve memory check.
+- `9b` — Qwen 3.5 9B dense: profile `qwen35-9b`, `~/llama.cpp` (API v2), `ggml-xdna/build/libggml-xdna.so`, dense serve memory check.
+- `inkling` — Inkling 2 Mini MoE: profile `auto`, `~/llama.cpp-inkling` (API v3), `ggml-xdna/build-v3/libggml-xdna.so`, MoE `--n-cpu-moe` preflight.
+
+Memory checks are per mode: the Qwen modes run only the dense serve check (refuse without `--force`); the inkling mode runs only the MoE preflight. An unknown `--model` GGUF falls back to its header (`expert_count` > 0 means MoE).
+
+- **Inkling-2-Mini preset (`--preset inkling`)**: auto-selects `~/llama.cpp-inkling/build/bin` (API v3) and `ggml-xdna/build-v3/libggml-xdna.so`, finds `~/models/Inkling-2-Mini-*.gguf` and attaches `--mmproj` when `mmproj-Inkling-2-Mini-*.gguf` is present, defaults to `-ngl 99`, `--n-cpu-moe`, `-c 32768`, and alias `inkling-2-mini` (`LLAMA_CPP_DIR` and `GGML_BACKEND_PATH` still override).
+- **Preflight & Context Budget (`./cohercer ctx-budget`)**: reads GGUF tensor headers plus `inkling2_loop.*`, per-layer head arrays, `--n-cpu-moe`, and `-ot` overrides to size GTT/UMA accurately.
+- **MoE preflight (`./cohercer preflight`)**: header-only estimate of per-buffer-type bytes for each `--n-cpu-moe` N. A stock Vulkan build keeps NVFP4+`.scale` experts in the CPU buffer; the build is detected from its source tree (or `--assume-vulkan-nvfp4-scale`). It models `serve` with ggml-xdna loaded; pass `--no-xdna` for plain llama.cpp runs. `serve` warns and launches when the estimate does not fit; `--strict-preflight` refuses.
+- **OpenCode & Chat**: `./cohercer harness opencode --write` registers `cohercer/inkling-2-mini` alongside existing models (backing up `~/.config/opencode/opencode.jsonc` first); `./cohercer chat --no-think` sends `chat_template_kwargs: {"reasoning_effort": 0}` for Inkling.
+
 ## Build & Test
 
 ```bash
