@@ -3,6 +3,7 @@
 **/slots/
 *.slot
 slot-*.bin
+test_hax_routing_stats.json
 
 # Local indexes and user privacy data
 *.sqlite

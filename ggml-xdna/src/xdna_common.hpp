@@ -288,6 +288,89 @@ void xdna_scatter_expert_output_f32(
     int64_t                    N_real,
     int64_t                    N_padded) noexcept;
 
+// ggml_mul_mat_id() passes id -1 for an unused expert slot, and either id op may
+// receive any int32. The reference ggml-cpu (llama.cpp-inkling ggml-cpu.c:1801,
+// repack.cpp:4858) zeroes a -1 MUL_MAT_ID destination row and skips that slot;
+// stock llama.cpp has no such case and indexes its row table with the raw id
+// (out of bounds once -DNDEBUG removes the guarding assert()). Neither tree
+// bounds an ADD_ID id against its bias rows. Ids this backend hands to a CPU
+// must therefore be in range, and a MUL_MAT_ID row selected by an id outside
+// [0, n_expert) must be left zero.
+void xdna_zero_negative_id_rows(struct ggml_tensor * dst) noexcept;
+
+// Zeroes every dst row whose MUL_MAT_ID ids entry is >= n_expert. The NPU grouping
+// drops such an id, so without this its row would stay uninitialised.
+void xdna_zero_out_of_range_id_rows(struct ggml_tensor * dst) noexcept;
+
+// Presents a CPU fallback with a MUL_MAT_ID / ADD_ID node whose ids are all in
+// range, so a CPU that cannot represent them never indexes out of bounds. The
+// graph's own source tensors are never modified: a rewritten node is a shadow
+// copy backed by private storage.
+//
+//   * MUL_MAT_ID substitutes expert 0 for every id outside [0, n_expert). That
+//     result is only a placeholder, so the caller must zero every destination row
+//     those ids select right after the node's compute and before any later node
+//     consumes it.
+//   * ADD_ID copies src0 for an unused slot, so a plain expert substitution is
+//     wrong: the shadow appends one all-zero bias row and redirects every
+//     out-of-range id there, and the CPU then computes src0 + 0. No post-pass is
+//     needed. The bias keeps one row per expert (src1->ne[1] == n_expert), which
+//     is independent of ids->ne[0] (n_expert_used).
+//
+// An id >= n_expert in a MUL_MAT_ID, or >= the ADD_ID bias row count, is likewise
+// out of range and gets the same treatment (redirect plus, for MUL_MAT_ID, zero);
+// only a MUL_MAT_ID -1 keeps the reference CPU's zeroed-skip meaning.
+//
+// prepare() reads live ids and live bias, so it must only be called once every
+// earlier node of the graph has computed. A node that needs no rewrite allocates
+// nothing, so a run with no id consumer stays allocation-free.
+#if !defined(GGML_XDNA_CPU_ACCEPTS_NEG_IDS)
+class XdnaCpuIdPatcher {
+public:
+    XdnaCpuIdPatcher() = default;
+
+    // Decides and, when needed, builds the rewrite for one node. Returns false
+    // when the node needs a rewrite this class cannot express: the caller must
+    // then fail the compute instead of dispatching the node with raw ids.
+    bool prepare(struct ggml_tensor * node);
+
+    // False when the node needs no rewrite; dispatch the original node then.
+    bool any_patched() const noexcept { return patched_ != nullptr; }
+
+    // The tensor to dispatch: the original node, or its patched shadow.
+    struct ggml_tensor * node() const noexcept { return patched_ != nullptr ? &shadow_->node : plain_; }
+
+    // True when the node's out-of-range rows still have to be zeroed once its CPU
+    // compute has run (MUL_MAT_ID only; a patched ADD_ID is already exact).
+    bool needs_post_zero() const noexcept {
+        return patched_ != nullptr && patched_->op == GGML_OP_MUL_MAT_ID;
+    }
+
+    // Zeroes the rows the original ids select out of range. Only valid once the
+    // node's compute has run, and required before any later node reads them.
+    void zero_skipped_rows() const;
+
+private:
+    struct Shadow {
+        std::vector<int32_t>  values; // private ids storage (kept 4-byte aligned)
+        std::vector<float>    bias;   // ADD_ID src[1] copy plus one all-zero row
+        struct ggml_tensor    ids{};
+        struct ggml_tensor    bias_t{};
+        struct ggml_tensor    node{};
+    };
+
+    bool shadow_mul_mat_id(Shadow & sh, const struct ggml_tensor * node);
+    bool shadow_add_id(Shadow & sh, const struct ggml_tensor * node);
+
+    // unique_ptr keeps the Shadow (and the tensors pointing into it) address
+    // stable, and allocates only when a rewrite is actually needed.
+    std::unique_ptr<Shadow> shadow_;
+    struct ggml_tensor *    plain_   = nullptr;
+    // The original node while shadow_ is in use, nullptr when nothing was patched.
+    struct ggml_tensor *    patched_ = nullptr;
+};
+#endif // !GGML_XDNA_CPU_ACCEPTS_NEG_IDS
+
 // ============================================================================
 // Module 3: Instruction Sequencer & Static BD Checker (src/xdna-seq.cpp)
 // ============================================================================

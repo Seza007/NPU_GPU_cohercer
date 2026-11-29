@@ -14,7 +14,9 @@
 #include "xdna_common.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 
 #if defined(__AVX512F__) || defined(__AVX2__) || (defined(__AVX512BF16__) && defined(__AVX512VL__))
 #    include <immintrin.h>
@@ -588,5 +590,303 @@ void xdna_scatter_expert_output_f32(
         write_row_from_f32(srow, dst, dcol, N_real);
     }
 }
+
+// ============================================================================
+// Out-of-range (unused-slot) MUL_MAT_ID / ADD_ID ids
+// ============================================================================
+namespace {
+
+inline int32_t read_id_at(const struct ggml_tensor * ids, int64_t slot, int64_t token) noexcept {
+    const char * p = static_cast<const char *>(ids->data)
+                   + slot  * static_cast<int64_t>(ids->nb[0])
+                   + token * static_cast<int64_t>(ids->nb[1]);
+    int32_t id = 0;
+    std::memcpy(&id, p, sizeof(id));
+    return id;
+}
+
+// Zeroes the dst row that ids[slot, token] selects. Every skip case describes a
+// row the reference CPU either memsets or never writes, so the only safe content
+// is zero.
+void zero_row_of(struct ggml_tensor * dst, int64_t n_out, int64_t slot, int64_t token) noexcept {
+    char * row = static_cast<char *>(dst->data)
+               + slot  * static_cast<int64_t>(dst->nb[1])
+               + token * static_cast<int64_t>(dst->nb[2]);
+    if (dst->nb[0] == sizeof(float)) {
+        std::memset(row, 0, static_cast<size_t>(n_out) * sizeof(float));
+    } else {
+        for (int64_t j = 0; j < n_out; ++j) {
+            std::memset(row + static_cast<size_t>(j) * dst->nb[0], 0, sizeof(float));
+        }
+    }
+}
+
+// Zeroes every MUL_MAT_ID destination row whose id is skipped: negative (the
+// reference CPU's unused slot) and/or >= n_expert (dropped by the NPU grouping,
+// out of bounds for a CPU). Rows selected by an in-range id are left untouched.
+void zero_skipped_mul_mat_id_rows(struct ggml_tensor * dst, bool negative, bool above) noexcept {
+    if (dst == nullptr || dst->data == nullptr || dst->type != GGML_TYPE_F32) {
+        return;
+    }
+    const struct ggml_tensor * ids  = dst->src[2];
+    const struct ggml_tensor * src0 = dst->src[0];
+    if (ids == nullptr || ids->data == nullptr || ids->type != GGML_TYPE_I32 ||
+        src0 == nullptr || src0->ne[2] <= 0) {
+        return;
+    }
+    const int64_t n_expert = src0->ne[2];
+    // dst is [N, n_expert_used, n_tokens]; slot/token map 1:1 onto ids' axes.
+    const int64_t n_slots  = std::min(ids->ne[0], dst->ne[1]);
+    const int64_t n_tokens = std::min(ids->ne[1], dst->ne[2]);
+    const int64_t n_out    = dst->ne[0];
+    if (n_slots <= 0 || n_tokens <= 0 || n_out <= 0) {
+        return;
+    }
+    for (int64_t token = 0; token < n_tokens; ++token) {
+        for (int64_t slot = 0; slot < n_slots; ++slot) {
+            const int32_t id = read_id_at(ids, slot, token);
+            const bool skip = (negative && id < 0) ||
+                              (above && static_cast<int64_t>(id) >= n_expert);
+            if (skip) {
+                zero_row_of(dst, n_out, slot, token);
+            }
+        }
+    }
+}
+
+} // namespace
+
+void xdna_zero_negative_id_rows(struct ggml_tensor * dst) noexcept {
+    zero_skipped_mul_mat_id_rows(dst, true, false);
+}
+
+void xdna_zero_out_of_range_id_rows(struct ggml_tensor * dst) noexcept {
+    zero_skipped_mul_mat_id_rows(dst, false, true);
+}
+
+#if !defined(GGML_XDNA_CPU_ACCEPTS_NEG_IDS)
+namespace {
+
+// An id a CPU can use selects a real row: a MUL_MAT_ID expert or an ADD_ID bias
+// row. ggml_mul_mat_id passes -1 for an unused slot; anything else outside the
+// row count is a corrupt id that a CPU indexes out of bounds.
+inline bool id_in_range(int32_t id, int64_t n_rows) noexcept {
+    return id >= 0 && static_cast<int64_t>(id) < n_rows;
+}
+
+// True when an ids tensor can be scanned and bounded: present, I32, and with a
+// non-empty (slot, token) extent. Those are the only axes either CPU id op reads
+// (src2->nb[0]/nb[1] indexed by src0's i1/i2).
+inline bool ids_valid(const struct ggml_tensor * ids) noexcept {
+    return ids != nullptr && ids->data != nullptr && ids->type == GGML_TYPE_I32 &&
+           ids->ne[0] > 0 && ids->ne[1] > 0;
+}
+
+// Calls fn(id, flat_index) for every element of an ids tensor, in the order a
+// contiguous rewrite stores them. Ids may be strided, a view, or declare more
+// than two planes; the CPU only reads [ne0, ne1] but the rewrite must cover the
+// whole tensor so the shadow is always representable.
+template <typename Fn>
+inline void for_each_id(const struct ggml_tensor * ids, Fn && fn) noexcept {
+    size_t flat = 0;
+    for (int64_t i3 = 0; i3 < ids->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < ids->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+                    const size_t off = static_cast<size_t>(i0) * ids->nb[0] +
+                                       static_cast<size_t>(i1) * ids->nb[1] +
+                                       static_cast<size_t>(i2) * ids->nb[2] +
+                                       static_cast<size_t>(i3) * ids->nb[3];
+                    int32_t id = 0;
+                    std::memcpy(&id, static_cast<const char *>(ids->data) + off, sizeof(id));
+                    fn(id, flat++);
+                }
+            }
+        }
+    }
+}
+
+// True when at least one element of `ids` selects a row outside [0, n_rows),
+// i.e. the CPU would index out of bounds if handed this tensor.
+bool ids_need_rewrite(const struct ggml_tensor * ids, int64_t n_rows) noexcept {
+    bool need = false;
+    for_each_id(ids, [&](int32_t id, size_t) noexcept {
+        need = need || !id_in_range(id, n_rows);
+    });
+    return need;
+}
+
+// Turns a plain data tensor into a private host-backed copy of `src`, so the CPU
+// reads our storage and never treats it as a graph node (no op, no srcs, no
+// backend allocation).
+inline void make_host_copy(struct ggml_tensor * dst, const struct ggml_tensor * src, void * data) noexcept {
+    *dst = *src;
+    dst->data      = data;
+    dst->buffer    = nullptr;
+    dst->extra     = nullptr;
+    dst->view_src  = nullptr;
+    dst->view_offs = 0;
+    dst->op        = GGML_OP_NONE;
+    dst->flags     = 0;
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        dst->src[i] = nullptr;
+    }
+}
+
+// Rewrites an ids tensor into contiguous private storage in `values` and points
+// `out_ids` at it, sending every id outside [0, n_rows) to `substitute`. The copy
+// keeps the original ne[] so the consumer reads the same element count.
+bool shadow_ids(std::vector<int32_t> & values, struct ggml_tensor * out_ids,
+                const struct ggml_tensor * ids, int64_t n_rows, int32_t substitute) {
+    const size_t n_elems = static_cast<size_t>(ggml_nelements(ids));
+    if (n_elems == 0) {
+        return false;
+    }
+    values.assign(n_elems, 0);
+    for_each_id(ids, [&](int32_t id, size_t flat) noexcept {
+        if (flat < values.size()) {
+            values[flat] = id_in_range(id, n_rows) ? id : substitute;
+        }
+    });
+
+    make_host_copy(out_ids, ids, values.data());
+    out_ids->nb[0] = sizeof(int32_t);
+    out_ids->nb[1] = out_ids->nb[0] * static_cast<size_t>(ids->ne[0]);
+    out_ids->nb[2] = out_ids->nb[1] * static_cast<size_t>(ids->ne[1]);
+    out_ids->nb[3] = out_ids->nb[2] * static_cast<size_t>(ids->ne[2]);
+    return true;
+}
+
+} // namespace
+
+// MUL_MAT_ID substitutes expert 0 for every id outside [0, n_expert). The result
+// is a placeholder for those slots: the caller must zero the dst rows they select
+// right after the compute (needs_post_zero()).
+bool XdnaCpuIdPatcher::shadow_mul_mat_id(Shadow & sh, const struct ggml_tensor * node) {
+    const struct ggml_tensor * src0 = node->src[0];
+    const struct ggml_tensor * ids  = node->src[2];
+    if (src0 == nullptr || src0->ne[2] <= 0) {
+        return false;
+    }
+    return shadow_ids(sh.values, &sh.ids, ids, src0->ne[2], 0);
+}
+
+// An ADD_ID shadow appends one all-zero bias row at index n_rows and redirects
+// every out-of-range id there, so `src0 + 0` reproduces the copy-src0 contract
+// exactly. Nothing else in the bias is touched, so a future post-pass only has to
+// keep that row zero.
+bool XdnaCpuIdPatcher::shadow_add_id(Shadow & sh, const struct ggml_tensor * node) {
+    const struct ggml_tensor * src0 = node->src[0];
+    const struct ggml_tensor * src1 = node->src[1];
+    const struct ggml_tensor * ids  = node->src[2];
+    if (src0 == nullptr || src1 == nullptr || src1->data == nullptr) {
+        return false;
+    }
+    // The reference CPU implements ADD_ID for F32 only and assumes a contiguous
+    // bias row: ne0 elements of sizeof(float) starting at src1 + id*nb[1].
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
+        src1->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int64_t n_bias  = src1->ne[0];
+    const int64_t n_rows  = src1->ne[1];
+    if (n_bias <= 0 || n_rows <= 0) {
+        return false;
+    }
+    // Shapes ggml_add_id itself guarantees; a shadow must not assume them.
+    if (n_bias != src0->ne[0] || ids->ne[0] != src0->ne[1] || ids->ne[1] != src0->ne[2]) {
+        return false;
+    }
+    // The minted id n_rows must stay inside the CPU's `i11 < src1->ne[1]` check.
+    if (n_rows >= std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+
+    sh.bias.assign(static_cast<size_t>(n_bias) * static_cast<size_t>(n_rows + 1), 0.0f);
+    for (int64_t row = 0; row < n_rows; ++row) {
+        const char * srow = static_cast<const char *>(src1->data) +
+                            row * static_cast<int64_t>(src1->nb[1]);
+        std::memcpy(sh.bias.data() + static_cast<size_t>(row) * static_cast<size_t>(n_bias), srow,
+                    static_cast<size_t>(n_bias) * sizeof(float));
+    }
+    // The appended row stays all-zero, so the CPU computes src0 + 0 for an unused
+    // slot, which is exactly ADD_ID's copy-src0 contract.
+    if (!shadow_ids(sh.values, &sh.ids, ids, n_rows, static_cast<int32_t>(n_rows))) {
+        return false;
+    }
+
+    // One row per expert plus the appended zero row.
+    make_host_copy(&sh.bias_t, src1, sh.bias.data());
+    sh.bias_t.ne[1] = n_rows + 1;
+    sh.bias_t.nb[0] = sizeof(float);
+    sh.bias_t.nb[1] = sh.bias_t.nb[0] * static_cast<size_t>(n_bias);
+    sh.bias_t.nb[2] = sh.bias_t.nb[1] * static_cast<size_t>(n_rows + 1);
+    sh.bias_t.nb[3] = sh.bias_t.nb[2];
+    return true;
+}
+
+bool XdnaCpuIdPatcher::prepare(struct ggml_tensor * node) {
+    shadow_.reset();
+    patched_ = nullptr;
+    plain_   = node;
+    if (node == nullptr) {
+        return true;
+    }
+    if (node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_ADD_ID) {
+        return true; // not an id consumer: nothing to rewrite
+    }
+    // Both id ops carry their ids in src[2]; ggml asserts I32. A non-I32 or
+    // missing ids tensor cannot be bounded, so the node must not be dispatched.
+    const struct ggml_tensor * ids  = node->src[2];
+    const struct ggml_tensor * src0 = node->src[0];
+    const struct ggml_tensor * src1 = node->src[1];
+    if (!ids_valid(ids) || src0 == nullptr) {
+        return false;
+    }
+    const bool    is_add = node->op == GGML_OP_ADD_ID;
+    // The row count the CPU bounds an id against: n_expert for a MUL_MAT_ID row
+    // table, one row per expert for an ADD_ID bias.
+    const int64_t n_rows = is_add ? (src1 != nullptr ? src1->ne[1] : 0) : src0->ne[2];
+    if (n_rows <= 0) {
+        return false;
+    }
+    // Live ids: the caller must already have computed every earlier node.
+    if (!ids_need_rewrite(ids, n_rows)) {
+        return true; // only in-range ids: dispatch the original node unchanged
+    }
+
+    shadow_ = std::make_unique<Shadow>();
+    const bool ok = is_add ? shadow_add_id(*shadow_, node) : shadow_mul_mat_id(*shadow_, node);
+    if (!ok) {
+        shadow_.reset();
+        return false; // needs a rewrite this class cannot express: fail the compute
+    }
+    shadow_->node = *node;
+    // Keep src[0] and (MUL_MAT_ID) src[1] pointing at the real operands, but drop
+    // any view identity so the CPU never walks back into the original tensor, and
+    // point the rewritten operands at the private copies.
+    shadow_->node.view_src  = nullptr;
+    shadow_->node.view_offs = 0;
+    shadow_->node.src[2] = &shadow_->ids;
+    if (is_add) {
+        shadow_->node.src[1] = &shadow_->bias_t;
+    }
+    shadow_->node.flags |= GGML_TENSOR_FLAG_COMPUTE;
+    patched_ = node;
+    return true;
+}
+
+void XdnaCpuIdPatcher::zero_skipped_rows() const {
+    // A patched ADD_ID already produced the exact copy-src0 result; zeroing its
+    // rows would erase a valid output.
+    if (!needs_post_zero()) {
+        return;
+    }
+    // patched_ is the ORIGINAL node, whose src[2] is the live ids tensor (the
+    // shadow's src[2] is the substituted copy). Reading the live ids is what makes
+    // the skipped rows exactly the ones this graph selected.
+    zero_skipped_mul_mat_id_rows(patched_, true, true);
+}
+#endif // !GGML_XDNA_CPU_ACCEPTS_NEG_IDS
 
 } // namespace xdna

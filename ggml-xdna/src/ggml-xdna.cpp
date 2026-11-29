@@ -661,14 +661,88 @@ enum ggml_status ggml_backend_xdna_graph_compute(ggml_backend_t backend, struct 
 
         const int64_t threshold = cfg.npu_decode ? 1 : static_cast<int64_t>(cfg.min_batch);
 
+        // Runs the HAX CPU graph for [start, end).
+        //
+        // A MUL_MAT_ID / ADD_ID has its ids read live, and an ADD_ID also has its
+        // bias copied, so neither may be touched before every earlier node of the
+        // run has computed. The run is walked in order: at each id consumer the
+        // not-yet-computed segment before it is dispatched first, so the ids and
+        // bias it reads are the values its producers just wrote. That node is then
+        // rewritten if any id is out of range, dispatched, and (MUL_MAT_ID) its
+        // placeholder rows are zeroed before any later node can read them. A run
+        // with no id consumer is a single dispatch and allocates nothing.
+        //
+        // Patching is never optional: stock ggml-cpu indexes a MUL_MAT_ID row table
+        // with the raw id (its guarding assert is compiled out under -DNDEBUG), and
+        // neither tree bounds an ADD_ID id against its bias rows. A consumer whose
+        // ids cannot be rewritten fails the compute instead of reaching a CPU raw.
         auto flush_hax = [&](int start, int end) -> enum ggml_status {
             if (start < 0 || start >= end) {
                 return GGML_STATUS_SUCCESS;
             }
             struct ggml_cgraph sub = *cgraph;
+#if defined(GGML_XDNA_CPU_ACCEPTS_NEG_IDS)
+            // Linked ggml-cpu natively handles -1 expert ids in MUL_MAT_ID and ADD_ID;
+            // dispatch the entire HAX run in a single call with no graph splits.
             sub.nodes   = cgraph->nodes + start;
             sub.n_nodes = end - start;
             return ggml_backend_graph_compute(bctx->hax_cpu_backend, &sub);
+#else
+            int cursor = start; // first node of the run not yet computed
+
+            // Dispatches [cursor, upto). Returns false on a failed compute.
+            const auto compute_upto = [&](int upto, enum ggml_status * st) -> bool {
+                if (cursor >= upto) {
+                    return true;
+                }
+                sub.nodes   = cgraph->nodes + cursor;
+                sub.n_nodes = upto - cursor;
+                *st = ggml_backend_graph_compute(bctx->hax_cpu_backend, &sub);
+                cursor = upto;
+                return *st == GGML_STATUS_SUCCESS;
+            };
+
+            for (int i = start; i < end; ++i) {
+                struct ggml_tensor * node = cgraph->nodes[i];
+                if (node == nullptr ||
+                    (node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_ADD_ID)) {
+                    continue; // no ids: accumulates into the pending segment
+                }
+                // The producers of this node's ids and bias are earlier in the run,
+                // so compute the segment up to here before reading either.
+                enum ggml_status st = GGML_STATUS_SUCCESS;
+                if (!compute_upto(i, &st)) {
+                    return st;
+                }
+                xdna::XdnaCpuIdPatcher patcher;
+                if (!patcher.prepare(node)) {
+                    XDNA_LOG(xdna::LogLevel::ERROR,
+                             "cannot bound the ids of %s for the CPU fallback; failing the graph",
+                             ggml_op_name(node->op));
+                    return GGML_STATUS_FAILED;
+                }
+                if (!patcher.any_patched()) {
+                    // Nothing to rewrite: let it accumulate into the next segment.
+                    continue;
+                }
+                struct ggml_tensor * one[1] = { patcher.node() };
+                sub.nodes   = one;
+                sub.n_nodes = 1;
+                st = ggml_backend_graph_compute(bctx->hax_cpu_backend, &sub);
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
+                cursor = i + 1;
+                // The substituted rows hold a placeholder expert. Zero them now,
+                // before any later node of the run can read them.
+                patcher.zero_skipped_rows();
+            }
+            enum ggml_status st = GGML_STATUS_SUCCESS;
+            if (!compute_upto(end, &st)) {
+                return st;
+            }
+            return GGML_STATUS_SUCCESS;
+#endif
         };
 
         std::vector<struct ggml_tensor *> mm_batch;

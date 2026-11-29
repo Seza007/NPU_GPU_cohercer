@@ -148,4 +148,4 @@ Built `test-backend-ops` in existing `build-v1c`. Both requested commands ran un
 
 **Verdict: inconclusive.** X17's A/B evidence criteria were not met because the low-memory gate prevented both runs. No causal claim about CPU-resident expert copies is made.
 
-Test logs captured at `/tmp/v1d-mul-mat-id.log` and `/tmp/v1d-mul-mat-id-fusion.log`.
+Test logs copied to `bench/inkling/logs/v1d/v1d-mul-mat-id.log` and `bench/inkling/logs/v1d/v1d-mul-mat-id-fusion.log` (gitignored).
