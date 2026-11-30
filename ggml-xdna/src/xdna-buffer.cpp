@@ -1,4 +1,5 @@
 #include "xdna_common.hpp"
+#include "v2/xdna-buffer-hook.hpp"
 
 #include <cerrno>
 #include <cstdint>
@@ -55,6 +56,10 @@ static void xdna_buffer_free_buffer(ggml_backend_buffer_t buffer) noexcept {
     try {
         if (ctx->dev_ctx && ctx->mapped_bytes > 0) {
             ctx->dev_ctx->allocated_bytes.fetch_sub(ctx->mapped_bytes, std::memory_order_relaxed);
+        }
+
+        if (ctx->base_ptr && ctx->mapped_bytes > 0) {
+            xdna::v2::buffer_free_notify(ctx->base_ptr, ctx->mapped_bytes);
         }
 
 #if defined(GGML_XDNA_HAS_XRT)
