@@ -9,6 +9,8 @@ set(LLAMA_CPP_DIR "$ENV{HOME}/llama.cpp" CACHE PATH "Path to llama.cpp source tr
 set(LLAMA_BUILD_BIN_DIR "${LLAMA_CPP_DIR}/build/bin" CACHE PATH "Path to llama.cpp build/bin libraries")
 option(GGML_XDNA_ENABLE_XRT "Enable XRT / amdxdna NPU support" ON)
 option(GGML_XDNA_ALLOW_ABI_DRIFT "Allow building against a llama.cpp commit outside GGML_XDNA_ALLOWED_LLAMA_COMMITS" OFF)
+set(GGML_XDNA_V2_SANITIZE "off" CACHE STRING "Sanitizer for v2 tests (off, address, thread)")
+set_property(CACHE GGML_XDNA_V2_SANITIZE PROPERTY STRINGS "off" "address" "thread")
 
 include(CheckCXXSourceCompiles)
 include(CheckCXXCompilerFlag)
@@ -142,6 +144,7 @@ endif()
 set(GGML_XDNA_INCLUDE_DIRS
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/v2"
     "${LLAMA_CPP_DIR}/ggml/include"
     "${LLAMA_CPP_DIR}/ggml/src"
     "/usr/include"
@@ -155,6 +158,8 @@ set(GGML_XDNA_SOURCES
     src/xdna-seq.cpp
     src/xdna-exec.cpp
 )
+file(GLOB GGML_XDNA_V2_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/v2/*.cpp")
+list(APPEND GGML_XDNA_SOURCES ${GGML_XDNA_V2_SOURCES})
 
 # Shared PIC object library so both libggml-xdna.so (MODULE) and C++ test binaries
 # can link against the internal/public symbols cleanly without dlopen restrictions.
@@ -244,6 +249,31 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/xdna-autotune.cpp")
     )
 endif()
 
+# v2 tools
+file(GLOB GGML_XDNA_V2_TOOLS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/v2/*.cpp")
+foreach(_tool_src IN LISTS GGML_XDNA_V2_TOOLS)
+    get_filename_component(_tool_name "${_tool_src}" NAME_WE)
+    add_executable(${_tool_name} "${_tool_src}")
+    target_link_libraries(${_tool_name} PRIVATE
+        ggml-xdna-objs
+        ${GGML_BASE_LIB}
+        ${GGML_CORE_LIB}
+        $<$<BOOL:${GGML_CPU_LIB}>:${GGML_CPU_LIB}>
+        $<$<BOOL:${GGML_XDNA_HAS_XRT_DEF}>:${XRT_COREUTIL_LIB}>
+        $<$<BOOL:${GGML_XDNA_HAS_XRT_DEF}>:${UUID_LIB}>
+        Threads::Threads
+    )
+    target_compile_options(${_tool_name} PRIVATE
+        -O3
+        -Wall
+        -Wextra
+        ${GGML_XDNA_ARCH_FLAG}
+    )
+    set_target_properties(${_tool_name} PROPERTIES
+        BUILD_RPATH "${LLAMA_BUILD_BIN_DIR};/usr/lib"
+    )
+endforeach()
+
 # Tests (registered conditionally as files are added)
 enable_testing()
 
@@ -282,3 +312,4 @@ foreach(_test_src IN LISTS GGML_XDNA_TEST_FILES)
 endforeach()
 
 add_subdirectory(tests)
+add_subdirectory(tests/v2)

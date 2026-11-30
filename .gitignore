@@ -22,6 +22,7 @@ test_hax_routing_stats.json
 # ggml-xdna CMake build artifacts & Python bytecode (R-10)
 ggml-xdna/build/
 ggml-xdna/build-v3/
+ggml-xdna/build-v2*/
 **/__pycache__/
 *.pyc
 
