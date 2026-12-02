@@ -1,0 +1,13 @@
+{
+  "engine": "vulkan",
+  "shapes": [
+    {"dtype": "q4_K", "n": 12288, "k": 4096, "ns_per_row": 1000.0},
+    {"dtype": "q4_K", "n": 12288, "k": 4096, "ns_per_row": 900.0},
+    {"dtype": "q4_K", "n": 4096, "k": 4096, "ns_per_row": 500.0},
+    {"dtype": "q4_K", "n": 14336, "k": 14336, "ns_per_row": 250.0},
+    {"dtype": "q6_K", "n": 4096, "k": 11008, "ns_per_row": 500.0},
+    {"dtype": "q9_Z", "n": 1, "k": 1, "ns_per_row": 10.0},
+    {"dtype": "f16", "n": 999, "k": 999, "ns_per_row": -1.0},
+    {"dtype": "bf16", "n": 2560, "k": 2560, "ns_per_row": 75.0}
+  ]
+}

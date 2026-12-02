@@ -1,0 +1,22 @@
+{
+  "schema": "ggml-xdna-stats-v1",
+  "profile": "auto",
+  "fast_math": true,
+  "accel_mode": true,
+  "npu_t1_dispatches": 132,
+  "npu_t1_slices": 264,
+  "npu_t1_flops": 5413269405696,
+  "npu_t1_us": 1891067,
+  "npu_t1_kernel_us": 1550000,
+  "cpu_fallbacks_no_bundle": 5,
+  "cpu_fallbacks_other": 1,
+  "hw_faults": 0,
+  "per_shape": {
+    "q4k_n12288_k4096": {"dispatches": 48, "slices": 96, "flops": 2473901162496, "us": 824501},
+    "q4k_n4096_k4096": {"dispatches": 24, "slices": 48, "flops": 412316860416, "us": 229376},
+    "q6k_n4096_k11008": {"dispatches": 36, "slices": 72, "flops": 1662152343552, "us": 620000},
+    "q6k_n4096_k14336": {"dispatches": 12, "slices": 24, "flops": 721554505728, "us": 206438},
+    "f16_n4096_k4096": {"dispatches": 6, "slices": 12, "flops": 103079215104, "us": 6144},
+    "bf16_n2560_k2560": {"dispatches": 6, "slices": 12, "flops": 40265318400, "us": 4608}
+  }
+}
