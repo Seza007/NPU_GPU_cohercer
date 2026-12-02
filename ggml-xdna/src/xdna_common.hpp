@@ -28,6 +28,14 @@
 
 namespace xdna {
 
+namespace v2 {
+class CoEngine;
+class SplitTable;
+} // namespace v2
+
+// v2 co-execution telemetry hook (implemented in src/xdna-exec.cpp).
+void xdna_stats_set_v2_mode(const char * mode) noexcept;
+
 // ============================================================================
 // Constants (R-2, R-3, R-5, R-6, R-9)
 // ============================================================================
@@ -489,7 +497,9 @@ public:
         struct ggml_tensor * const * nodes,
         size_t                       n_nodes,
         ggml_backend_t               hax_cpu_backend,
-        XdnaBatchStats *             stats_out = nullptr) noexcept;
+        XdnaBatchStats *             stats_out = nullptr,
+        xdna::v2::CoEngine *         v2_co     = nullptr,
+        const xdna::v2::SplitTable * v2_table  = nullptr) noexcept;
 
     XdnaDispatchStatus execute_mul_mat_id(
         struct ggml_tensor * dst,

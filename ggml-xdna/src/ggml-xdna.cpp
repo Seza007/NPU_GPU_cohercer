@@ -1,4 +1,5 @@
 #include "xdna_common.hpp"
+#include "xdna-coexec.hpp"
 #include "ggml-xdna.h"
 #if defined(__GNUC__)
 #    pragma GCC diagnostic push
@@ -283,6 +284,9 @@ struct XdnaBackendContext {
     ggml_backend_set_n_threads_t          cpu_set_n_threads = nullptr;
     ggml_backend_set_abort_callback_t     cpu_set_abort_cb  = nullptr;
     std::unique_ptr<xdna::XdnaExecEngine> exec_engine;
+    std::unique_ptr<xdna::v2::CoEngine>   co;
+    std::unique_ptr<xdna::v2::SplitTable> split_table;
+    bool                                  v2_init_done      = false;
 };
 
 struct XdnaRegistryState {
@@ -619,6 +623,8 @@ void ggml_backend_xdna_free(ggml_backend_t backend) {
     }
     auto * bctx = static_cast<XdnaBackendContext *>(backend->context);
     if (bctx) {
+        bctx->co.reset();
+        bctx->split_table.reset();
         bctx->exec_engine.reset();
         if (bctx->hax_cpu_backend) {
             ggml_backend_free(bctx->hax_cpu_backend);
@@ -752,11 +758,53 @@ enum ggml_status ggml_backend_xdna_graph_compute(ggml_backend_t backend, struct 
             if (mm_batch.empty()) {
                 return true;
             }
+            if (!bctx->v2_init_done) {
+                bctx->v2_init_done = true;
+                const xdna::v2::CoexecConfig v2_cfg = xdna::v2::coexec_config_from_env();
+                if (v2_cfg.mode != xdna::v2::CoexecConfig::Mode::OFF) {
+                    if (v2_cfg.mode == xdna::v2::CoexecConfig::Mode::CPU) {
+                        bctx->co = xdna::v2::make_cpu_coengine(v2_cfg.cpu_threads);
+                        if (!bctx->co) {
+                            XDNA_LOG(xdna::LogLevel::WARN,
+                                     "v2 coexec: cpu co-engine unavailable; running as off");
+                        }
+                    } else if (v2_cfg.mode == xdna::v2::CoexecConfig::Mode::VULKAN) {
+                        bctx->co = xdna::v2::make_vk_coengine(v2_cfg);
+                        if (!bctx->co) {
+                            XDNA_LOG(xdna::LogLevel::WARN,
+                                     "v2 coexec: vulkan co-engine unavailable; running as off");
+                        }
+                    }
+                    if (bctx->co) {
+                        bctx->split_table = std::make_unique<xdna::v2::SplitTable>();
+                        if (!v2_cfg.split_table_path.empty()) {
+                            std::ifstream f(v2_cfg.split_table_path);
+                            if (!f) {
+                                XDNA_LOG(xdna::LogLevel::WARN,
+                                         "v2 coexec: cannot open split table '%s'; running all-NPU",
+                                         v2_cfg.split_table_path.c_str());
+                            } else {
+                                std::ostringstream ss;
+                                ss << f.rdbuf();
+                                std::string err;
+                                if (!bctx->split_table->load_tsv(ss.str(), &err)) {
+                                    XDNA_LOG(xdna::LogLevel::WARN,
+                                             "v2 coexec: invalid split table '%s' (%s); running all-NPU",
+                                             v2_cfg.split_table_path.c_str(), err.c_str());
+                                }
+                            }
+                        }
+                        xdna::xdna_stats_set_v2_mode(bctx->co->name());
+                    }
+                }
+            }
             const xdna::XdnaDispatchStatus dst_st = bctx->exec_engine->execute_mul_mat_batch(
                 mm_batch.data(),
                 mm_batch.size(),
                 bctx->hax_cpu_backend,
-                nullptr);
+                nullptr,
+                bctx->co.get(),
+                bctx->split_table.get());
             mm_batch.clear();
             return dst_st != xdna::XdnaDispatchStatus::FAILED_UNRECOVERABLE;
         };

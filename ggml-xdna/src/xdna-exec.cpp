@@ -1,4 +1,5 @@
 #include "xdna_common.hpp"
+#include "xdna-coexec.hpp"
 #if defined(__GNUC__)
 #    pragma GCC diagnostic push
 #    pragma GCC diagnostic ignored "-Wunused-function"
@@ -47,6 +48,22 @@ struct StatsShape {
     uint64_t ns         = 0;
 };
 
+struct StatsV2Shape {
+    uint64_t co_rows = 0;
+    uint64_t co_ns   = 0;
+};
+
+struct StatsV2 {
+    std::string mode            = "off";
+    uint64_t    waves           = 0;
+    uint64_t    co_tasks        = 0;
+    uint64_t    co_rerouted     = 0;
+    uint64_t    co_recovered    = 0;
+    uint64_t    co_join_wait_ns = 0;
+    uint64_t    wall_ns         = 0;
+    std::map<std::string, StatsV2Shape> per_shape;
+};
+
 struct StatsState {
     std::mutex   mu;
     XdnaT1Config cfg;                 // snapshot: the atexit dump must not touch XdnaConfig
@@ -60,6 +77,7 @@ struct StatsState {
     uint64_t     fallback_other     = 0;
     uint64_t     hw_faults          = 0;
     std::map<std::string, StatsShape> per_shape;
+    StatsV2      v2;
 };
 
 StatsState & stats_state() {
@@ -141,6 +159,75 @@ void xdna_stats_record_hw_fault() noexcept {
     });
 }
 
+void xdna_stats_set_v2_mode(const char * mode) noexcept {
+    if (!mode || !mode[0]) {
+        return;
+    }
+    with_stats([mode](StatsState & s) {
+        s.v2.mode = mode;
+        ++s.generation;
+    });
+}
+
+namespace {
+
+const char * v2_stats_dtype_tag(ggml_type t) noexcept {
+    switch (t) {
+        case GGML_TYPE_Q4_K: return "q4k";
+        case GGML_TYPE_Q5_K: return "q5k";
+        case GGML_TYPE_Q6_K: return "q6k";
+        case GGML_TYPE_BF16: return "bf16";
+        case GGML_TYPE_F16:  return "f16";
+        default:             return ggml_type_name(t);
+    }
+}
+
+void xdna_stats_record_v2_wave(
+    const xdna::v2::WavePlan & plan,
+    const xdna::v2::WaveStats & wstats,
+    xdna::v2::WaveResult wres) noexcept {
+    with_stats([&](StatsState & s) {
+        ++s.v2.waves;
+        s.v2.co_tasks        += wstats.co_tasks;
+        s.v2.co_rerouted     += wstats.co_rerouted;
+        s.v2.co_recovered    += wstats.co_recovered;
+        s.v2.co_join_wait_ns += wstats.co_join_wait_ns;
+        s.v2.wall_ns         += wstats.wall_ns;
+        if (wres == xdna::v2::WaveResult::OK &&
+            wstats.co_tasks > 0 &&
+            wstats.co_recovered == 0 &&
+            !plan.co.empty()) {
+            const size_t n_done = std::min<size_t>(wstats.co_tasks, plan.co.size());
+            uint64_t total_rows = 0;
+            for (size_t k = 0; k < n_done; ++k) {
+                const auto & t = plan.co[k];
+                if (t.m_end > t.m_begin) {
+                    total_rows += static_cast<uint64_t>(t.m_end - t.m_begin);
+                }
+            }
+            for (size_t k = 0; k < n_done; ++k) {
+                const auto & t = plan.co[k];
+                if (!t.node || !t.node->src[0] || t.m_end <= t.m_begin) {
+                    continue;
+                }
+                const uint64_t rows = static_cast<uint64_t>(t.m_end - t.m_begin);
+                const char * dtype = v2_stats_dtype_tag(t.node->src[0]->type);
+                const std::string key = std::string(dtype ? dtype : "unknown") +
+                    "_n" + std::to_string(t.node->src[0]->ne[1]) +
+                    "_k" + std::to_string(t.node->src[0]->ne[0]);
+                StatsV2Shape & sh = s.v2.per_shape[key];
+                sh.co_rows += rows;
+                if (total_rows > 0) {
+                    sh.co_ns += (wstats.wall_ns * rows) / total_rows;
+                }
+            }
+        }
+        ++s.generation;
+    });
+}
+
+} // namespace
+
 void xdna_stats_dump() noexcept {
     try {
         StatsState & s = stats_state();
@@ -191,7 +278,31 @@ void xdna_stats_dump() noexcept {
               << ", \"us\": " << kv.second.ns / 1000 << "}";
             sep = ",";
         }
-        j << (s.per_shape.empty() ? "}\n" : "\n  }\n") << "}\n";
+        // v1.0.3 byte-identical output unless co-execution was enabled (I6).
+        const bool v2_on = (s.v2.mode != "off");
+        if (!v2_on) {
+            j << (s.per_shape.empty() ? "}\n" : "\n  }\n") << "}\n";
+        } else {
+        j << (s.per_shape.empty() ? "},\n" : "\n  },\n");
+        j << "  \"v2_coexec\": {\n"
+          << "    \"mode\": \"" << json_escape(s.v2.mode) << "\",\n"
+          << "    \"waves\": " << s.v2.waves << ",\n"
+          << "    \"co_tasks\": " << s.v2.co_tasks << ",\n"
+          << "    \"co_rerouted\": " << s.v2.co_rerouted << ",\n"
+          << "    \"co_recovered\": " << s.v2.co_recovered << ",\n"
+          << "    \"co_join_wait_us\": " << (s.v2.co_join_wait_ns / 1000) << ",\n"
+          << "    \"wall_us\": " << (s.v2.wall_ns / 1000) << ",\n"
+          << "    \"per_shape\": {";
+        const char * v2_sep = "";
+        for (const auto & kv : s.v2.per_shape) {
+            j << v2_sep << "\n      \"" << kv.first << "\": {\"co_rows\": " << kv.second.co_rows
+              << ", \"co_us\": " << (kv.second.co_ns / 1000) << "}";
+            v2_sep = ",";
+        }
+        j << (s.v2.per_shape.empty() ? "}\n" : "\n    }\n")
+          << "  }\n"
+          << "}\n";
+        }
 
         const std::string tmp = s.cfg.stats_out + ".tmp." + std::to_string(static_cast<long>(::getpid()));
         {
@@ -1100,6 +1211,17 @@ struct XdnaExecEngine::Impl {
     }
 #endif
 
+    // Populates t1_ranked_scratch for (dst shape, M). Returns false if no bundle is available.
+    bool rank_t1_bundles(
+        const struct ggml_tensor * dst,
+        int64_t                    M,
+        bool                       record_no_bundle);
+
+    // Returns the top-ranked T1 m_tile for (dst shape, M), or 0 when no T1 bundle applies.
+    int64_t top_ranked_t1_tile(
+        const struct ggml_tensor * dst,
+        int64_t                    M);
+
     // Runs dst on a T1 bundle. Returns false when the op was not handled (no bundle, or the
     // bundle could not be set up): nothing is recorded against the R-9 latch in that case.
     // Returns true with `status` set after NPU completion or after a real hardware fault.
@@ -1589,32 +1711,26 @@ bool XdnaExecEngine::supports_flash_attn_shape(const struct ggml_tensor * op) co
     return true;
 }
 
-bool XdnaExecEngine::Impl::try_execute_t1(
-    struct ggml_tensor * dst,
-    ggml_backend_t       hax_cpu_backend,
-    XdnaDispatchStatus & status) {
-    const auto t_begin = std::chrono::steady_clock::now();
+bool XdnaExecEngine::Impl::rank_t1_bundles(
+    const struct ggml_tensor * dst,
+    int64_t                    M,
+    bool                       record_no_bundle) {
+    if (!dst || !dst->src[0] || !dst->src[1] || M <= 0) {
+        return false;
+    }
     const XdnaConfig & cfg = XdnaConfig::get();
-
     const struct ggml_tensor * src0 = dst->src[0];
-    const struct ggml_tensor * src1 = dst->src[1];
-
     const char * dtype = t1_dtype_tag(src0->type);
     if (!dtype) {
-        call_no_bundle = true;
+        if (record_no_bundle) {
+            call_no_bundle = true;
+        }
         return false;
     }
 
     const int64_t K = src0->ne[0];
     const int64_t N = src0->ne[1];
-    const int64_t M = src1->ne[1];
-    if (dst->op != GGML_OP_MUL_MAT || ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
-        op_has_unsupported_scale_or_prec(dst) || !is_npu_supported_weight_dtype(src0->type) ||
-        dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) ||
-        (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_BF16) ||
-        ggml_is_transposed(src0) || src0->nb[0] != ggml_type_size(src0->type) ||
-        K <= 0 || N <= 0 || M <= 0 || src1->ne[0] != K || dst->ne[0] != N || dst->ne[1] != M ||
-        K % ggml_blck_size(src0->type) != 0) {
+    if (K <= 0 || N <= 0) {
         return false;
     }
 
@@ -1646,7 +1762,9 @@ bool XdnaExecEngine::Impl::try_execute_t1(
         }
     }
     if (idx->second.empty()) {
-        call_no_bundle = true;
+        if (record_no_bundle) {
+            call_no_bundle = true;
+        }
         return false;
     }
 
@@ -1674,6 +1792,55 @@ bool XdnaExecEngine::Impl::try_execute_t1(
         }
         ranked[j] = cur;
     }
+    return !ranked.empty();
+}
+
+int64_t XdnaExecEngine::Impl::top_ranked_t1_tile(
+    const struct ggml_tensor * dst,
+    int64_t                    M) {
+    if (!rank_t1_bundles(dst, M, /*record_no_bundle=*/false)) {
+        return 0;
+    }
+    for (const T1Bundle * bp : t1_ranked_scratch) {
+        if (t1_bad_xclbins.count(bp->xclbin) == 0) {
+            return bp->m_tile;
+        }
+    }
+    return 0;
+}
+
+bool XdnaExecEngine::Impl::try_execute_t1(
+    struct ggml_tensor * dst,
+    ggml_backend_t       hax_cpu_backend,
+    XdnaDispatchStatus & status) {
+    const auto t_begin = std::chrono::steady_clock::now();
+
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    const char * dtype = t1_dtype_tag(src0->type);
+    if (!dtype) {
+        call_no_bundle = true;
+        return false;
+    }
+
+    const int64_t K = src0->ne[0];
+    const int64_t N = src0->ne[1];
+    const int64_t M = src1->ne[1];
+    if (dst->op != GGML_OP_MUL_MAT || ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
+        op_has_unsupported_scale_or_prec(dst) || !is_npu_supported_weight_dtype(src0->type) ||
+        dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) ||
+        (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_BF16) ||
+        ggml_is_transposed(src0) || src0->nb[0] != ggml_type_size(src0->type) ||
+        K <= 0 || N <= 0 || M <= 0 || src1->ne[0] != K || dst->ne[0] != N || dst->ne[1] != M ||
+        K % ggml_blck_size(src0->type) != 0) {
+        return false;
+    }
+
+    if (!rank_t1_bundles(dst, M, /*record_no_bundle=*/true)) {
+        return false;
+    }
+    std::vector<const T1Bundle *> & ranked = t1_ranked_scratch;
 
     const size_t row_bytes = static_cast<size_t>(K / ggml_blck_size(src0->type)) * ggml_type_size(src0->type);
     const size_t eb        = static_cast<size_t>(N) * row_bytes;
@@ -2215,7 +2382,9 @@ XdnaDispatchStatus XdnaExecEngine::execute_mul_mat_batch(
     struct ggml_tensor * const * nodes,
     size_t                       n_nodes,
     ggml_backend_t               hax_cpu_backend,
-    XdnaBatchStats *             stats_out) noexcept {
+    XdnaBatchStats *             stats_out,
+    xdna::v2::CoEngine *         v2_co,
+    const xdna::v2::SplitTable * v2_table) noexcept {
     XdnaBatchStats local_stats;
     if (stats_out) {
         *stats_out = local_stats;
@@ -2271,6 +2440,196 @@ XdnaDispatchStatus XdnaExecEngine::execute_mul_mat_batch(
 
         bool saw_fault_recovery = false;
         bool saw_unrecoverable  = false;
+
+        // v2 in-wave co-execution (only when v2_co != nullptr; mode OFF never enters here).
+        if (v2_co != nullptr) {
+            fallbacks_recorded = true;
+            static const xdna::v2::SplitTable kEmptyTable;
+            const xdna::v2::SplitTable & table = v2_table ? *v2_table : kEmptyTable;
+            const XdnaConfig & cfg = XdnaConfig::get();
+            const int64_t threshold = cfg.npu_decode ? 1 : static_cast<int64_t>(cfg.min_batch);
+            const bool check_t1_tile = t1_active(cfg);
+
+            auto with_cotask_tensor = [&](const xdna::v2::CoTask & task, auto && fn) -> bool {
+                struct ggml_tensor * node = task.node;
+                if (!node || !node->src[0] || !node->src[1]) {
+                    return false;
+                }
+                if (task.m_begin == 0 && task.m_end == node->ne[1]) {
+                    return fn(node);
+                }
+                const int64_t m = task.m_end - task.m_begin;
+                if (m <= 0 || task.m_begin < 0 || task.m_end > node->ne[1]) {
+                    return false;
+                }
+                const size_t ctx_sz = ggml_tensor_overhead() * 4 + 128;
+                std::vector<uint8_t> storage(ctx_sz);
+                struct ggml_init_params ip{ctx_sz, storage.data(), /*no_alloc=*/true};
+                struct ggml_context * ctx = ggml_init(ip);
+                if (!ctx) {
+                    return false;
+                }
+                struct ggml_tensor * x = ggml_view_2d(
+                    ctx, node->src[1], node->src[1]->ne[0], m,
+                    node->src[1]->nb[1], static_cast<size_t>(task.m_begin) * node->src[1]->nb[1]);
+                x->buffer = node->src[1]->buffer;
+                struct ggml_tensor * y = ggml_view_2d(
+                    ctx, node, node->ne[0], m,
+                    node->nb[1], static_cast<size_t>(task.m_begin) * node->nb[1]);
+                struct ggml_tensor * mm = ggml_mul_mat(ctx, node->src[0], x);
+                mm->data   = y->data;
+                mm->buffer = node->buffer;
+                mm->flags  = node->flags;
+                const bool ok = fn(mm);
+                ggml_free(ctx);
+                return ok;
+            };
+
+            auto npu_fn = [&](const xdna::v2::CoTask & task) -> bool {
+                return with_cotask_tensor(task, [&](struct ggml_tensor * op) -> bool {
+                    impl_->call_no_bundle = false;
+                    const XdnaDispatchStatus nst = (op->op == GGML_OP_MUL_MAT_ID)
+                        ? impl_->execute_mul_mat_id_locked(op, hax_cpu_backend, /*skip_fault_inject_check=*/true)
+                        : impl_->execute_mul_mat_locked(op, hax_cpu_backend, /*skip_fault_inject_check=*/true);
+                    if (nst == XdnaDispatchStatus::OK_NPU) {
+                        ++local_stats.ops_npu;
+                        return true;
+                    }
+                    if (nst == XdnaDispatchStatus::OK_CPU_FALLBACK) {
+                        ++local_stats.ops_cpu_fallback;
+                        xdna_stats_record_fallback(impl_->call_no_bundle);
+                        return true;
+                    }
+                    if (nst == XdnaDispatchStatus::RECOVERED_FROM_FAULT) {
+                        ++local_stats.ops_fault_recovered;
+                        saw_fault_recovery = true;
+                        return true;
+                    }
+                    saw_unrecoverable = true;
+                    return false;
+                });
+            };
+
+            auto cpu_fn = [&](const xdna::v2::CoTask & task) -> bool {
+                return with_cotask_tensor(task, [&](struct ggml_tensor * op) -> bool {
+                    if (recompute_single_node_on_cpu(op, hax_cpu_backend)) {
+                        ++local_stats.ops_cpu_fallback;
+                        xdna_stats_record_fallback(false);
+                        return true;
+                    }
+                    saw_unrecoverable = true;
+                    return false;
+                });
+            };
+
+            size_t wave_start = 0;
+            while (wave_start < n_nodes) {
+                std::vector<const struct ggml_tensor *> wave_dsts;
+                size_t wave_end = wave_start;
+                while (wave_end < n_nodes) {
+                    struct ggml_tensor * cand = nodes[wave_end];
+                    bool depends_on_wave = false;
+                    if (cand) {
+                        for (const struct ggml_tensor * prev_dst : wave_dsts) {
+                            if (tensors_may_alias(cand->src[0], prev_dst) ||
+                                tensors_may_alias(cand->src[1], prev_dst) ||
+                                tensors_may_alias(cand->src[2], prev_dst)) {
+                                depends_on_wave = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (depends_on_wave && wave_end > wave_start) {
+                        break;
+                    }
+                    if (cand) {
+                        wave_dsts.push_back(cand);
+                    }
+                    ++wave_end;
+                }
+
+                const size_t wave_n = wave_end - wave_start;
+                xdna::v2::PlanParams params;
+                if (check_t1_tile) {
+                    int64_t wave_tile = 0;
+                    for (size_t i = wave_start; i < wave_end; ++i) {
+                        struct ggml_tensor * op = nodes[i];
+                        if (!op || op->op != GGML_OP_MUL_MAT) {
+                            continue;
+                        }
+                        const int64_t tile = impl_->top_ranked_t1_tile(op, op->ne[1]);
+                        if (tile > 0) {
+                            if (wave_tile == 0) {
+                                wave_tile = tile;
+                                params.m_align = tile;
+                            } else if (wave_tile != tile) {
+                                params.allow_m_split = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                xdna::v2::WavePlan plan = xdna::v2::plan_wave(
+                    nodes + wave_start, wave_n, table, v2_co, params);
+
+                auto npu_m_slices_valid = [&](const xdna::v2::WavePlan & p) -> bool {
+                    for (const xdna::v2::CoTask & t : p.npu) {
+                        if (!t.node) {
+                            continue;
+                        }
+                        const int64_t full_m = t.node->ne[1];
+                        if (t.m_begin == 0 && t.m_end == full_m) {
+                            continue;
+                        }
+                        const int64_t m_npu = t.m_end - t.m_begin;
+                        if (m_npu < threshold) {
+                            return false;
+                        }
+                        if (check_t1_tile) {
+                            const int64_t full_tile = impl_->top_ranked_t1_tile(t.node, full_m);
+                            if (full_tile > 0 && impl_->top_ranked_t1_tile(t.node, m_npu) != full_tile) {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                };
+
+                if (!npu_m_slices_valid(plan)) {
+                    params.allow_m_split = false;
+                    plan = xdna::v2::plan_wave(nodes + wave_start, wave_n, table, v2_co, params);
+                    if (!npu_m_slices_valid(plan)) {
+                        plan.co.clear();
+                        plan.npu.clear();
+                        for (size_t i = wave_start; i < wave_end; ++i) {
+                            if (nodes[i]) {
+                                plan.npu.push_back(xdna::v2::CoTask{nodes[i], 0, nodes[i]->ne[1]});
+                            }
+                        }
+                    }
+                }
+
+                xdna::v2::WaveStats wstats{};
+                const xdna::v2::WaveResult wres = xdna::v2::run_wave(plan, v2_co, npu_fn, cpu_fn, &wstats);
+                xdna_stats_record_v2_wave(plan, wstats, wres);
+                if (wres == xdna::v2::WaveResult::FAILED_UNRECOVERABLE) {
+                    saw_unrecoverable = true;
+                }
+
+                wave_start = wave_end;
+            }
+
+            if (saw_unrecoverable) {
+                return finish(XdnaDispatchStatus::FAILED_UNRECOVERABLE);
+            }
+            if (saw_fault_recovery) {
+                return finish(XdnaDispatchStatus::RECOVERED_FROM_FAULT);
+            }
+            return finish(local_stats.ops_npu == 0 && local_stats.ops_cpu_fallback > 0
+                              ? XdnaDispatchStatus::OK_CPU_FALLBACK
+                              : XdnaDispatchStatus::OK_NPU);
+        }
 
         // T1 mode: one node at a time, in graph order (each runs on its own static bundle).
         if (t1_active(XdnaConfig::get())) {
