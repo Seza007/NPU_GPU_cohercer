@@ -22,7 +22,8 @@ On unified-memory APUs, offloading large models across Vulkan iGPU + CPU host bu
 # Default (--preset auto): selects 27b @ 16K when >= 18 GiB RAM is free, else 9b @ 32K alongside desktop apps
 ./cohercer serve --daemon
 # Or explicitly pick a preset (use 9b with browsers/IDEs open; 27b needs >= 18 GiB free RAM; --force overrides preflight)
-./cohercer serve --preset 9b --daemon
+./cohercer serve --preset 9b --daemon        # plain Vulkan fast path, -ngl 99
+# ./cohercer serve --preset 9b-npu --daemon  # hybrid NPU demo (-ngl 16 + XDNA), slower prefill
 # ./cohercer serve --preset 27b --daemon
 ./cohercer status
 
@@ -65,7 +66,7 @@ Measured on **AMD Ryzen AI 7 350** (8-core Zen 5, Radeon 860M RDNA 3.5, XDNA 2 K
 | Model | File Size | `ngl` | Hybrid (`libggml-xdna.so` Mode 2a) | Stock Vulkan + CPU | NPU T1 Telemetry |
 |---|---|---|---|---|---|
 | **Qwen3.8-27B Q4_K** | `15.66 GiB` | `36` | **`42.18 t/s`** `pp512` / **`3.53 t/s`** `tg64` | Crashed (`radv/amdgpu` GTT OOM) | `471` dispatches (`2.37 TFLOPS` wall / `3.21 TFLOPS` kernel), `0` faults |
-| **Qwen3.5-9B Q4_K_M** | `5.24 GiB` | `16` | Hybrid NPU+iGPU stable | Baseline OK | T1 prefill verified, `0` faults |
+| **Qwen3.5-9B Q4_K_M** (`9b-npu`) | `5.24 GiB` | `16` | `88.56 t/s` `pp512` / `10.43 t/s` `tg64` | **`222.07 t/s`** `pp512` / `10.09` `tg64` (`ngl 99`, the `9b` preset) | T1 prefill verified, `0` faults |
 | **Qwen2.5-1.5B Q4_K_M** | `~1.0 GiB` | `all` | T1 NPU prefill verified | Baseline OK | `0` faults |
 
 > [!NOTE]

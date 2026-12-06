@@ -56,11 +56,24 @@ PRESETS: dict[str, dict[str, Any]] = {
         "preferred_filename": "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf",
         "globs": ("*9B*.gguf", "*9b*.gguf"),
         "profile": "qwen35-9b",
+        "ngl": 99,
+        "ctx": 32768,
+        "kv_type": "q8_0",
+        "alias": "qwen3.5-9b",
+        "moe": False,
+        "xdna": False,
+    },
+    "9b-npu": {
+        "name": "9b-npu",
+        "preferred_filename": "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf",
+        "globs": ("*9B*.gguf", "*9b*.gguf"),
+        "profile": "qwen35-9b",
         "ngl": 16,
         "ctx": 32768,
         "kv_type": "q8_0",
         "alias": "qwen3.5-9b",
         "moe": False,
+        "xdna": True,
     },
     "inkling": {
         "name": "inkling", "preferred_filename": "Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf",
@@ -68,6 +81,10 @@ PRESETS: dict[str, dict[str, Any]] = {
         "llama_tree": "inkling",
         "ngl": 99, "ctx": 32768, "kv_type": "q8_0", "alias": "inkling-2-mini",
         "moe": True,
+        "load_mode": "mmap",
+        "lazy_mode": "on",
+        "no_repack": True,
+        "requires_mmap": True,
         "fit": "off",
         # Inkling tuning defaults: derive physical-core pinning at runtime from
         # sysfs/affinity (8 threads, -C 0xff, --cpu-strict 1 on this 8C/16T host)
@@ -83,7 +100,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "globs": ("*Qwen4-35B-A3B*.gguf",),
         "profile": None,
         "xdna": False,
-        "llama_tree": "inkling",
+        "llama_tree": "qwen4",
         "ngl": 99,
         "ctx": 32768,
         "ctx_force_above": 131072,
@@ -96,6 +113,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "load_mode": "mmap",
         "lazy_mode": "on",
         "no_repack": True,
+        # Q7: --no-op-offload pp512 228.6 vs 197.4 t/s at n-cpu-moe 8, tg equal.
+        "op_offload": False,
         "fit": "off",
         "load_mtp": False,
         "requires_mmap": True,
@@ -111,8 +130,11 @@ PRESETS: dict[str, dict[str, Any]] = {
 MODEL_MODE_HELP: str = (
     "Model modes (serve presets):\n"
     "  27b        Qwen 3.8 27B dense (qwen38-27b profile) - dense memory check\n"
-    "  9b         Qwen 3.5 9B dense (qwen35-9b profile) - dense memory check\n"
-    "  inkling    Inkling 2 Mini MoE (auto profile) - MoE --n-cpu-moe preflight, "
+    "  9b         Qwen 3.5 9B dense fast path (qwen35-9b profile) - plain Vulkan, -ngl 99, "
+    "dense memory check\n"
+    "  9b-npu     Qwen 3.5 9B dense hybrid demo (qwen35-9b profile) - -ngl 16 + XDNA NPU, "
+    "dense memory check\n"
+    "  inkling    Inkling 2 Mini MoE (auto profile) - mmap+lazy MoE --n-cpu-moe preflight, "
     "physical-core pinning (-t/-C/--cpu-strict)\n"
     "  qwen4-35b  Qwen4 35B-A3B MoE (XDNA off, mmap+lazy PLE) - MoE --n-cpu-moe preflight, "
     "guarded scope"
@@ -212,7 +234,9 @@ _GGUF_PER_LAYER_SUFFIXES: tuple[str, ...] = (
 # Same pattern llama.cpp uses for --n-cpu-moe (LLM_FFN_EXPS_REGEX).
 _MOE_EXPERT_TENSOR_RE = re.compile(r"^blk\.(\d+)\.ffn_(?:up|down|gate|gate_up)_(?:ch|)exps")
 
-MOE_COMPUTE_MARGIN_BYTES = _GIB // 2
+# Q6/Q7 (2026-12-06): Qwen4 IQ2_M ran ~0.48 GiB above the 0.5 GiB estimate
+# (N=6/7 hit 10.95-10.97 GiB GTT vs the 10.88 GiB stop rule), so the compute margin is 1 GiB.
+MOE_COMPUTE_MARGIN_BYTES = _GIB
 MOE_RAM_MARGIN_BYTES = _GIB // 2
 DEFAULT_UMA_BUDGET_BYTES = int(18.25 * _GIB)
 GUARD_MARGIN_BYTES = _GIB
@@ -237,6 +261,15 @@ XDNA_ENV_KEYS: tuple[str, ...] = (
     "GGML_XDNA_LOG_LEVEL",
     "GGML_XDNA_CLAIM_MUL_MAT_ID",
     "GGML_XDNA_ALLOW_T2",
+    "GGML_XDNA_MIN_N",
+    "GGML_XDNA_MIN_N_Q4_K",
+    "GGML_XDNA_MIN_N_Q5_K",
+    "GGML_XDNA_MIN_N_Q6_K",
+    "GGML_XDNA_MIN_N_Q4_0",
+    "GGML_XDNA_MIN_N_Q8_0",
+    "GGML_XDNA_MIN_N_BF16",
+    "GGML_XDNA_MIN_N_F16",
+    "GGML_XDNA_T2_STREAM_CACHE",
 )
 
 # Affinity knobs map to llama.cpp's exact flags (common/arg.cpp): -C/--cpu-mask,
@@ -377,23 +410,40 @@ def _load_sibling_module(name: str) -> Any:
 def select_serve_toolchain(
     preset: dict[str, Any] | None,
     repo_root: Path,
+    notices: list[str] | None = None,
 ) -> tuple[Path | None, Path]:
     """Return (llama-server, backend .so) for serving; the pair must share a backend API.
 
-    The inkling and qwen4-35b presets use ~/llama.cpp-inkling (API v3) with
-    ggml-xdna/build-v3. LLAMA_CPP_DIR and GGML_BACKEND_PATH still override
-    either half.
+    ``llama_tree`` selects the checkout: ``inkling`` → ~/llama.cpp-inkling and
+    ``qwen4`` → ~/llama.cpp-qwen4, both with ggml-xdna/build-v3. A ``qwen4``
+    tree without a built llama-server falls back to the inkling tree with a
+    notice. LLAMA_CPP_DIR and GGML_BACKEND_PATH still override either half.
     """
     llama_dir: Path | None = None
     backend_so = discover_backend_so(repo_root=repo_root)
     inkling_dir = Path.home() / "llama.cpp-inkling"
-    uses_inkling_tree = bool(
-        preset and (preset.get("llama_tree") == "inkling" or preset.get("name") == "inkling")
-    )
-    if uses_inkling_tree and (inkling_dir / "build" / "bin" / "llama-server").is_file():
-        if not os.environ.get("LLAMA_CPP_DIR", "").strip():
+    qwen4_dir = Path.home() / "llama.cpp-qwen4"
+    env_llama = bool(os.environ.get("LLAMA_CPP_DIR", "").strip())
+    env_backend = bool(os.environ.get("GGML_BACKEND_PATH", "").strip())
+    tree = str(preset.get("llama_tree") or "") if preset else ""
+    if preset and preset.get("name") == "inkling":
+        tree = "inkling"
+    if tree == "qwen4" and not (qwen4_dir / "build" / "bin" / "llama-server").is_file():
+        if notices is not None:
+            notices.append(
+                "llama_tree=qwen4 requested but ~/llama.cpp-qwen4/build/bin/llama-server is missing; "
+                "falling back to the inkling tree (~/llama.cpp-inkling)"
+            )
+        tree = "inkling"
+    if tree == "qwen4":
+        if not env_llama:
+            llama_dir = qwen4_dir
+        if not env_backend:
+            backend_so = repo_root / "ggml-xdna" / "build-v3" / "libggml-xdna.so"
+    elif tree == "inkling" and (inkling_dir / "build" / "bin" / "llama-server").is_file():
+        if not env_llama:
             llama_dir = inkling_dir
-        if not os.environ.get("GGML_BACKEND_PATH", "").strip():
+        if not env_backend:
             backend_so = repo_root / "ggml-xdna" / "build-v3" / "libggml-xdna.so"
     return discover_llama_binary("llama-server", repo_root=repo_root, llama_dir=llama_dir), backend_so
 
@@ -629,14 +679,13 @@ def resolve_serve_tuning(
 ) -> dict[str, Any]:
     """Resolve serve CPU/backend tuning from preset values and CLI overrides.
 
-    Dense Qwen presets (27b, 9b) keep their previous command: the tuning flags
-    are rejected, while ``--ubatch``/``--batch`` stay the general serve flags
-    they always were. MoE presets (``inkling``, ``qwen4-35b``) apply preset
-    tuning keys and accept CLI overrides.
+    MoE presets (``inkling``, ``qwen4-35b``) apply preset tuning keys and accept
+    CLI overrides. Dense Qwen presets (27b, ``9b``, ``9b-npu``) keep their
+    previous command: the tuning flags are rejected, while ``--ubatch``/``--batch``
+    stay the general serve flags they always were. Their preset ``xdna`` key is
+    still honored (``9b`` is the plain-Vulkan fast path).
     """
-    supports_tuning = bool(
-        preset and ("xdna" in preset or preset.get("name") in ("inkling", "qwen4-35b"))
-    )
+    supports_tuning = bool(preset and preset.get("moe", False))
     if not supports_tuning:
         requested = _inkling_tuning_requested(args)
         if getattr(args, "xdna", None) is not None:
@@ -655,7 +704,7 @@ def resolve_serve_tuning(
             "ubatch": int(args.ubatch) if getattr(args, "ubatch", None) is not None else 512,
             "batch": int(args.batch) if getattr(args, "batch", None) is not None else 2048,
             "flash_attn": "on",
-            "xdna": True,
+            "xdna": preset.get("xdna", True) is not False if preset else True,
         }
 
     preset = preset or {}
@@ -2098,6 +2147,7 @@ def build_serve_command(
     no_repack: bool = False,
     fit: str | None = None,
     allow_mlock: bool = False,
+    op_offload: bool | None = None,
 ) -> dict[str, Any]:
     """Build exact llama-server argv and GGML_XDNA_* environment for hybrid Vulkan0+XDNA0 serving."""
     sdir = Path(state_dir)
@@ -2148,6 +2198,8 @@ def build_serve_command(
         argv.extend(["-lzm", str(lazy_mode)])
     if no_repack:
         argv.append("-nr")
+    if op_offload is False:
+        argv.append("--no-op-offload")
     eff_fit = fit if fit is not None else ("off" if moe else None)
     if eff_fit is not None:
         argv.extend(["-fit", str(eff_fit)])
@@ -3097,7 +3149,8 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     ubatch = args.ubatch
     if ubatch is None:
         ubatch = int(preset["ubatch"]) if preset and preset.get("ubatch") is not None else 512
-    server, backend_so = select_serve_toolchain(preset, get_repo_root())
+    toolchain_notices: list[str] = []
+    server, backend_so = select_serve_toolchain(preset, get_repo_root(), notices=toolchain_notices)
     if args.assume_vulkan_nvfp4_scale:
         capable, reason = True, "--assume-vulkan-nvfp4-scale"
     else:
@@ -3136,13 +3189,19 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                 "ggml-xdna backend is not modeled: --no-xdna, the preset xdna=false key, "
                 "or an unavailable plugin disables XDNA_Host placement."
             )
+    report["llama_server"] = str(server) if server is not None else None
+    report["toolchain_notices"] = list(toolchain_notices)
     if args.json:
         print(json.dumps(report, indent=2))
     elif report["applicable"]:
         print(format_moe_preflight(report))
         print(f"  probe: {reason}")
+        for note in toolchain_notices:
+            print(f"  NOTE: {note}")
     else:
         print(f"{model_path.name}: no MoE expert tensors; --n-cpu-moe does not apply (see ctx-budget).")
+        for note in toolchain_notices:
+            print(f"  NOTE: {note}")
     return 0 if not report["applicable"] or report["fits"] else 2
 
 
@@ -3174,6 +3233,47 @@ def _dense_guard_needs(
     gtt_need = int(row["gpu_gtt_bytes"])
     anon_need = max(int(row["uma_total_bytes"]) - gtt_need, 0)
     return gtt_need, anon_need
+
+
+def dense_offload_warning(
+    model_path: str | Path,
+    ngl: int,
+    ctx: int,
+    kv_type: str,
+) -> str | None:
+    """V3-P1 dry-run check: warn when a dense model fits in GTT but leaves layers off it.
+
+    Uses ``compute_ctx_budget`` at ``block_count + 1`` (llama.cpp's "all layers"
+    ngl). Returns a warning string, or ``None`` when the header is unreadable,
+    the launch already covers every cache slot, or the model does not fit in GTT.
+    """
+    p = Path(model_path)
+    if not p.is_file():
+        return None
+    try:
+        gguf_meta = parse_gguf_metadata(p)
+    except CohercerError:
+        return None
+    meta = gguf_meta["metadata"]
+    arch = str(meta.get("general.architecture", "llama"))
+    block_count = int(meta.get(f"{arch}.block_count", 0) or 0)
+    if block_count <= 0:
+        return None
+    full_ngl = block_count + 1
+    if int(ngl) >= full_ngl:
+        return None
+    budget = compute_ctx_budget(
+        gguf_meta, ngl=full_ngl, kv_types=(kv_type,), tiers=(ctx,)
+    )
+    tiers = budget["evaluations"][kv_type]["tiers"]
+    if not tiers or tiers[0]["gtt_headroom_bytes"] is None or tiers[0]["gtt_headroom_bytes"] < 0:
+        return None
+    row = tiers[0]
+    return (
+        f"dense offload: --ngl {ngl} leaves {full_ngl - int(ngl)} of {full_ngl} cache slots off the GPU, "
+        f"but all {full_ngl} fit in GTT at ctx={ctx} ({kv_type}, {_fmt_gib(row['gpu_gtt_bytes'])} estimated). "
+        f"Plain Vulkan prefills much faster at --ngl {full_ngl} (see --preset 9b)."
+    )
 
 
 def _moe_guard_needs(
@@ -3242,10 +3342,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
     ubatch, batch = tuning["ubatch"], tuning["batch"]
     load_xdna = tuning["xdna"]
 
-    llama_server, backend_so = select_serve_toolchain(preset, repo_root)
+    notices: list[str] = []
+    guard_warnings: list[str] = []
+    llama_server, backend_so = select_serve_toolchain(preset, repo_root, notices=notices)
     moe_mode = is_moe_model_mode(preset, model_path)
     requires_mmap = bool(preset and preset.get("requires_mmap"))
-    guard_warnings: list[str] = []
     if moe_mode or requires_mmap:
         guard_warnings.extend(
             check_moe_load_guard(args.extra_arg, os.environ, force=bool(args.force))
@@ -3264,6 +3365,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
         # CPU-MoE flag is still validated and passed through to llama-server.
         _user_cpu_moe_from_args(args.n_cpu_moe, args.extra_arg)
         n_cpu_moe, moe_report = args.n_cpu_moe, None
+
+    if not moe_mode:
+        offload_warning = dense_offload_warning(model_path, ngl=ngl, ctx=ctx, kv_type=kv_type)
+        if offload_warning:
+            print(f"warning: {offload_warning}", file=sys.stderr)
+            notices.append(offload_warning)
 
     # MoE modes use the expert-aware preflight above; the dense check below would
     # count CPU-kept experts against GTT.
@@ -3323,12 +3430,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
         no_repack=no_repack_arg,
         fit=fit_arg,
         allow_mlock=bool(args.force and (moe_mode or requires_mmap)),
+        op_offload=(preset.get("op_offload") if preset else None),
     )
     if moe_mode or requires_mmap:
         guard_warnings.extend(
             check_moe_load_guard(None, plan["env"], force=bool(args.force))
         )
-    notices = _xdna_env_notices(load_xdna, plan["env"])
+    notices.extend(_xdna_env_notices(load_xdna, plan["env"]))
     notices.extend(guard_warnings)
 
     # §7.1 launch guard integration
@@ -3948,7 +4056,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.set_defaults(func=cmd_install)
 
     p_ctx = sub.add_parser("ctx-budget", help="Compute exact GTT/UMA memory budgets and context tiers from GGUF header.")
-    p_ctx.add_argument("--model", required=True, help="GGUF file path or preset alias (27b, 9b).")
+    p_ctx.add_argument("--model", required=True, help="GGUF file path or preset alias (27b, 9b, 9b-npu).")
     p_ctx.add_argument("--ngl", type=int, default=None, help="GPU offload layers (defaults to preset or block_count).")
     p_ctx.add_argument("--kv-type", choices=("q8_0", "f16", "q4_0", "all"), default="all", help="KV cache quantization type.")
     p_ctx.add_argument("--json", action="store_true", help="Emit JSON output.")
@@ -3988,7 +4096,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument(
         "--preset",
         choices=("auto", *PRESETS),
-        help="Built-in model preset (auto, 27b, 9b, inkling, qwen4-35b; default: auto when --model is omitted).",
+        help="Built-in model preset (auto, 27b, 9b, 9b-npu, inkling, qwen4-35b; default: auto when --model is omitted).",
     )
     p_srv.add_argument("--model", help="Explicit path to GGUF model file.")
     p_srv.add_argument("--profile", help="GGML_XDNA_PROFILE override (default: preset profile or auto).")

@@ -185,9 +185,11 @@ class PresetContractTests(InklingTuningBase):
         self.assertIs(inkling["xdna"], True)
 
     def test_qwen_presets_have_no_tuning_keys(self) -> None:
+        # ``xdna`` is the only backend key a dense preset may carry: 9b is the
+        # plain-Vulkan fast path and 9b-npu keeps the hybrid NPU demo.
         for key in ("threads", "threads_batch", "cpu_affinity", "ubatch", "batch",
-                    "flash_attn", "xdna"):
-            for preset_key in ("27b", "9b"):
+                    "flash_attn", "load_mode", "lazy_mode", "no_repack"):
+            for preset_key in ("27b", "9b", "9b-npu"):
                 self.assertNotIn(key, self.coh.PRESETS[preset_key], f"{preset_key}.{key}")
 
     def test_inkling_default_uses_derived_physical_core_pinning(self) -> None:
@@ -519,7 +521,7 @@ class InklingTuningResolutionTests(InklingTuningBase):
                     self.coh._coerce_cpu_affinity(bad_strict)
 
     def test_qwen_dry_run_json_has_no_inkling_keys(self) -> None:
-        for preset_key in ("27b", "9b"):
+        for preset_key in ("27b", "9b", "9b-npu"):
             with self.subTest(preset=preset_key):
                 rc, plan, err = self._dry_run([], preset_key=preset_key)
                 self.assertEqual(rc, 0, err)

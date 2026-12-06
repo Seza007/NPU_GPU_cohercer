@@ -305,7 +305,14 @@ class MoeSelectionTests(_Base):
         self.assertEqual(len(report["rows"]), 5)
         self.assertEqual(row["expert_override_bytes"], 3 * GIB)
         self.assertEqual((row["vulkan0_bytes"], row["vulkan_host_bytes"], row["cpu_bytes"]), (GIB, 0, 4 * GIB))
-        self.assertEqual(row["gtt_need_bytes"], GIB + report["kv"]["bytes"] + GIB // 2)
+        # 4 GiB weights minus 3 overridden experts = 1 GiB Vulkan0, plus KV and the
+        # 1 GiB compute margin (Q6/Q7 raised it from 0.5 GiB; see the header comment
+        # on MOE_COMPUTE_MARGIN_BYTES).
+        self.assertEqual(row["gtt_need_bytes"], GIB + report["kv"]["bytes"] + report["compute_margin_bytes"])
+        self.assertEqual(
+            row["gtt_need_bytes"], GIB + report["kv"]["bytes"] + GIB,
+            "GTT need = Vulkan0 1 GiB + KV + 1 GiB compute margin",
+        )
         self.assertEqual(row["ram_need_bytes"], 4 * GIB + GIB // 2)
         self.assertEqual(report["selected_n"], 0)
 
@@ -319,10 +326,14 @@ class MoeSelectionTests(_Base):
 
     def test_picks_smallest_fitting_n(self) -> None:
         report = self._run(3 * GIB, 8 * GIB)
-        self.assertEqual(report["selected_n"], 2)
+        # Each N frees exactly 1 GiB of experts from Vulkan0. GTT need at N = (4-N) GiB
+        # Vulkan0 + ~1 MiB KV + 1 GiB compute margin, so N=2 asks for 3.001 GiB > 3 GiB
+        # and N=3 (1 GiB + 1 GiB + KV) is the smallest that fits the 3 GiB free GTT.
+        self.assertEqual(report["selected_n"], 3)
         self.assertTrue(report["fits"])
-        self.assertFalse(report["rows"][1]["fits"])
-        self.assertIn("Selected: --n-cpu-moe 2", self.coh.format_moe_preflight(report))
+        self.assertFalse(report["rows"][2]["fits"])
+        self.assertTrue(report["rows"][3]["fits"])
+        self.assertIn("Selected: --n-cpu-moe 3", self.coh.format_moe_preflight(report))
 
     def test_no_fit_reports_closest(self) -> None:
         report = self._run(2 * GIB, 2 * GIB)
@@ -344,7 +355,10 @@ class MoeSelectionTests(_Base):
 
     def test_gtt_and_ram_share_physical_memory(self) -> None:
         # Each limit holds alone, but the sum exceeds MemAvailable.
-        report = self._run(5 * GIB, 6 * GIB)
+        # Row 0: GTT need = 4 GiB Vulkan0 + 1 GiB compute margin + KV (~5.001 GiB) <= 6 GiB,
+        # RAM need = 1 GiB CPU token_embd + 0.5 GiB RAM margin = 1.5 GiB <= 6 GiB, but
+        # GTT + RAM = ~6.5 GiB > 6 GiB MemAvailable.
+        report = self._run(6 * GIB, 6 * GIB)
         self.assertIsNone(report["selected_n"])
         row = report["rows"][0]
         self.assertEqual((row["gtt_short_bytes"], row["ram_short_bytes"]), (0, 0))
@@ -432,10 +446,16 @@ class PlacementTests(_Base):
         self.assertEqual(base["gtt_need_bytes"] - row["gtt_need_bytes"], 2 * size)
         self.assertEqual(row["ram_need_bytes"] - base["ram_need_bytes"], 2 * size)
         self.assertTrue(any("XDNA_Host" in n for n in on["notes"]))
+        # N=1 moves one expert to XDNA_Host (RAM), leaving one expert on Vulkan0:
+        # GTT need = size (one expert) + 1 GiB compute margin + KV. Free GTT is set
+        # just above that, so N=1 is the smallest fit; N=0 keeps both experts on
+        # Vulkan0 (2 * size + 1 GiB margin) and does not fit.
         tight = self.coh.compute_moe_preflight(
-            gguf, 1024, "q8_0", GIB // 2 + size + MIB * 4, 64 * GIB, xdna=True, claim_mul_mat_id=True,
+            gguf, 1024, "q8_0", GIB + size + MIB * 4, 64 * GIB, xdna=True, claim_mul_mat_id=True,
         )
         self.assertEqual(tight["selected_n"], 1)
+        self.assertLessEqual(tight["rows"][1]["gtt_need_bytes"], tight["gtt_free_bytes"])
+        self.assertGreater(tight["rows"][0]["gtt_need_bytes"], tight["gtt_free_bytes"])
 
     def test_xdna_active_needs_an_enabled_plugin(self) -> None:
         so = self.tmp / "libggml-xdna.so"
@@ -525,7 +545,9 @@ class HostReaderTests(_Base):
             report = self.coh.run_moe_preflight(model, ctx=1024, kv_type="q8_0", no_host=True)
         self.assertEqual(report["gtt_free_bytes"], 3 * GIB)
         self.assertEqual(report["mem_available_bytes"], 8 * GIB)
-        self.assertEqual(report["selected_n"], 2)
+        # Same arithmetic as test_picks_smallest_fitting_n: with a 1 GiB compute margin
+        # N=2 needs 3.001 GiB GTT (> the 3 GiB free) and N=3 is the smallest fit.
+        self.assertEqual(report["selected_n"], 3)
 
 
 class CpuMoeArgumentTests(_Base):
@@ -552,6 +574,18 @@ class CpuMoeArgumentTests(_Base):
         self.assertEqual(argv[argv.index("--n-cpu-moe") + 1], "1")
         self.assertNotIn("--n-cpu-moe", self._argv(n_cpu_moe=4, extra_args=["--cpu-moe"]))
 
+    def test_op_offload_false_emits_no_op_offload(self) -> None:
+        # Q7: --no-op-offload lifts pp512 228.6 vs 197.4 t/s at N=8 with equal tg, so
+        # qwen4-35b declares op_offload=False. The flag is emitted only for False.
+        self.assertNotIn("--no-op-offload", self._argv())
+        self.assertNotIn("--no-op-offload", self._argv(op_offload=True))
+        self.assertIn("--no-op-offload", self._argv(op_offload=False))
+        self.assertIn("--no-op-offload", self._argv(op_offload=self.coh.PRESETS["qwen4-35b"]["op_offload"]))
+        # Only qwen4-35b opts into it; every other preset leaves op-offload on.
+        self.assertIs(self.coh.PRESETS["qwen4-35b"]["op_offload"], False)
+        for key in ("27b", "9b", "9b-npu", "inkling"):
+            self.assertIsNot(self.coh.PRESETS[key].get("op_offload"), False, key)
+
 
 class PreflightCliTests(_Base):
     def _serve(self, *extra: str) -> tuple[int, dict, str]:
@@ -568,7 +602,7 @@ class PreflightCliTests(_Base):
         with self._fake_host(3 * GIB, 8 * GIB):
             rc, out, _ = self._main(["preflight", "--model", model, "--no-host"])
             self.assertEqual(rc, 0)
-            self.assertIn("Selected: --n-cpu-moe 2", out)
+            self.assertIn("Selected: --n-cpu-moe 3", out)
             self.assertIn("probe:", out)
             rc, out, _ = self._main(["preflight", "--model", model, "--no-host", "--n-cpu-moe", "0", "--json"])
             self.assertEqual(rc, 2)
@@ -578,12 +612,30 @@ class PreflightCliTests(_Base):
         self.assertEqual(rc, 2)
         self.assertIn("NO N FITS", out)
 
+    def test_preflight_json_carries_toolchain_notices(self) -> None:
+        model = str(self._model())
+        notice = "llama_tree=qwen4: fallback notice"
+
+        def fake_select(preset, repo_root, notices=None):
+            if notices is not None:
+                notices.append(notice)
+            return Path("llama-server"), Path("libggml-xdna.so")
+
+        with self._fake_host(3 * GIB, 8 * GIB), mock.patch.object(
+            self.coh, "select_serve_toolchain", side_effect=fake_select
+        ):
+            rc, out, _ = self._main(["preflight", "--model", model, "--no-host", "--json"])
+        self.assertEqual(rc, 0)
+        report = json.loads(out)
+        self.assertEqual(report["toolchain_notices"], [notice])
+        self.assertEqual(report["llama_server"], "llama-server")
+
     def test_serve_dry_run_adds_selected_n(self) -> None:
         rc, plan, err = self._serve()
         self.assertEqual(rc, 0, err)
         argv = plan["argv"]
-        self.assertEqual(argv[argv.index("--n-cpu-moe") + 1], "2")
-        self.assertEqual(plan["moe_preflight"]["selected_n"], 2)
+        self.assertEqual(argv[argv.index("--n-cpu-moe") + 1], "3")
+        self.assertEqual(plan["moe_preflight"]["selected_n"], 3)
         self.assertIn("MoE preflight", err)
         self.assertFalse((self.tmp / "state").exists())
 
@@ -754,6 +806,105 @@ class ServeModeRoutingTests(_Base):
         self.assertFalse(self.coh.is_moe_model_mode(None, None))
 
 
+class InklingMmapPresetTests(_Base):
+    """V3-P2: the inkling preset carries the Qwen4 load-mode block."""
+
+    QWEN4_LOAD_KEYS = ("load_mode", "lazy_mode", "no_repack", "fit", "requires_mmap")
+
+    def test_preset_declares_the_qwen4_load_mode_block(self) -> None:
+        inkling = self.coh.PRESETS["inkling"]
+        self.assertEqual(inkling["load_mode"], "mmap")
+        self.assertEqual(inkling["lazy_mode"], "on")
+        self.assertIs(inkling["no_repack"], True)
+        self.assertEqual(inkling["fit"], "off")
+        self.assertIs(inkling["requires_mmap"], True)
+        # Same keys, same values as the Qwen4 preset block.
+        qwen4 = self.coh.PRESETS["qwen4-35b"]
+        for key in self.QWEN4_LOAD_KEYS:
+            self.assertEqual(inkling[key], qwen4[key], key)
+
+    def test_preflight_and_serve_both_use_mmap_placement(self) -> None:
+        preset = self.coh.PRESETS["inkling"]
+        captured: dict = {}
+
+        def _fake_run(model_path, **kwargs):
+            captured.update(kwargs)
+            return {
+                "applicable": True, "fits": True, "selected_n": 0, "best_effort_n": 0,
+                "notes": [], "warnings": [],
+            }
+
+        with (
+            mock.patch.object(
+                self.coh, "resolve_model_and_preset",
+                return_value=(self.tmp / "fake.gguf", preset),
+            ),
+            mock.patch.object(
+                self.coh, "select_serve_toolchain",
+                return_value=(Path("llama-server"), Path("/repo/libggml-xdna.so")),
+            ),
+            mock.patch.object(self.coh, "run_moe_preflight", side_effect=_fake_run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = self.coh.main(["preflight", "--preset", "inkling", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(captured["mmap"])
+        self.assertEqual(captured["lazy_mode"], "on")
+        self.assertFalse(captured["repack"])
+
+        argv = self.coh.build_serve_command(
+            "llama-server", "m.gguf", "b.so", self.tmp, 99, 32768,
+            moe=True,
+            load_mode=preset["load_mode"],
+            lazy_mode=preset["lazy_mode"],
+            no_repack=preset["no_repack"],
+            fit=preset["fit"],
+        )["argv"]
+        for flag, val in (("-lm", "mmap"), ("-lzm", "on"), ("-fit", "off")):
+            self.assertEqual(argv[argv.index(flag) + 1], val)
+        self.assertIn("-nr", argv)
+
+    def test_mmap_placement_moves_experts_out_of_gtt(self) -> None:
+        model = str(self._model())
+        with self._fake_host(64 * GIB, 64 * GIB):
+            mmap = self.coh.compute_moe_preflight(
+                self.coh.read_gguf_model_tensors(model), 1024, "q8_0", 64 * GIB, 64 * GIB,
+                mmap=True, no_host=True, lazy_mode="on", repack=False, explicit_n=2,
+            )
+            anon = self.coh.compute_moe_preflight(
+                self.coh.read_gguf_model_tensors(model), 1024, "q8_0", 64 * GIB, 64 * GIB,
+                mmap=False, no_host=False, explicit_n=2,
+            )
+        self.assertGreater(mmap["explicit"]["file_backed_bytes"], 0)
+        self.assertEqual(mmap["explicit"]["vulkan_host_bytes"], 0)
+        self.assertEqual(mmap["explicit"]["cpu_repack_anon_bytes"], 0)
+        self.assertEqual(anon["explicit"]["vulkan_host_bytes"], 2 * GIB)
+        self.assertLess(mmap["explicit"]["gtt_need_bytes"], anon["explicit"]["gtt_need_bytes"])
+
+    def test_serve_refuses_a_no_fit_inkling_launch_unless_forced(self) -> None:
+        model = str(self._model())
+        for extra in ([], ["--force"]):
+            with self.subTest(extra=extra):
+                with self._fake_host(GIB, GIB):
+                    rc, _, err = self._main(
+                        ["serve", "--preset", "inkling", "--model", model, "--dry-run", *extra]
+                    )
+                self.assertEqual(rc, 1 if not extra else 0, err)
+                if not extra:
+                    self.assertIn("shortfall", err)
+
+    def test_requires_mmap_preset_keeps_rule6_guard(self) -> None:
+        for extra in (["--extra-arg=--no-mmap"], ["--extra-arg=-lm", "--extra-arg=none"]):
+            with self.subTest(extra=extra):
+                with self._fake_host(64 * GIB, 64 * GIB):
+                    rc, _, err = self._main(
+                        ["serve", "--preset", "inkling", "--model", str(self._model()),
+                         "--dry-run", *extra]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertIn("Rule 6", err)
+
+
 class Qwen4PreflightTests(_Base):
     """WP-W1: Q1/Q2 preflight routing on Q0 Qwen4 fixtures + MoE preset no-fit refusals."""
 
@@ -792,7 +943,20 @@ class Qwen4PreflightTests(_Base):
             )
             self.assertTrue(r_iq2["applicable"])
             self.assertTrue(r_iq2["fits"])
-            self.assertIn(r_iq2["selected_n"], (11, 12, 13))
+            # With the Q6/Q7 1 GiB compute margin, N=13 needs 10.02 GiB GTT (> the
+            # 10 GiB free) and N=14 needs 9.78 GiB (experts + KV + 1 GiB margin <= cap).
+            # Measured safe region from WP-Q7 is N>=8 at 4k ctx; the estimate sits above it.
+            self.assertEqual(r_iq2["selected_n"], 14)
+            self.assertGreaterEqual(r_iq2["selected_n"], 8)
+            self.assertEqual(r_iq2["compute_margin_bytes"], GIB)
+            self.assertLessEqual(
+                r_iq2["rows"][r_iq2["selected_n"]]["gtt_need_bytes"], r_iq2["gtt_free_bytes"],
+                "selected N's GTT need (weights + KV + margin) must fit the free GTT cap",
+            )
+            self.assertGreater(
+                r_iq2["rows"][r_iq2["selected_n"] - 1]["gtt_need_bytes"], r_iq2["gtt_free_bytes"],
+                "the next smaller N must not fit, so the selection is the smallest",
+            )
             self.assertEqual(r_iq2["kv"]["attn_layers"], 10)
             self.assertEqual(r_iq2["kv"]["recurrent_layers"], 30)
             self.assertGreater(r_iq2["kv"]["indexer_bytes"], 0)
@@ -820,7 +984,15 @@ class Qwen4PreflightTests(_Base):
                 xdna=False,
             )
             self.assertTrue(r_iq3["fits"])
-            self.assertEqual(r_iq3["selected_n"], 17)
+            # Same 1 GiB margin: N=18 needs 10.06 GiB GTT (> 10 GiB free), N=19 needs
+            # 9.77 GiB, so 19 is the smallest fit.
+            self.assertEqual(r_iq3["selected_n"], 19)
+            self.assertLessEqual(
+                r_iq3["rows"][r_iq3["selected_n"]]["gtt_need_bytes"], r_iq3["gtt_free_bytes"]
+            )
+            self.assertGreater(
+                r_iq3["rows"][r_iq3["selected_n"] - 1]["gtt_need_bytes"], r_iq3["gtt_free_bytes"]
+            )
             row3 = r_iq3["rows"][r_iq3["selected_n"]]
             self.assertLessEqual(
                 row3["gtt_need_bytes"] + row3["anon_need_bytes"] + row3["hot_cpu_file_bytes"],

@@ -824,10 +824,233 @@ class CohercerServeModeRoutingTests(unittest.TestCase):
     def test_presets_declare_explicit_moe_mode(self) -> None:
         self.assertFalse(self.coh.PRESETS["27b"]["moe"])
         self.assertFalse(self.coh.PRESETS["9b"]["moe"])
+        self.assertFalse(self.coh.PRESETS["9b-npu"]["moe"])
         self.assertTrue(self.coh.PRESETS["inkling"]["moe"])
         self.assertTrue(self.coh.PRESETS["qwen4-35b"]["moe"])
         self.assertFalse(self.coh.PRESETS["qwen4-35b"]["xdna"])
         self.assertTrue(self.coh.PRESETS["qwen4-35b"]["requires_mmap"])
+        self.assertTrue(self.coh.PRESETS["inkling"]["requires_mmap"])
+
+
+class V3PresetAndRoutingTests(unittest.TestCase):
+    """V3-P1 (9b fast path / 9b-npu hybrid) and Qwen4 tree routing."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.coh = _load_cohercer()
+
+    def setUp(self) -> None:
+        for key in (
+            "LLAMA_ARG_N_CPU_MOE",
+            "LLAMA_ARG_CPU_MOE",
+            "LLAMA_ARG_LOAD_MODE",
+            "LLAMA_ARG_LAZY_MODE",
+            "LLAMA_ARG_MLOCK",
+            "LLAMA_ARG_MMAP",
+            "LLAMA_ARG_DIO",
+            "LLAMA_CPP_DIR",
+            "GGML_BACKEND_PATH",
+            "GGML_XDNA_MODE",
+            "GGML_XDNA_CLAIM_MUL_MAT_ID",
+            "COHERCER_MODELS_DIR",
+        ):
+            os.environ.pop(key, None)
+
+    def test_9b_is_the_plain_vulkan_fast_path_and_9b_npu_keeps_the_hybrid(self) -> None:
+        fast = self.coh.PRESETS["9b"]
+        hybrid = self.coh.PRESETS["9b-npu"]
+        self.assertEqual((fast["ngl"], fast["xdna"]), (99, False))
+        self.assertEqual((hybrid["ngl"], hybrid["xdna"]), (16, True))
+        for key in ("ctx", "kv_type", "profile", "alias", "moe", "preferred_filename", "globs"):
+            self.assertEqual(fast[key], hybrid[key], key)
+
+    def test_9b_gguf_resolves_to_the_fast_path_preset_by_default(self) -> None:
+        preset = self.coh._match_preset_from_filename(
+            Path("/models/Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf")
+        )
+        self.assertIs(preset, self.coh.PRESETS["9b"])
+        with tempfile.TemporaryDirectory(prefix="cohercer_9b_resolve_") as td:
+            mdir = Path(td)
+            gguf = mdir / "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf"
+            gguf.write_bytes(b"GGUF")
+            path, resolved = self.coh.resolve_model_and_preset(
+                model_arg=str(gguf), models_dirs=[mdir]
+            )
+            self.assertEqual(path, gguf)
+            self.assertIs(resolved, self.coh.PRESETS["9b"])
+            # --preset auto also lands on the fast path, not the hybrid demo.
+            self.assertEqual(self.coh.select_auto_preset(14 * GIB, [mdir]), "9b")
+
+    def _dry_run(self, preset_key: str, model_path: Path | None = None) -> dict:
+        preset = self.coh.PRESETS[preset_key]
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(
+                self.coh, "resolve_model_and_preset",
+                return_value=(model_path or Path("/models/fake.gguf"), preset),
+            ),
+            mock.patch.object(
+                self.coh, "select_serve_toolchain",
+                return_value=(Path("llama-server"), Path("/repo/libggml-xdna.so")),
+            ),
+            mock.patch.object(self.coh, "read_mem_available_bytes", return_value=20 * GIB),
+            mock.patch.object(self.coh, "probe_systemd_run", return_value=True),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = self.coh.main(["serve", "--preset", preset_key, "--dry-run", "--json"])
+        self.assertEqual(rc, 0, err.getvalue())
+        return json.loads(out.getvalue())
+
+    def test_9b_dry_run_is_plain_vulkan_and_9b_npu_loads_xdna(self) -> None:
+        fast = self._dry_run("9b")
+        self.assertTrue(_has_pair(fast["argv"], "-ngl", "99"))
+        self.assertEqual(fast["env"], {})
+        for key in self.coh.XDNA_ENV_KEYS:
+            self.assertNotIn(key, fast["env"])
+        self.assertNotIn("xdna", fast)
+
+        hybrid = self._dry_run("9b-npu")
+        self.assertTrue(_has_pair(hybrid["argv"], "-ngl", "16"))
+        self.assertEqual(hybrid["env"]["GGML_XDNA_MODE"], "accel")
+        self.assertEqual(hybrid["env"]["GGML_XDNA_PROFILE"], "qwen35-9b")
+        self.assertIn("GGML_BACKEND_PATH", hybrid["env"])
+
+    def test_dense_offload_check_warns_only_when_layers_fit_in_gtt(self) -> None:
+        metadata: list[tuple[str, object]] = [
+            ("general.architecture", "qwen35"),
+            ("general.name", "Synthetic-9B"),
+            ("qwen35.context_length", 262144),
+            ("qwen35.block_count", 32),
+            ("qwen35.embedding_length", 4096),
+            ("qwen35.attention.head_count", 16),
+            ("qwen35.attention.head_count_kv", 4),
+            ("qwen35.attention.key_length", 256),
+            ("qwen35.attention.value_length", 256),
+            ("qwen35.full_attention_interval", 4),
+        ]
+        with tempfile.TemporaryDirectory(prefix="cohercer_offload_") as td:
+            model = Path(td) / "synthetic-9b.gguf"
+            model.write_bytes(_build_gguf_v3_bytes(metadata, n_tensors=1))
+            os.truncate(model, int(5.24 * GIB))
+            run = self.coh.dense_offload_warning
+            with mock.patch.object(
+                self.coh, "read_gpu_memory_info",
+                return_value={"gtt_total_bytes": int(11.38 * GIB)},
+            ):
+                warning = run(model, ngl=16, ctx=32768, kv_type="q8_0")
+                self.assertIsNotNone(warning)
+                self.assertIn("--ngl 33", warning)
+                # All layers offloaded: nothing to warn about.
+                self.assertIsNone(run(model, ngl=99, ctx=32768, kv_type="q8_0"))
+            # Does not fit GTT even with every slot on the GPU: no warning.
+            with mock.patch.object(
+                self.coh, "read_gpu_memory_info",
+                return_value={"gtt_total_bytes": int(6 * GIB)},
+            ):
+                self.assertIsNone(run(model, ngl=16, ctx=32768, kv_type="q8_0"))
+            self.assertIsNone(run(Path(td) / "missing.gguf", ngl=16, ctx=32768, kv_type="q8_0"))
+
+    def test_9b_npu_dry_run_reports_dense_offload_notice(self) -> None:
+        metadata: list[tuple[str, object]] = [
+            ("general.architecture", "qwen35"),
+            ("general.name", "Synthetic-9B"),
+            ("qwen35.context_length", 262144),
+            ("qwen35.block_count", 32),
+            ("qwen35.embedding_length", 4096),
+            ("qwen35.attention.head_count", 16),
+            ("qwen35.attention.head_count_kv", 4),
+            ("qwen35.attention.key_length", 256),
+            ("qwen35.attention.value_length", 256),
+            ("qwen35.full_attention_interval", 4),
+        ]
+        with tempfile.TemporaryDirectory(prefix="cohercer_offload_cli_") as td:
+            model = Path(td) / "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf"
+            model.write_bytes(_build_gguf_v3_bytes(metadata, n_tensors=1))
+            os.truncate(model, int(5.24 * GIB))
+            with mock.patch.object(
+                self.coh, "read_gpu_memory_info",
+                return_value={"gtt_total_bytes": int(11.38 * GIB)},
+            ):
+                plan = self._dry_run("9b-npu", model_path=model)
+            self.assertTrue(
+                any("dense offload" in n for n in plan.get("notices", [])), plan.get("notices")
+            )
+            self.assertTrue(_has_pair(plan["argv"], "-ngl", "16"))
+
+    def test_min_n_and_t2_env_keys_are_kept_with_xdna_and_dropped_without(self) -> None:
+        # The ggml-xdna plugin reads per-type MIN_N gates (plus the T2 stream cache)
+        # at load time, so serve must keep inherited copies when XDNA is enabled and
+        # strip them when it is not (otherwise a stock launch inherits the plugin env).
+        min_n_keys = (
+            "GGML_XDNA_MIN_N",
+            "GGML_XDNA_MIN_N_Q4_K",
+            "GGML_XDNA_MIN_N_Q5_K",
+            "GGML_XDNA_MIN_N_Q6_K",
+            "GGML_XDNA_MIN_N_Q4_0",
+            "GGML_XDNA_MIN_N_Q8_0",
+            "GGML_XDNA_MIN_N_BF16",
+            "GGML_XDNA_MIN_N_F16",
+        )
+        for key in (*min_n_keys, "GGML_XDNA_T2_STREAM_CACHE"):
+            self.assertIn(key, self.coh.XDNA_ENV_KEYS)
+        self.assertTrue(all(key.startswith("GGML_XDNA_MIN_N") for key in min_n_keys))
+
+        inherited = {key: "8" for key in min_n_keys}
+        inherited["GGML_XDNA_T2_STREAM_CACHE"] = "1"
+        inherited["GGML_BACKEND_PATH"] = "/repo/libggml-xdna.so"
+
+        # xdna on: nothing is reported for dropping or overriding, so the child keeps them.
+        self.assertEqual(
+            self.coh._xdna_env_notices(
+                True, {"GGML_BACKEND_PATH": "/repo/libggml-xdna.so"}, env=dict(inherited)
+            ),
+            [],
+        )
+        # xdna off: the note lists every inherited MIN_N/T2 key as dropped.
+        notes = self.coh._xdna_env_notices(False, {}, env=dict(inherited))
+        dropped = next(note for note in notes if "dropping inherited" in note and "BACKEND" not in note)
+        for key in (*min_n_keys, "GGML_XDNA_T2_STREAM_CACHE"):
+            self.assertIn(key, dropped)
+
+    def test_qwen4_routes_to_its_own_tree_and_falls_back_with_a_notice(self) -> None:
+        self.assertEqual(self.coh.PRESETS["qwen4-35b"]["llama_tree"], "qwen4")
+        with tempfile.TemporaryDirectory(prefix="cohercer_trees_") as td:
+            home = Path(td)
+            for tree in ("llama.cpp", "llama.cpp-inkling"):
+                bin_dir = home / tree / "build" / "bin"
+                bin_dir.mkdir(parents=True)
+                (bin_dir / "llama-server").write_text("")
+            repo = self.coh.get_repo_root()
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                notices: list[str] = []
+                server, backend = self.coh.select_serve_toolchain(
+                    self.coh.PRESETS["qwen4-35b"], repo, notices=notices
+                )
+                self.assertEqual(server, home / "llama.cpp-inkling" / "build" / "bin" / "llama-server")
+                self.assertEqual(backend, repo / "ggml-xdna" / "build-v3" / "libggml-xdna.so")
+                self.assertTrue(any("llama_tree=qwen4" in n for n in notices), notices)
+
+                qwen4_bin = home / "llama.cpp-qwen4" / "build" / "bin"
+                qwen4_bin.mkdir(parents=True)
+                (qwen4_bin / "llama-server").write_text("")
+                notices = []
+                server, backend = self.coh.select_serve_toolchain(
+                    self.coh.PRESETS["qwen4-35b"], repo, notices=notices
+                )
+                self.assertEqual(server, qwen4_bin / "llama-server")
+                self.assertEqual(notices, [])
+
+                # LLAMA_CPP_DIR / GGML_BACKEND_PATH still win over the tree.
+                with mock.patch.dict(os.environ, {
+                    "LLAMA_CPP_DIR": str(home / "llama.cpp"),
+                    "GGML_BACKEND_PATH": "/custom/libggml-xdna.so",
+                }):
+                    server, backend = self.coh.select_serve_toolchain(
+                        self.coh.PRESETS["qwen4-35b"], repo
+                    )
+                self.assertEqual(server, home / "llama.cpp" / "build" / "bin" / "llama-server")
+                self.assertEqual(backend, Path("/custom/libggml-xdna.so"))
 
 
 class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
@@ -1039,10 +1262,16 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
             self.assertTrue(_has_pair(argv2, flag, val), (flag, val, argv2))
         self.assertIn("-nr", argv2)
         ncmoe2 = int(argv2[argv2.index("--n-cpu-moe") + 1])
-        self.assertIn(ncmoe2, (11, 12, 13))
+        # Q6/Q7 raised the preflight compute margin to 1 GiB, so at ctx 32768 the
+        # smallest N whose GTT need (experts + KV + 1 GiB) fits 10.0 GiB free is 14.
+        self.assertEqual(ncmoe2, 14)
+        # qwen4-35b sets op_offload=False (Q7 A/B), so the exact flag reaches argv.
+        self.assertIn("--no-op-offload", argv2)
 
+        # N=19 keeps ~6.5 GiB of hot CPU-mapped experts, so §7.1 needs
+        # live MemAvailable >= gtt + anon + hot + guard margin (~18.8 GiB).
         rc3, plan3, err3 = self._run_qwen4_dry_run(
-            "qwen4_35b_a3b_iq3_xxs.header.json", mem_available_bytes=int(18.5 * GIB)
+            "qwen4_35b_a3b_iq3_xxs.header.json", mem_available_bytes=int(19.5 * GIB)
         )
         self.assertEqual(rc3, 0, err3)
         self.assertEqual(plan3["env"], {})
@@ -1052,7 +1281,9 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
         self.assertIn("-nr", argv3)
         self.assertTrue(_has_pair(argv3, "-fit", "off"))
         ncmoe3 = int(argv3[argv3.index("--n-cpu-moe") + 1])
-        self.assertEqual(ncmoe3, 17)
+        # Same 1 GiB margin on the IQ3_XXS fixture: N=19 is the smallest GTT fit.
+        self.assertEqual(ncmoe3, 19)
+        self.assertIn("--no-op-offload", argv3)
 
     def test_qwen4_refuses_at_12_5_gib_with_shortfall(self) -> None:
         rc, _, err = self._run_qwen4_dry_run(
