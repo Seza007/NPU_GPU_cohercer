@@ -1,0 +1,1 @@
+error: --no-xdna is only supported with --preset inkling or qwen4-35b (preset CPU threads, affinity, flash-attention, and backend loading).

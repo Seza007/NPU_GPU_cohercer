@@ -1,0 +1,10 @@
+=== ngl=36 ===
+error: Launch guard refused (27b): scope_phys 6.239 GiB (6699222768 bytes) is below the required floor 8.213 GiB (8818244624 bytes): shortfall 1.973 GiB (2119021856 bytes). Free MemAvailable or move bytes out of GTT/CPU residency before launching.
+=== ngl=40 ===
+error: Launch guard refused (27b): scope_phys 5.237 GiB (5622791435 bytes) is below the required floor 7.251 GiB (7785169451 bytes): shortfall 2.014 GiB (2162378016 bytes). Free MemAvailable or move bytes out of GTT/CPU residency before launching.
+=== ngl=44 ===
+error: Launch guard refused (27b): scope_phys 4.265 GiB (4579275558 bytes) is below the required floor 6.288 GiB (6752094278 bytes): shortfall 2.024 GiB (2172818720 bytes). Free MemAvailable or move bytes out of GTT/CPU residency before launching.
+=== ngl=48 ===
+error: Launch guard refused (27b): scope_phys 3.303 GiB (3546200385 bytes) is below the required floor 5.326 GiB (5719019105 bytes): shortfall 2.024 GiB (2172818720 bytes). Free MemAvailable or move bytes out of GTT/CPU residency before launching.
+=== ngl=52 ===
+error: Launch guard refused (27b): scope_phys 2.319 GiB (2489593691 bytes) is below the required floor 4.364 GiB (4685943931 bytes): shortfall 2.046 GiB (2196350240 bytes). Free MemAvailable or move bytes out of GTT/CPU residency before launching.

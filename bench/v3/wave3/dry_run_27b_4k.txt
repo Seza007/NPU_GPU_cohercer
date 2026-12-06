@@ -1,0 +1,1 @@
+error: Launch guard refused (27b): scope_phys 6.150 GiB (6603727175 bytes) is below the required floor 8.242 GiB (8850056807 bytes): shortfall 2.092 GiB (2246329632 bytes). Free MemAvailable or move bytes out of GTT/CPU residency before launching.
