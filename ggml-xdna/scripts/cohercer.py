@@ -237,6 +237,8 @@ _MOE_EXPERT_TENSOR_RE = re.compile(r"^blk\.(\d+)\.ffn_(?:up|down|gate|gate_up)_(
 # Q6/Q7 (2026-12-06): Qwen4 IQ2_M ran ~0.48 GiB above the 0.5 GiB estimate
 # (N=6/7 hit 10.95-10.97 GiB GTT vs the 10.88 GiB stop rule), so the compute margin is 1 GiB.
 MOE_COMPUTE_MARGIN_BYTES = _GIB
+# Same value as xdna-memguard DEFAULT_MAX_GTT_BYTES (tools/memguard/src/cli.rs) and §7.2 rule 5.
+GTT_STOP_BYTES = int(10.88 * _GIB)
 MOE_RAM_MARGIN_BYTES = _GIB // 2
 DEFAULT_UMA_BUDGET_BYTES = int(18.25 * _GIB)
 GUARD_MARGIN_BYTES = _GIB
@@ -2098,6 +2100,10 @@ def run_moe_preflight(
     gguf = read_gguf_model_tensors(model_path)
     gpu = read_gpu_memory_info()
     total, used = gpu.get("gtt_total_bytes"), gpu.get("gtt_used_bytes")
+    # Fit against the memguard stop line (10.88 GiB), not the raw GTT size: Q7 wave 3 saw
+    # N=8 picked at 10.91 GiB need then stopped at 10.90 GiB peak.
+    if total is not None:
+        total = min(total, GTT_STOP_BYTES)
     gtt_free = max(total - used, 0) if total is not None and used is not None else None
     return compute_moe_preflight(
         gguf,

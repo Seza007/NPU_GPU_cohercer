@@ -1263,8 +1263,10 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
         self.assertIn("-nr", argv2)
         ncmoe2 = int(argv2[argv2.index("--n-cpu-moe") + 1])
         # Q6/Q7 raised the preflight compute margin to 1 GiB, so at ctx 32768 the
-        # smallest N whose GTT need (experts + KV + 1 GiB) fits 10.0 GiB free is 14.
-        self.assertEqual(ncmoe2, 14)
+        # Fit is against the 10.88 GiB stop line, not the 11.38 GiB GTT size: the mock uses
+        # 1.38 GiB, so 9.5 GiB is usable and the smallest N whose need (experts + KV + 1 GiB)
+        # fits is 16.
+        self.assertEqual(ncmoe2, 16)
         # qwen4-35b sets op_offload=False (Q7 A/B), so the exact flag reaches argv.
         self.assertIn("--no-op-offload", argv2)
 
@@ -1281,8 +1283,9 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
         self.assertIn("-nr", argv3)
         self.assertTrue(_has_pair(argv3, "-fit", "off"))
         ncmoe3 = int(argv3[argv3.index("--n-cpu-moe") + 1])
-        # Same 1 GiB margin on the IQ3_XXS fixture: N=19 is the smallest GTT fit.
-        self.assertEqual(ncmoe3, 19)
+        # Same 1 GiB margin and 10.88 GiB stop line on the IQ3_XXS fixture: N=20 is the
+        # smallest GTT fit.
+        self.assertEqual(ncmoe3, 20)
         self.assertIn("--no-op-offload", argv3)
 
     def test_qwen4_refuses_at_12_5_gib_with_shortfall(self) -> None:

@@ -549,6 +549,15 @@ class HostReaderTests(_Base):
         # N=2 needs 3.001 GiB GTT (> the 3 GiB free) and N=3 is the smallest fit.
         self.assertEqual(report["selected_n"], 3)
 
+    def test_run_preflight_caps_gtt_at_memguard_stop_line(self) -> None:
+        # _fake_host reports total = free + 1 GiB used. 11 GiB free means a 12 GiB GTT pool,
+        # but the fit must use the 10.88 GiB stop line: 10.88 - 1 = 9.88 GiB usable.
+        model = self._model()
+        with self._fake_host(11 * GIB, 8 * GIB):
+            report = self.coh.run_moe_preflight(model, ctx=1024, kv_type="q8_0", no_host=True)
+        self.assertEqual(report["gtt_free_bytes"], self.coh.GTT_STOP_BYTES - GIB)
+        self.assertEqual(self.coh.GTT_STOP_BYTES, int(10.88 * GIB))
+
 
 class CpuMoeArgumentTests(_Base):
     def test_parse_user_flags(self) -> None:
