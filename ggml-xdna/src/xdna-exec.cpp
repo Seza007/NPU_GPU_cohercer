@@ -71,6 +71,11 @@ struct StatsState {
     bool         atexit_set = false;
     uint64_t     generation = 1;
     uint64_t     dumped     = 0;
+    // WP-M2: staging BO bytes (ring, batch slots, a_pool, instruction BOs). Updated on
+    // every allocation/release; only emitted when v2 co-execution or the staging env
+    // flag is on (D7 option a), so the default v1.0.3 JSON stays byte-identical (I6).
+    uint64_t     staging_now  = 0;
+    uint64_t     staging_peak = 0;
     StatsShape   total;
     uint64_t     kernel_ns          = 0;
     uint64_t     fallback_no_bundle = 0;
@@ -122,7 +127,76 @@ std::string json_escape(const std::string & in) {
     return out;
 }
 
+// D7(a): the staging keys are opt-in even when telemetry is on, unless v2 co-execution
+// already widened the document. Accepts the same spellings as parse_env_bool().
+bool staging_stats_env_on() noexcept {
+    const char * v = std::getenv("GGML_XDNA_STATS_STAGING");
+    if (!v || !v[0]) {
+        return false;
+    }
+    std::string s(v);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s == "1" || s == "true" || s == "yes" || s == "on";
+}
+
 } // namespace
+
+// ============================================================================
+// WP-M2: staging BO byte accounting
+//
+// The staging rings are per-exec-engine but the counters are process-wide, so a
+// stats dump reports the live and high-water marks across every backend. These
+// helpers are hidden: the C++ tests link ggml-xdna-objs directly and exercise
+// them, while libggml-xdna.so gains no exported symbol (the plugin ABI is
+// unchanged). Updates happen only on BO allocation/release, never per op.
+// ============================================================================
+#if defined(__GNUC__)
+#    define XDNA_INTERNAL __attribute__((visibility("hidden")))
+#else
+#    define XDNA_INTERNAL
+#endif
+
+XDNA_INTERNAL void xdna_staging_add(uint64_t bytes) noexcept {
+    if (bytes == 0) {
+        return;
+    }
+    StatsState & s = stats_state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.staging_now += bytes;
+    if (s.staging_now > s.staging_peak) {
+        s.staging_peak = s.staging_now;
+    }
+}
+
+XDNA_INTERNAL void xdna_staging_sub(uint64_t bytes) noexcept {
+    if (bytes == 0) {
+        return;
+    }
+    StatsState & s = stats_state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    // Never underflow: a defensive reset after a partial teardown must not wrap.
+    s.staging_now = (s.staging_now >= bytes) ? (s.staging_now - bytes) : 0;
+}
+
+XDNA_INTERNAL void xdna_staging_replace(uint64_t old_bytes, uint64_t new_bytes) noexcept {
+    StatsState & s = stats_state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    // Model the transient overlap: the new BO is allocated before the old one is
+    // released, so now rises by new_bytes (capturing the high-water mark) before
+    // old_bytes is subtracted. Even replace(N, N) therefore sees the 2*N peak.
+    s.staging_now += new_bytes;
+    if (s.staging_now > s.staging_peak) {
+        s.staging_peak = s.staging_now;
+    }
+    s.staging_now = (s.staging_now >= old_bytes) ? (s.staging_now - old_bytes) : 0;
+}
+
+XDNA_INTERNAL void xdna_staging_snapshot(uint64_t & now, uint64_t & peak) noexcept {
+    StatsState & s = stats_state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    now  = s.staging_now;
+    peak = s.staging_peak;
+}
 
 void xdna_stats_init() noexcept {
     with_stats([](StatsState &) {});
@@ -257,6 +331,9 @@ void xdna_stats_dump() noexcept {
         }
         std::ostringstream j;
         j.imbue(std::locale::classic());
+        // v1.0.3 byte-identical output unless co-execution was enabled (I6).
+        const bool v2_on      = (s.v2.mode != "off");
+        const bool staging_on = v2_on || staging_stats_env_on();
         j << "{\n"
           << "  \"schema\": \"ggml-xdna-stats-v1\",\n"
           << "  \"profile\": \"" << json_escape(s.cfg.profile) << "\",\n"
@@ -269,8 +346,12 @@ void xdna_stats_dump() noexcept {
           << "  \"npu_t1_kernel_us\": " << kernel_us << ",\n"
           << "  \"cpu_fallbacks_no_bundle\": " << s.fallback_no_bundle << ",\n"
           << "  \"cpu_fallbacks_other\": " << s.fallback_other << ",\n"
-          << "  \"hw_faults\": " << s.hw_faults << ",\n"
-          << "  \"per_shape\": {";
+          << "  \"hw_faults\": " << s.hw_faults << ",\n";
+        if (staging_on) {
+            j << "  \"staging_bytes_now\": " << s.staging_now << ",\n"
+              << "  \"staging_bytes_peak\": " << s.staging_peak << ",\n";
+        }
+        j << "  \"per_shape\": {";
         const char * sep = "";
         for (const auto & kv : s.per_shape) {
             j << sep << "\n    \"" << kv.first << "\": {\"dispatches\": " << kv.second.dispatches
@@ -279,7 +360,6 @@ void xdna_stats_dump() noexcept {
             sep = ",";
         }
         // v1.0.3 byte-identical output unless co-execution was enabled (I6).
-        const bool v2_on = (s.v2.mode != "off");
         if (!v2_on) {
             j << (s.per_shape.empty() ? "}\n" : "\n  }\n") << "}\n";
         } else {
@@ -724,7 +804,13 @@ struct XdnaAStageSlot {
     size_t     cap = 0;
     int        grp = -1;
 
+    // WP-M2: bytes this slot currently holds (0 when reset).
+    size_t staging_bytes() const noexcept { return cap; }
+
     void reset() noexcept {
+        if (cap != 0) {
+            xdna_staging_sub(cap);
+        }
         ptr = nullptr;
         cap = 0;
         grp = -1;
@@ -734,10 +820,26 @@ struct XdnaAStageSlot {
     void ensure(const xrt::device & dev, int req_grp, size_t need_bytes) {
         if (need_bytes > 0 && (need_bytes > cap || req_grp != grp)) {
             const size_t alloc_sz = std::max<size_t>(need_bytes, 4096);
-            bo  = xrt::bo(dev, alloc_sz, xrt::bo::flags::host_only, static_cast<xrt::memory_group>(req_grp));
-            ptr = bo.map<uint16_t *>();
+            const size_t old_cap  = cap;
+            xrt::bo new_bo(dev, alloc_sz, xrt::bo::flags::host_only, static_cast<xrt::memory_group>(req_grp));
+            // Account for the transient coexistence of the new and old BOs.
+            xdna_staging_add(alloc_sz);
+            uint16_t * new_ptr = nullptr;
+            try {
+                new_ptr = new_bo.map<uint16_t *>();
+            } catch (...) {
+                // Construction succeeded but mapping failed: new_bo unwinds and the
+                // previous bo/cap/ptr/grp stay intact, so roll back the counter.
+                xdna_staging_sub(alloc_sz);
+                throw;
+            }
+            bo  = std::move(new_bo); // releases the old BO
+            ptr = new_ptr;
             cap = alloc_sz;
             grp = req_grp;
+            if (old_cap != 0) {
+                xdna_staging_sub(old_cap);
+            }
         }
     }
 };
@@ -764,7 +866,16 @@ struct XdnaStageRing {
     // bo_inst reallocation in ensure(), and by every non-T1 writer of ptr_inst.
     std::string last_t1_insts_path;
 
+    // WP-M2: bytes currently held across the activation, weight, output and
+    // instruction BOs of this ring (0 when reset).
+    size_t staging_bytes() const noexcept {
+        return cap_a + cap_b + cap_c + cap_inst;
+    }
+
     void reset() noexcept {
+        if (const size_t bytes = staging_bytes(); bytes != 0) {
+            xdna_staging_sub(bytes);
+        }
         last_t1_insts_path.clear();
         ptr_a    = nullptr;
         ptr_b    = nullptr;
@@ -799,39 +910,99 @@ struct XdnaStageRing {
 
         if (need_inst > 0 && (need_inst > cap_inst || req_grp_inst != grp_inst)) {
             const size_t alloc_sz = std::max<size_t>(need_inst, 4096);
-            last_t1_insts_path.clear();
+            const size_t old_cap  = cap_inst;
+            xrt::bo new_bo;
             try {
-                bo_inst = xrt::bo(dev, alloc_sz, xrt::bo::flags::cacheable, static_cast<xrt::memory_group>(req_grp_inst));
+                new_bo = xrt::bo(dev, alloc_sz, xrt::bo::flags::cacheable, static_cast<xrt::memory_group>(req_grp_inst));
             } catch (...) {
-                bo_inst = xrt::bo(dev, alloc_sz, xrt::bo::flags::host_only, static_cast<xrt::memory_group>(req_grp_inst));
+                new_bo = xrt::bo(dev, alloc_sz, xrt::bo::flags::host_only, static_cast<xrt::memory_group>(req_grp_inst));
             }
-            ptr_inst = bo_inst.map<uint32_t *>();
+            // Account for the transient coexistence of the new and old BOs.
+            xdna_staging_add(alloc_sz);
+            uint32_t * new_ptr = nullptr;
+            try {
+                new_ptr = new_bo.map<uint32_t *>();
+            } catch (...) {
+                // Construction succeeded but mapping failed: new_bo unwinds and the
+                // previous bo_inst/cap_inst/ptr_inst/grp_inst stay intact, so roll
+                // back the counter.
+                xdna_staging_sub(alloc_sz);
+                throw;
+            }
+            bo_inst  = std::move(new_bo); // releases the old BO
+            ptr_inst = new_ptr;
             cap_inst = alloc_sz;
             grp_inst = req_grp_inst;
+            last_t1_insts_path.clear();
+            if (old_cap != 0) {
+                xdna_staging_sub(old_cap);
+            }
         }
 
         if (need_a > 0 && (need_a > cap_a || req_grp_a != grp_a)) {
             const size_t alloc_sz = std::max<size_t>(need_a, 4096);
-            bo_a  = xrt::bo(dev, alloc_sz, xrt::bo::flags::host_only, static_cast<xrt::memory_group>(req_grp_a));
-            ptr_a = bo_a.map<uint16_t *>();
+            const size_t old_cap  = cap_a;
+            xrt::bo new_bo(dev, alloc_sz, xrt::bo::flags::host_only, static_cast<xrt::memory_group>(req_grp_a));
+            // Account for the transient coexistence of the new and old BOs.
+            xdna_staging_add(alloc_sz);
+            uint16_t * new_ptr = nullptr;
+            try {
+                new_ptr = new_bo.map<uint16_t *>();
+            } catch (...) {
+                xdna_staging_sub(alloc_sz);
+                throw;
+            }
+            bo_a  = std::move(new_bo); // releases the old BO
+            ptr_a = new_ptr;
             cap_a = alloc_sz;
             grp_a = req_grp_a;
+            if (old_cap != 0) {
+                xdna_staging_sub(old_cap);
+            }
         }
 
         if (need_b > 0 && (need_b > cap_b || req_grp_b != grp_b)) {
             const size_t alloc_sz = std::max<size_t>(need_b, 4096);
-            bo_b  = xrt::bo(dev, alloc_sz, xrt::bo::flags::host_only, static_cast<xrt::memory_group>(req_grp_b));
-            ptr_b = bo_b.map<uint8_t *>();
+            const size_t old_cap  = cap_b;
+            xrt::bo new_bo(dev, alloc_sz, xrt::bo::flags::host_only, static_cast<xrt::memory_group>(req_grp_b));
+            // Account for the transient coexistence of the new and old BOs.
+            xdna_staging_add(alloc_sz);
+            uint8_t * new_ptr = nullptr;
+            try {
+                new_ptr = new_bo.map<uint8_t *>();
+            } catch (...) {
+                xdna_staging_sub(alloc_sz);
+                throw;
+            }
+            bo_b  = std::move(new_bo); // releases the old BO
+            ptr_b = new_ptr;
             cap_b = alloc_sz;
             grp_b = req_grp_b;
+            if (old_cap != 0) {
+                xdna_staging_sub(old_cap);
+            }
         }
 
         if (need_c > 0 && (need_c > cap_c || req_grp_c != grp_c)) {
             const size_t alloc_sz = std::max<size_t>(need_c, 4096);
-            bo_c  = xrt::bo(dev, alloc_sz, xrt::bo::flags::host_only, static_cast<xrt::memory_group>(req_grp_c));
-            ptr_c = bo_c.map<float *>();
+            const size_t old_cap  = cap_c;
+            xrt::bo new_bo(dev, alloc_sz, xrt::bo::flags::host_only, static_cast<xrt::memory_group>(req_grp_c));
+            // Account for the transient coexistence of the new and old BOs.
+            xdna_staging_add(alloc_sz);
+            float * new_ptr = nullptr;
+            try {
+                new_ptr = new_bo.map<float *>();
+            } catch (...) {
+                xdna_staging_sub(alloc_sz);
+                throw;
+            }
+            bo_c  = std::move(new_bo); // releases the old BO
+            ptr_c = new_ptr;
             cap_c = alloc_sz;
             grp_c = req_grp_c;
+            if (old_cap != 0) {
+                xdna_staging_sub(old_cap);
+            }
         }
     }
 };
@@ -1235,6 +1406,23 @@ struct XdnaExecEngine::Impl {
     XdnaStageRing                                 ring;
     std::vector<XdnaStageRing>                    batch_slots;
     std::vector<XdnaAStageSlot>                   a_pool;
+
+    // WP-M2: release the staging bytes still held when a backend is freed without a
+    // prior teardown. The xrt::bo destructors run after this body, so read the
+    // capacities now. (A user-declared destructor suppresses no needed move here:
+    // Impl is heap-allocated once and never moved.)
+    ~Impl() noexcept {
+        uint64_t bytes = ring.staging_bytes();
+        for (const auto & slot : batch_slots) {
+            bytes += slot.staging_bytes();
+        }
+        for (const auto & slot : a_pool) {
+            bytes += slot.staging_bytes();
+        }
+        if (bytes != 0) {
+            xdna_staging_sub(bytes);
+        }
+    }
 
     LoadedXclbin & get_or_load_xclbin(const std::string & xclbin_path) {
         if (!dev_ctx || !dev_ctx->xrt_dev) {
