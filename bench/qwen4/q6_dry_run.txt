@@ -1,0 +1,3 @@
+cohercer serve --dry-run (no process started, state_dir untouched):
+  ggml-xdna=disabled (no GGML_BACKEND_PATH/GGML_XDNA_* env; llama-server runs stock)
+  CMD: systemd-run --user --scope --quiet -p MemoryHigh=5409168896 -p MemoryMax=6482910720 -p MemorySwapMax=2147483648 -p OOMPolicy=kill -- sh -c echo 1000 > /proc/self/oom_score_adj && exec "$@" sh /home/eternal_whisker/llama.cpp-inkling/build/bin/llama-server -m /home/eternal_whisker/models/Qwen4-35B-A3B-IQ2_M.gguf -dev Vulkan0 -ngl 99 -c 32768 -fa on -ctk q8_0 -ctv q8_0 -ub 512 -b 2048 -np 1 --host 127.0.0.1 --port 8080 --jinja --webui -t 8 -C 0xff --cpu-strict 1 --alias qwen4-35b-a3b --n-cpu-moe 7 -lm mmap -lzm on -nr -fit off --reasoning-format deepseek
