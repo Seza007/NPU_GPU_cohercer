@@ -172,9 +172,16 @@ class TestScriptHygiene(unittest.TestCase):
         )
 
     def test_tool_rss_under_40_mib(self):
-        rc, _stdout, stderr, peak_bytes = _run_tool_isolated(
-            "--pid", str(os.getpid()), "--count", "1", "--interval", "0"
-        )
+        # Sample a small fixed target, not the unittest runner: the runner's smaps grows
+        # with every test loaded, which made the tool's own peak vary with suite size.
+        target = subprocess.Popen(["sleep", "30"])
+        try:
+            rc, _stdout, stderr, peak_bytes = _run_tool_isolated(
+                "--pid", str(target.pid), "--count", "1", "--interval", "0"
+            )
+        finally:
+            target.kill()
+            target.wait()
         self.assertEqual(rc, 0, stderr)
         self.assertLessEqual(
             peak_bytes,
