@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as _dt
+import importlib.util
 import json
 import math
 import os
@@ -64,8 +65,10 @@ PRESETS: dict[str, dict[str, Any]] = {
     "inkling": {
         "name": "inkling", "preferred_filename": "Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf",
         "globs": ("*Inkling*2*Mini*.gguf", "*inkling2*.gguf"), "profile": "auto",
+        "llama_tree": "inkling",
         "ngl": 99, "ctx": 32768, "kv_type": "q8_0", "alias": "inkling-2-mini",
         "moe": True,
+        "fit": "off",
         # Inkling tuning defaults: derive physical-core pinning at runtime from
         # sysfs/affinity (8 threads, -C 0xff, --cpu-strict 1 on this 8C/16T host)
         # and fall back to llama.cpp defaults if topology is unreadable/ambiguous.
@@ -74,14 +77,45 @@ PRESETS: dict[str, dict[str, Any]] = {
         "threads": "auto", "threads_batch": None, "cpu_affinity": "auto",
         "ubatch": 512, "batch": 2048, "flash_attn": "on", "xdna": True,
     },
+    "qwen4-35b": {
+        "name": "qwen4-35b",
+        "preferred_filename": "Qwen4-35B-A3B-IQ2_M.gguf",
+        "globs": ("*Qwen4-35B-A3B*.gguf",),
+        "profile": None,
+        "xdna": False,
+        "llama_tree": "inkling",
+        "ngl": 99,
+        "ctx": 32768,
+        "ctx_force_above": 131072,
+        "parallel": 1,
+        "kv_type": "q8_0",
+        "ubatch": 512,
+        "batch": 2048,
+        "flash_attn": "on",
+        "moe": True,
+        "load_mode": "mmap",
+        "lazy_mode": "on",
+        "no_repack": True,
+        "fit": "off",
+        "load_mtp": False,
+        "requires_mmap": True,
+        "mmproj": False,
+        "spec": None,
+        "threads": "auto",
+        "threads_batch": None,
+        "cpu_affinity": "auto",
+        "alias": "qwen4-35b-a3b",
+    },
 }
 
 MODEL_MODE_HELP: str = (
     "Model modes (serve presets):\n"
-    "  27b      Qwen 3.8 27B dense (qwen38-27b profile) - dense memory check\n"
-    "  9b       Qwen 3.5 9B dense (qwen35-9b profile) - dense memory check\n"
-    "  inkling  Inkling 2 Mini MoE (auto profile) - MoE --n-cpu-moe preflight, "
-    "physical-core pinning (-t/-C/--cpu-strict)"
+    "  27b        Qwen 3.8 27B dense (qwen38-27b profile) - dense memory check\n"
+    "  9b         Qwen 3.5 9B dense (qwen35-9b profile) - dense memory check\n"
+    "  inkling    Inkling 2 Mini MoE (auto profile) - MoE --n-cpu-moe preflight, "
+    "physical-core pinning (-t/-C/--cpu-strict)\n"
+    "  qwen4-35b  Qwen4 35B-A3B MoE (XDNA off, mmap+lazy PLE) - MoE --n-cpu-moe preflight, "
+    "guarded scope"
 )
 
 KV_BPE: dict[str, float] = {
@@ -171,6 +205,8 @@ _GGUF_PER_LAYER_SUFFIXES: tuple[str, ...] = (
     ".attention.head_count",
     ".attention.head_count_kv",
     ".attention.sliding_window_pattern",
+    ".attention.recurrent_layers",
+    ".attention.compress_ratios",
 )
 
 # Same pattern llama.cpp uses for --n-cpu-moe (LLM_FFN_EXPS_REGEX).
@@ -178,6 +214,10 @@ _MOE_EXPERT_TENSOR_RE = re.compile(r"^blk\.(\d+)\.ffn_(?:up|down|gate|gate_up)_(
 
 MOE_COMPUTE_MARGIN_BYTES = _GIB // 2
 MOE_RAM_MARGIN_BYTES = _GIB // 2
+DEFAULT_UMA_BUDGET_BYTES = int(18.25 * _GIB)
+GUARD_MARGIN_BYTES = _GIB
+DEFAULT_GUARD_SWAP_BYTES = 2 * _GIB
+GTT_CHARGED_DEFAULT = False
 CPU_MOE_ALL = -1
 # Present only in a llama.cpp tree whose Vulkan backend can run NVFP4 weights with .scale.
 VULKAN_NVFP4_SCALE_MARKER = Path("ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_scale.comp")
@@ -195,6 +235,8 @@ XDNA_ENV_KEYS: tuple[str, ...] = (
     "GGML_XDNA_STATS",
     "GGML_XDNA_STATS_OUT",
     "GGML_XDNA_LOG_LEVEL",
+    "GGML_XDNA_CLAIM_MUL_MAT_ID",
+    "GGML_XDNA_ALLOW_T2",
 )
 
 # Affinity knobs map to llama.cpp's exact flags (common/arg.cpp): -C/--cpu-mask,
@@ -315,19 +357,40 @@ def discover_llama_cpp_root(
     return None
 
 
+def _load_sibling_module(name: str) -> Any:
+    """Import a sibling module from ``ggml-xdna/scripts/`` without polluting sys.path."""
+    if name in sys.modules:
+        return sys.modules[name]
+    try:
+        return __import__(name)
+    except ImportError:
+        path = Path(__file__).resolve().parent / f"{name}.py"
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load sibling module {path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        return module
+
+
 def select_serve_toolchain(
     preset: dict[str, Any] | None,
     repo_root: Path,
 ) -> tuple[Path | None, Path]:
     """Return (llama-server, backend .so) for serving; the pair must share a backend API.
 
-    The inkling preset needs ~/llama.cpp-inkling (API v3) with ggml-xdna/build-v3.
-    LLAMA_CPP_DIR and GGML_BACKEND_PATH still override either half.
+    The inkling and qwen4-35b presets use ~/llama.cpp-inkling (API v3) with
+    ggml-xdna/build-v3. LLAMA_CPP_DIR and GGML_BACKEND_PATH still override
+    either half.
     """
     llama_dir: Path | None = None
     backend_so = discover_backend_so(repo_root=repo_root)
     inkling_dir = Path.home() / "llama.cpp-inkling"
-    if preset and preset["name"] == "inkling" and (inkling_dir / "build" / "bin" / "llama-server").is_file():
+    uses_inkling_tree = bool(
+        preset and (preset.get("llama_tree") == "inkling" or preset.get("name") == "inkling")
+    )
+    if uses_inkling_tree and (inkling_dir / "build" / "bin" / "llama-server").is_file():
         if not os.environ.get("LLAMA_CPP_DIR", "").strip():
             llama_dir = inkling_dir
         if not os.environ.get("GGML_BACKEND_PATH", "").strip():
@@ -564,13 +627,17 @@ def resolve_serve_tuning(
     args: argparse.Namespace,
     preset: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Resolve the inkling-only serve tuning from preset values and CLI overrides.
+    """Resolve serve CPU/backend tuning from preset values and CLI overrides.
 
-    Qwen presets keep their previous command: the tuning flags are rejected, while
-    ``--ubatch``/``--batch`` stay the general serve flags they always were.
+    Dense Qwen presets (27b, 9b) keep their previous command: the tuning flags
+    are rejected, while ``--ubatch``/``--batch`` stay the general serve flags
+    they always were. MoE presets (``inkling``, ``qwen4-35b``) apply preset
+    tuning keys and accept CLI overrides.
     """
-    is_inkling = bool(preset and preset.get("name") == "inkling")
-    if not is_inkling:
+    supports_tuning = bool(
+        preset and ("xdna" in preset or preset.get("name") in ("inkling", "qwen4-35b"))
+    )
+    if not supports_tuning:
         requested = _inkling_tuning_requested(args)
         if getattr(args, "xdna", None) is not None:
             requested.append("--xdna")
@@ -578,8 +645,8 @@ def resolve_serve_tuning(
             requested.append("--no-xdna")
         if requested:
             raise CohercerError(
-                f"{', '.join(requested)} is only supported with --preset inkling "
-                "(inkling-only CPU threads, affinity, flash-attention, and backend loading)."
+                f"{', '.join(requested)} is only supported with --preset inkling or qwen4-35b "
+                "(preset CPU threads, affinity, flash-attention, and backend loading)."
             )
         return {
             "threads": None,
@@ -729,8 +796,18 @@ def _xdna_env_notices(
     return []
 
 
+def _is_sidecar_gguf(name: str) -> bool:
+    """Return True for auxiliary GGUF sidecars (mmproj, mtp) that are not base models."""
+    lower = name.lower()
+    return lower.startswith(("mmproj", "mtp-", "mtp_"))
+
+
 def _match_preset_from_filename(model_path: Path) -> dict[str, Any] | None:
     name_lower = model_path.name.lower()
+    if _is_sidecar_gguf(model_path.name):
+        return None
+    if "qwen4-35b" in name_lower or "qwen4_35b" in name_lower:
+        return PRESETS["qwen4-35b"]
     if "27b" in name_lower:
         return PRESETS["27b"]
     if "9b" in name_lower:
@@ -753,7 +830,7 @@ def _find_preset_gguf(preset: dict[str, Any], models_dirs: list[Path]) -> Path |
             continue
         for pat in preset["globs"]:
             matches = sorted(
-                m for m in d.glob(pat) if m.is_file() and not m.name.lower().startswith("mmproj")
+                m for m in d.glob(pat) if m.is_file() and not _is_sidecar_gguf(m.name)
             )
             if matches:
                 return matches[0]
@@ -800,7 +877,7 @@ def resolve_model_and_preset(
                 eff_mem = (
                     mem_available_bytes
                     if mem_available_bytes is not None
-                    else read_proc_meminfo().get("MemAvailable")
+                    else read_mem_available_bytes()
                 )
                 chosen_preset = PRESETS[select_auto_preset(eff_mem, dirs)]
         elif key not in PRESETS:
@@ -834,12 +911,16 @@ def resolve_model_and_preset(
                     arch = parse_gguf_metadata(p)["metadata"].get("general.architecture", "")
                     if arch in ("inkling2", "inkling2_loop"):
                         chosen_preset = PRESETS["inkling"]
+                    elif arch == "qwen4exp":
+                        chosen_preset = PRESETS["qwen4-35b"]
                 except CohercerError:
                     pass
         return p, chosen_preset
 
     if chosen_preset is None:
-        raise CohercerError("Specify --preset <auto|27b|9b|inkling> or --model <path-to-gguf>")
+        raise CohercerError(
+            f"Specify --preset <auto|{'|'.join(PRESETS)}> or --model <path-to-gguf>"
+        )
 
     found = _find_preset_gguf(chosen_preset, dirs)
     if found is not None:
@@ -893,6 +974,17 @@ def read_proc_meminfo(path: str | Path = "/proc/meminfo") -> dict[str, int]:
     except OSError:
         pass
     return out
+
+
+def read_mem_available_bytes(path: str | Path | None = None) -> int | None:
+    """Return live MemAvailable in bytes from /proc/meminfo (injectable for tests)."""
+    info = read_proc_meminfo() if path is None else read_proc_meminfo(path)
+    return info.get("MemAvailable")
+
+
+def probe_systemd_run() -> bool:
+    """Return True when ``systemd-run --user --scope`` is available (injectable for tests)."""
+    return bool(_load_sibling_module("launch_guard").systemd_run_available())
 
 
 def find_amdgpu_drm_device(drm_root: str | Path = "/sys/class/drm") -> Path | None:
@@ -1605,63 +1697,151 @@ def compute_moe_preflight(
     mmap: bool = False,
     no_host: bool = False,
     xdna: bool = False,
+    lazy_mode: str = "auto",
+    load_mtp: bool = False,
+    repack: bool = True,
+    repack_types: frozenset[str] | None = None,
+    claim_mul_mat_id: bool = False,
+    spec_n_max: int = 0,
 ) -> dict[str, Any]:
     """Estimate GTT/RAM needs for every ``--n-cpu-moe`` N and pick the smallest that fits.
 
-    Pure function of a header-only GGUF dict (``read_gguf_model_tensors``) and the
-    free memory figures. A ``None`` figure is treated as unlimited and reported.
-    GTT (Vulkan0 + Vulkan_Host) and anonymous RAM share the same physical memory,
-    so their sum must also fit MemAvailable. mmap'd weights are page cache and
-    only produce a warning. Returns ``{"applicable": False}`` without experts.
+    Routes placement through ``moe_place.place_tensors`` (Q1) and KV/state
+    sizing through ``hybrid_kv.estimate`` (Q2), computing §7.1 ``gtt_need``,
+    ``anon_need``, and ``hot_cpu_file``. Returns ``{"applicable": False}``
+    without MoE expert tensors.
     """
     tensors = gguf.get("tensors") or []
-    experts = moe_expert_bytes_by_layer(tensors)
+    all_experts = moe_expert_bytes_by_layer(tensors)
+    if not all_experts:
+        return {"applicable": False}
+
+    moe_place = _load_sibling_module("moe_place")
+    hybrid_kv = _load_sibling_module("hybrid_kv")
+
+    meta = gguf["metadata"]
+    arch = str(meta.get("general.architecture", "llama"))
+    block_count_all = int(meta[f"{arch}.block_count"])
+    n_layer, n_layer_all = moe_place._layer_counts(tensors, meta)
+    n_slots = n_layer_all if load_mtp else n_layer
+    experts = {layer: size for layer, size in all_experts.items() if layer < n_slots}
     if not experts:
         return {"applicable": False}
 
-    meta = gguf["metadata"]
-    kv = compute_kv_cache_bytes(
-        meta, ctx, kv_type, parallel=parallel, swa_full=swa_full,
-        ubatch=ubatch, kv_unified=kv_unified, ngl=ngl,
+    kv_est = hybrid_kv.estimate(
+        meta,
+        ctx=ctx,
+        kv_type=kv_type,
+        n_seq_max=parallel,
+        ubatch=ubatch,
+        spec_n_max=spec_n_max,
+        kv_unified=kv_unified,
+        swa_full=swa_full,
     )
-    arch = str(meta.get("general.architecture", "llama"))
-    block_count = int(meta[f"{arch}.block_count"])
-    weights = sum(int(t["nbytes"]) for t in tensors)
+    if kv_est["recurrent_layers"] == 0 and kv_est["indexer_layers"] == 0:
+        legacy_kv = compute_kv_cache_bytes(
+            meta, ctx, kv_type, parallel=parallel, swa_full=swa_full,
+            ubatch=ubatch, kv_unified=kv_unified, ngl=ngl,
+        )
+        cpu_kv_bytes = int(legacy_kv["cpu_bytes"])
+        kv = {
+            **kv_est,
+            "bytes": kv_est["total_bytes"],
+            "full_bytes": legacy_kv["full_bytes"],
+            "swa_bytes": legacy_kv["swa_bytes"],
+            "cpu_bytes": cpu_kv_bytes,
+            "gpu_bytes": max(kv_est["total_bytes"] - cpu_kv_bytes, 0),
+            "slots": legacy_kv["slots"],
+            "full_slots": legacy_kv["full_slots"],
+            "swa_slots": legacy_kv["swa_slots"],
+            "full_tokens": legacy_kv["full_tokens"],
+            "swa_tokens": legacy_kv["swa_tokens"],
+        }
+    else:
+        total_slots = kv_est["attn_layers"] + kv_est["recurrent_layers"]
+        first_gpu = _i_gpu_start(n_slots, ngl)
+        if first_gpu <= 0:
+            cpu_kv_bytes = 0
+        else:
+            cpu_frac = min(first_gpu, n_slots) / max(n_slots, 1)
+            cpu_kv_bytes = int(round(kv_est["total_bytes"] * cpu_frac))
+        kv = {
+            **kv_est,
+            "bytes": kv_est["total_bytes"],
+            "full_bytes": kv_est["kv_bytes"],
+            "swa_bytes": 0,
+            "cpu_bytes": cpu_kv_bytes,
+            "gpu_bytes": max(kv_est["total_bytes"] - cpu_kv_bytes, 0),
+            "slots": total_slots,
+            "full_slots": kv_est["attn_layers"],
+            "swa_slots": 0,
+            "full_tokens": ctx,
+            "swa_tokens": 0,
+        }
 
-    xdna_types = XDNA_WEIGHT_TYPES if xdna else None
+    weights = sum(int(t["nbytes"]) for t in tensors)
+    xdna_types = XDNA_WEIGHT_TYPES if xdna else frozenset()
+    eff_ngl = (n_slots + 1) if ngl is None else int(ngl)
 
     def _row(n: int) -> dict[str, Any]:
-        placed = place_moe_tensors(
-            tensors, n, n_slots=kv["slots"], ngl=ngl,
-            vulkan_nvfp4_scale=vulkan_nvfp4_scale, mmap=mmap, no_host=no_host, xdna_types=xdna_types,
+        placed = moe_place.place_tensors(
+            tensors,
+            meta,
+            n_cpu_moe=n,
+            ngl=eff_ngl,
+            mmap=mmap,
+            no_host=no_host,
+            lazy_mode=lazy_mode,
+            load_mtp=load_mtp,
+            xdna_types=xdna_types,
+            claim_mul_mat_id=claim_mul_mat_id,
+            repack=repack,
+            repack_types=repack_types,
+            vulkan_nvfp4_scale=vulkan_nvfp4_scale,
         )
-        gtt = (placed["vulkan0"] + placed["vulkan_host"] + kv["bytes"] - kv["cpu_bytes"]
-               + MOE_COMPUTE_MARGIN_BYTES)
-        file_backed = placed["cpu"] if mmap else 0
-        ram = (placed["cpu"] - file_backed + placed["xdna_host"] + kv["cpu_bytes"]
-               + MOE_RAM_MARGIN_BYTES)
+        gtt = (
+            placed["vulkan0"]
+            + placed["vulkan_host"]
+            + kv["gpu_bytes"]
+            + MOE_COMPUTE_MARGIN_BYTES
+        )
+        anon_need = (
+            placed["cpu_anon"]
+            + placed["cpu_repack_anon"]
+            + placed["xdna_host_pinned"]
+            + kv["cpu_bytes"]
+            + MOE_RAM_MARGIN_BYTES
+        )
+        hot_cpu_file = placed["hot_cpu_file"]
+        cpu_total = placed["cpu_anon"] + placed["cpu_repack_anon"] + placed["cpu_file"]
         gtt_short = 0 if gtt_free_bytes is None else max(gtt - gtt_free_bytes, 0)
         ram_short = shared_short = 0
         if mem_available_bytes is not None:
-            ram_short = max(ram - mem_available_bytes, 0)
-            shared_short = max(gtt + ram - mem_available_bytes, 0)
+            ram_short = max(anon_need - mem_available_bytes, 0)
+            shared_short = max(gtt + anon_need - mem_available_bytes, 0)
         return {
             "n_cpu_moe": n,
             "expert_override_bytes": sum(size for layer, size in experts.items() if layer < n),
             "vulkan0_bytes": placed["vulkan0"],
             "vulkan_host_bytes": placed["vulkan_host"],
-            "xdna_host_bytes": placed["xdna_host"],
-            "cpu_bytes": placed["cpu"],
-            "file_backed_bytes": file_backed,
+            "xdna_host_bytes": placed["xdna_host_pinned"],
+            "cpu_anon_bytes": placed["cpu_anon"],
+            "cpu_repack_anon_bytes": placed["cpu_repack_anon"],
+            "cpu_bytes": cpu_total,
+            "hot_cpu_file_bytes": hot_cpu_file,
+            "file_backed_bytes": hot_cpu_file,
+            "lazy_file_bytes": placed["lazy_file"],
+            "skipped_mtp_bytes": placed["skipped_mtp"],
             "gtt_need_bytes": gtt,
-            "ram_need_bytes": ram,
+            "anon_need_bytes": anon_need,
+            "ram_need_bytes": anon_need,
             "gtt_short_bytes": gtt_short,
             "ram_short_bytes": ram_short,
             "shared_short_bytes": shared_short,
             "fits": gtt_short == 0 and shared_short == 0,
         }
 
-    rows = [_row(n) for n in range(block_count + 1)]
+    rows = [_row(n) for n in range(n_slots + 1)]
     selected = next((r["n_cpu_moe"] for r in rows if r["fits"]), None)
     # Used only when nothing fits and the user forces a launch: smallest worst-case shortfall.
     best_effort = min(rows, key=lambda r: (max(r["gtt_short_bytes"], r["shared_short_bytes"]), r["n_cpu_moe"]))
@@ -1669,11 +1849,23 @@ def compute_moe_preflight(
     notes: list[str] = []
     stock_cpu = 0
     if not vulkan_nvfp4_scale:
-        capable = place_moe_tensors(
-            tensors, 0, n_slots=kv["slots"], ngl=ngl, vulkan_nvfp4_scale=True, mmap=mmap, no_host=no_host,
+        capable = moe_place.place_tensors(
+            tensors,
+            meta,
+            n_cpu_moe=0,
+            ngl=eff_ngl,
+            mmap=mmap,
+            no_host=no_host,
+            lazy_mode=lazy_mode,
+            load_mtp=load_mtp,
             xdna_types=xdna_types,
+            claim_mul_mat_id=claim_mul_mat_id,
+            repack=repack,
+            repack_types=repack_types,
+            vulkan_nvfp4_scale=True,
         )
-        stock_cpu = rows[0]["cpu_bytes"] - capable["cpu"]
+        capable_cpu = capable["cpu_anon"] + capable["cpu_repack_anon"] + capable["cpu_file"]
+        stock_cpu = rows[0]["cpu_bytes"] - capable_cpu
     if stock_cpu:
         notes.append(
             f"Stock Vulkan cannot run NVFP4 weights with .scale: {_fmt_gib(stock_cpu)} stays in the CPU "
@@ -1699,7 +1891,7 @@ def compute_moe_preflight(
 
     explicit: dict[str, Any] | None = None
     if explicit_n is not None:
-        eff = block_count if explicit_n == CPU_MOE_ALL else min(explicit_n, block_count)
+        eff = n_slots if explicit_n == CPU_MOE_ALL else min(explicit_n, n_slots)
         explicit = dict(rows[eff])
         if not explicit["fits"]:
             warnings.append(
@@ -1726,7 +1918,8 @@ def compute_moe_preflight(
         "architecture": arch,
         "ctx": ctx,
         "kv_type": kv_type,
-        "block_count": block_count,
+        "block_count": block_count_all,
+        "trunk_blocks": n_slots,
         "expert_layers": len(experts),
         "weights_bytes": weights,
         "expert_bytes": sum(experts.values()),
@@ -1737,6 +1930,10 @@ def compute_moe_preflight(
         "mmap": mmap,
         "no_host": no_host,
         "xdna": xdna,
+        "lazy_mode": lazy_mode,
+        "load_mtp": load_mtp,
+        "repack": repack,
+        "claim_mul_mat_id": claim_mul_mat_id,
         "notes": notes,
         "compute_margin_bytes": MOE_COMPUTE_MARGIN_BYTES,
         "ram_margin_bytes": MOE_RAM_MARGIN_BYTES,
@@ -1858,7 +2055,7 @@ def run_moe_preflight(
         ctx=ctx,
         kv_type=kv_type,
         gtt_free_bytes=gtt_free,
-        mem_available_bytes=read_proc_meminfo().get("MemAvailable"),
+        mem_available_bytes=read_mem_available_bytes(),
         explicit_n=explicit_n,
         parallel=parallel,
         swa_full=swa_full,
@@ -1880,7 +2077,7 @@ def build_serve_command(
     host: str = "127.0.0.1",
     port: int = 8080,
     alias: str | None = None,
-    profile: str = "auto",
+    profile: str | None = "auto",
     reasoning: str | None = None,
     reasoning_format: str | None = "deepseek",
     ubatch: int = 512,
@@ -1895,6 +2092,12 @@ def build_serve_command(
     cpu_affinity: dict[str, Any] | None = None,
     flash_attn: str = "on",
     xdna: bool = True,
+    moe: bool = False,
+    load_mode: str | None = None,
+    lazy_mode: str | None = None,
+    no_repack: bool = False,
+    fit: str | None = None,
+    allow_mlock: bool = False,
 ) -> dict[str, Any]:
     """Build exact llama-server argv and GGML_XDNA_* environment for hybrid Vulkan0+XDNA0 serving."""
     sdir = Path(state_dir)
@@ -1939,13 +2142,22 @@ def build_serve_command(
     # A user-supplied CPU-MoE flag in extra_args always wins over the computed value.
     if n_cpu_moe is not None and parse_user_cpu_moe(extra_args) is None:
         argv.extend(["--n-cpu-moe", str(int(n_cpu_moe))])
+    if load_mode is not None:
+        argv.extend(["-lm", str(load_mode)])
+    if lazy_mode is not None:
+        argv.extend(["-lzm", str(lazy_mode)])
+    if no_repack:
+        argv.append("-nr")
+    eff_fit = fit if fit is not None else ("off" if moe else None)
+    if eff_fit is not None:
+        argv.extend(["-fit", str(eff_fit)])
     if reasoning:
         argv.extend(["--reasoning", reasoning])
     if reasoning_format:
         argv.extend(["--reasoning-format", reasoning_format])
     if extra_args:
         for item in extra_args:
-            if item == "--mlock":
+            if item == "--mlock" and not allow_mlock:
                 raise CohercerError("--mlock is forbidden for unified-memory APU hybrid serving")
             argv.append(item)
 
@@ -1963,6 +2175,8 @@ def build_serve_command(
             "GGML_XDNA_STATS_OUT": str(stats_out),
             "GGML_XDNA_LOG_LEVEL": eff_log_level,
         }
+        if moe:
+            env["GGML_XDNA_CLAIM_MUL_MAT_ID"] = "0"
     return {
         "argv": argv,
         "env": env,
@@ -2673,10 +2887,76 @@ def _user_cpu_moe_from_args(flag_value: int | None, extra_args: list[str]) -> in
 
 def _last_flag_value(argv: list[str], flags: tuple[str, ...], default: str) -> str:
     value = default
-    for idx, token in enumerate(argv[:-1]):
-        if token in flags:
-            value = argv[idx + 1]
+    norm_flags = {f.replace("_", "-") if f.startswith("--") else f for f in flags}
+    for idx, token in enumerate(argv):
+        flag, eq, inline = token.partition("=")
+        norm = flag.replace("_", "-") if flag.startswith("--") else flag
+        if norm in norm_flags:
+            if eq:
+                value = inline
+            elif idx + 1 < len(argv):
+                value = argv[idx + 1]
     return value
+
+
+_FORBIDDEN_LOAD_MODES = frozenset({"none", "mlock", "mmap+mlock", "dio"})
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV = frozenset({"0", "false", "no", "off"})
+
+
+def check_moe_load_guard(
+    extra_args: list[str] | None,
+    env: dict[str, str] | None = None,
+    *,
+    force: bool = False,
+) -> list[str]:
+    """Enforce §7 Rule 6 load/lazy/XDNA safety guard on MoE and Qwen4 launches.
+
+    Refuses without ``--force`` if any forbidden flag or env var disables mmap,
+    forces mlock/dio, turns off lazy loading, or enables ``MUL_MAT_ID`` claiming.
+    Returns warning strings when ``force=True``.
+    """
+    violations: list[str] = []
+    tokens = list(extra_args or [])
+    for idx, token in enumerate(tokens):
+        flag, eq, inline = token.partition("=")
+        norm = flag.replace("_", "-") if flag.startswith("--") else flag
+        if norm in ("--no-mmap", "--mlock", "-dio", "--direct-io"):
+            violations.append(f"argv {token!r}")
+        elif norm in ("-lm", "--load-mode"):
+            val = inline if eq else (tokens[idx + 1] if idx + 1 < len(tokens) else "")
+            if val.strip().lower() in _FORBIDDEN_LOAD_MODES:
+                violations.append(f"argv {norm}={val!r}")
+        elif norm in ("-lzm", "--lazy-mode"):
+            val = inline if eq else (tokens[idx + 1] if idx + 1 < len(tokens) else "")
+            if val.strip().lower() == "off":
+                violations.append(f"argv {norm}={val!r}")
+
+    env_map = os.environ if env is None else env
+    lm_env = env_map.get("LLAMA_ARG_LOAD_MODE", "").strip().lower()
+    if lm_env in _FORBIDDEN_LOAD_MODES:
+        violations.append(f"env LLAMA_ARG_LOAD_MODE={env_map['LLAMA_ARG_LOAD_MODE']!r}")
+    lzm_env = env_map.get("LLAMA_ARG_LAZY_MODE", "").strip().lower()
+    if lzm_env == "off":
+        violations.append(f"env LLAMA_ARG_LAZY_MODE={env_map['LLAMA_ARG_LAZY_MODE']!r}")
+    for truthy_key in ("LLAMA_ARG_MLOCK", "LLAMA_ARG_DIO", "GGML_XDNA_CLAIM_MUL_MAT_ID"):
+        raw = env_map.get(truthy_key, "").strip().lower()
+        if raw in _TRUTHY_ENV:
+            violations.append(f"env {truthy_key}={env_map[truthy_key]!r}")
+    mmap_env = env_map.get("LLAMA_ARG_MMAP", "").strip().lower()
+    if mmap_env in _FALSY_ENV:
+        violations.append(f"env LLAMA_ARG_MMAP={env_map['LLAMA_ARG_MMAP']!r}")
+
+    if not violations:
+        return []
+    detail = ", ".join(violations)
+    if not force:
+        raise CohercerError(
+            f"§7 Rule 6 guard refused MoE/Qwen4 launch ({detail}): "
+            "mmap and lazy loading must stay enabled and MUL_MAT_ID claiming off "
+            "(pass --force to override)."
+        )
+    return [f"§7 Rule 6 guard bypassed with --force ({detail})"]
 
 
 def _resolve_serve_cpu_moe(
@@ -2689,15 +2969,16 @@ def _resolve_serve_cpu_moe(
     backend_so: Path | None = None,
     ubatch: int = 512,
     xdna: bool | None = None,
+    preset: dict[str, Any] | None = None,
 ) -> tuple[int | None, dict[str, Any] | None]:
     """Return (``--n-cpu-moe`` value to add, MoE preflight report or None for non-MoE).
 
     Passthrough ``-c``/``-ngl``/``-ctk``/``-ctv``/``-np``/``-ub``/``-kvu``/``-lm``/
-    ``--no-host``/``--swa-full`` change the estimate because llama-server honors
-    them over the cohercer defaults. ``ubatch`` is the resolved serve micro-batch
-    and ``xdna`` the resolved backend choice (``None`` probes the plugin). The
-    estimate only warns; it refuses a launch only with ``--strict-preflight``
-    (and not ``--force``).
+    ``-lzm``/``-nr``/``--no-host``/``--swa-full`` change the estimate because
+    llama-server honors them over the cohercer defaults. ``ubatch`` is the
+    resolved serve micro-batch and ``xdna`` the resolved backend choice
+    (``None`` probes the plugin). MoE presets (Inkling, Qwen4) refuse a no-fit
+    launch unless ``--force``; unknown MoE GGUFs warn unless ``--strict-preflight``.
     """
     user_n = _user_cpu_moe_from_args(args.n_cpu_moe, args.extra_arg)
     extra = list(args.extra_arg)
@@ -2715,7 +2996,16 @@ def _resolve_serve_cpu_moe(
     unified_flags = [t for t in extra if t in ("-kvu", "--kv-unified", "-no-kvu", "--no-kv-unified")]
     if unified_flags:
         kv_unified = unified_flags[-1] in ("-kvu", "--kv-unified")
-    load_mode = _last_flag_value(extra, ("-lm", "--load-mode"), os.environ.get("LLAMA_ARG_LOAD_MODE", "auto"))
+    default_lm = str(preset.get("load_mode") or "") if preset else ""
+    if not default_lm:
+        default_lm = os.environ.get("LLAMA_ARG_LOAD_MODE", "auto")
+    load_mode = _last_flag_value(extra, ("-lm", "--load-mode"), default_lm)
+    default_lzm = str(preset.get("lazy_mode") or "") if preset else ""
+    if not default_lzm:
+        default_lzm = os.environ.get("LLAMA_ARG_LAZY_MODE", "auto")
+    lazy_mode = _last_flag_value(extra, ("-lzm", "--lazy-mode"), default_lzm)
+    no_repack = any(t in ("-nr", "--no-repack") for t in extra) or bool(preset and preset.get("no_repack"))
+    load_mtp = bool(preset and preset.get("load_mtp"))
     no_host = "--no-host" in extra or bool(os.environ.get("LLAMA_ARG_NO_HOST", "").strip())
     if args.assume_vulkan_nvfp4_scale:
         capable, reason = True, "--assume-vulkan-nvfp4-scale"
@@ -2750,9 +3040,17 @@ def _resolve_serve_cpu_moe(
                 mmap=load_mode in ("mmap", "mmap+mlock"),
                 no_host=no_host,
                 xdna=xdna_backend_active(backend_so) if xdna is None else xdna,
+                lazy_mode=lazy_mode,
+                load_mtp=load_mtp,
+                repack=not no_repack,
             )
         except GgufMetadataError as exc:
-            # Unreadable header: the dense preflight / llama-server will report it.
+            # Unreadable header: MoE presets fail closed; other models defer to llama-server.
+            if preset and preset.get("moe") and not args.force:
+                raise CohercerError(
+                    f"MoE preflight failed ({exc}); refusing to launch {preset['name']} "
+                    "without a fit estimate (pass --force to override)."
+                )
             print(f"warning: MoE preflight skipped: {exc}", file=sys.stderr)
     if report is None or not report["applicable"]:
         return args.n_cpu_moe, None
@@ -2762,6 +3060,15 @@ def _resolve_serve_cpu_moe(
     print(f"  probe: {reason}", file=sys.stderr)
 
     if not report["fits"]:
+        if preset and preset.get("moe") and not args.force:
+            best = report["rows"][report["best_effort_n"]]
+            shortfall = max(best["gtt_short_bytes"], best["shared_short_bytes"])
+            raise CohercerError(
+                f"Preflight MoE memory check failed for {preset['name']}: no --n-cpu-moe fits "
+                f"(closest N={best['n_cpu_moe']}: GTT short {_fmt_gib(best['gtt_short_bytes'])}, "
+                f"shared RAM short {_fmt_gib(best['shared_short_bytes'])}, shortfall {_fmt_gib(shortfall)}). "
+                "Free memory, lower --ctx, or pass --force to override."
+            )
         if args.strict_preflight and not args.force and not args.dry_run:
             raise CohercerError(
                 "Preflight MoE memory check failed (--strict-preflight): the estimate does not fit live GTT "
@@ -2802,6 +3109,10 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     # key turn it off, otherwise the selected plugin must exist and not be disabled.
     xdna_wanted = not args.no_xdna and not (preset and preset.get("xdna") is False)
     xdna = xdna_wanted and xdna_backend_active(backend_so)
+    load_mode = str(preset.get("load_mode", "auto")) if preset else "auto"
+    lazy_mode = str(preset.get("lazy_mode", "auto")) if preset else "auto"
+    load_mtp = bool(preset.get("load_mtp", False)) if preset else False
+    repack = not bool(preset.get("no_repack", False)) if preset else True
     report = run_moe_preflight(
         model_path,
         ctx=ctx,
@@ -2810,9 +3121,13 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         parallel=args.parallel,
         ngl=args.ngl if args.ngl is not None else (int(preset["ngl"]) if preset else None),
         vulkan_nvfp4_scale=capable,
+        mmap=load_mode in ("mmap", "mmap+mlock"),
         no_host=args.no_host,
         ubatch=ubatch,
         xdna=xdna,
+        lazy_mode=lazy_mode,
+        load_mtp=load_mtp,
+        repack=repack,
     )
     if report["applicable"]:
         report["vulkan_probe"] = reason
@@ -2829,6 +3144,60 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     else:
         print(f"{model_path.name}: no MoE expert tensors; --n-cpu-moe does not apply (see ctx-budget).")
     return 0 if not report["applicable"] or report["fits"] else 2
+
+
+def _dense_guard_needs(
+    model_path: Path,
+    ngl: int,
+    ctx: int,
+    kv_type: str,
+    mem_avail: int | None,
+) -> tuple[int, int]:
+    """Return (gtt_need_bytes, anon_need_bytes) for dense modes via ctx_budget."""
+    if not model_path.is_file():
+        return 0, 0
+    try:
+        gguf_meta = parse_gguf_metadata(model_path)
+    except CohercerError:
+        return 0, 0
+    budget = compute_ctx_budget(
+        gguf_meta,
+        ngl=ngl,
+        kv_types=(kv_type,),
+        tiers=(ctx,),
+        mem_available_bytes=mem_avail,
+    )
+    tiers = budget["evaluations"][kv_type]["tiers"]
+    if not tiers:
+        return 0, 0
+    row = tiers[0]
+    gtt_need = int(row["gpu_gtt_bytes"])
+    anon_need = max(int(row["uma_total_bytes"]) - gtt_need, 0)
+    return gtt_need, anon_need
+
+
+def _moe_guard_needs(
+    moe_report: dict[str, Any] | None,
+    n_cpu_moe: int | None,
+) -> tuple[int, int, int]:
+    """Return (gtt_need, anon_need, hot_cpu_file) bytes from a MoE preflight report."""
+    if not moe_report or not moe_report.get("rows"):
+        return 0, MOE_RAM_MARGIN_BYTES, 0
+    rows = moe_report["rows"]
+    if n_cpu_moe == CPU_MOE_ALL:
+        idx = len(rows) - 1
+    elif n_cpu_moe is not None:
+        idx = min(max(int(n_cpu_moe), 0), len(rows) - 1)
+    elif moe_report.get("selected_n") is not None:
+        idx = int(moe_report["selected_n"])
+    else:
+        idx = int(moe_report.get("best_effort_n", 0))
+    row = rows[idx]
+    return (
+        int(row["gtt_need_bytes"]),
+        int(row.get("anon_need_bytes", row["ram_need_bytes"])),
+        int(row.get("hot_cpu_file_bytes", row.get("file_backed_bytes", 0))),
+    )
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -2860,8 +3229,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
     ngl = args.ngl if args.ngl is not None else (int(preset["ngl"]) if preset else 32)
     ctx = args.ctx if args.ctx is not None else (int(preset["ctx"]) if preset else 16384)
     kv_type = args.kv_type if args.kv_type is not None else (str(preset["kv_type"]) if preset else "q8_0")
-    profile = args.profile if args.profile is not None else (str(preset["profile"]) if preset else "auto")
+    profile = args.profile if args.profile is not None else (preset["profile"] if preset else "auto")
     alias = args.alias if args.alias is not None else (str(preset["alias"]) if preset else model_path.stem)
+
+    ctx_force_above = preset.get("ctx_force_above") if preset else None
+    if ctx_force_above is not None and ctx > int(ctx_force_above) and not args.force:
+        raise CohercerError(
+            f"Context size {ctx} exceeds {preset['name']} limit {ctx_force_above} (pass --force to override)."
+        )
 
     tuning = resolve_serve_tuning(args, preset)
     ubatch, batch = tuning["ubatch"], tuning["batch"]
@@ -2869,11 +3244,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     llama_server, backend_so = select_serve_toolchain(preset, repo_root)
     moe_mode = is_moe_model_mode(preset, model_path)
+    requires_mmap = bool(preset and preset.get("requires_mmap"))
+    guard_warnings: list[str] = []
+    if moe_mode or requires_mmap:
+        guard_warnings.extend(
+            check_moe_load_guard(args.extra_arg, os.environ, force=bool(args.force))
+        )
+
     if moe_mode:
         n_cpu_moe, moe_report = _resolve_serve_cpu_moe(
             args, model_path, ngl=ngl, ctx=ctx, kv_type=kv_type, llama_server=llama_server,
             backend_so=backend_so, ubatch=ubatch,
             xdna=load_xdna and xdna_backend_active(backend_so),
+            preset=preset,
         )
     else:
         # Non-MoE model modes (Qwen presets, dense GGUFs): skip the expert-aware
@@ -2904,6 +3287,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         else:
             raise CohercerError("llama-server binary not found; set LLAMA_CPP_DIR or add llama-server to PATH.")
 
+    load_mode_arg = str(preset["load_mode"]) if (preset and preset.get("load_mode") is not None) else None
+    lazy_mode_arg = str(preset["lazy_mode"]) if (preset and preset.get("lazy_mode") is not None) else None
+    no_repack_arg = bool(preset and preset.get("no_repack"))
+    fit_arg = str(preset["fit"]) if (preset and preset.get("fit") is not None) else ("off" if moe_mode else None)
+
     plan = build_serve_command(
         llama_server=llama_server,
         model_path=model_path,
@@ -2929,8 +3317,92 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cpu_affinity=tuning["cpu_affinity"],
         flash_attn=tuning["flash_attn"],
         xdna=load_xdna,
+        moe=moe_mode,
+        load_mode=load_mode_arg,
+        lazy_mode=lazy_mode_arg,
+        no_repack=no_repack_arg,
+        fit=fit_arg,
+        allow_mlock=bool(args.force and (moe_mode or requires_mmap)),
     )
+    if moe_mode or requires_mmap:
+        guard_warnings.extend(
+            check_moe_load_guard(None, plan["env"], force=bool(args.force))
+        )
     notices = _xdna_env_notices(load_xdna, plan["env"])
+    notices.extend(guard_warnings)
+
+    # §7.1 launch guard integration
+    guard = _load_sibling_module("launch_guard")
+    mem_avail = read_mem_available_bytes()
+    uma_budget = DEFAULT_UMA_BUDGET_BYTES
+    swap_max = DEFAULT_GUARD_SWAP_BYTES if getattr(args, "guard_swap", None) is None else int(args.guard_swap)
+    gtt_charged = bool(preset.get("gtt_charged", GTT_CHARGED_DEFAULT)) if preset else GTT_CHARGED_DEFAULT
+    is_moe_preset = bool(preset and preset.get("moe"))
+    guard_strict = bool(getattr(args, "guard_strict", False))
+    guard_calibrate = bool(getattr(args, "guard_calibrate", False))
+
+    if moe_mode:
+        gtt_need, anon_need, hot_cpu_file = _moe_guard_needs(moe_report, n_cpu_moe)
+    else:
+        gtt_need, anon_need = _dense_guard_needs(model_path, ngl=ngl, ctx=ctx, kv_type=kv_type, mem_avail=mem_avail)
+        hot_cpu_file = 0
+
+    if guard_calibrate:
+        if is_moe_preset and not args.force:
+            # Calibration relaxes the cgroup limits, not the §7.1 live-memory gate.
+            if mem_avail is None:
+                raise CohercerError(
+                    "Launch guard refused: live MemAvailable is unreadable; cannot verify §7.1 gate "
+                    "(pass --force to override)."
+                )
+            gate = guard.scope_limits(
+                uma_budget, gtt_need, mem_avail, anon_need, hot_cpu_file,
+                margin=GUARD_MARGIN_BYTES, gtt_charged=gtt_charged, swap_max=swap_max,
+            )
+            if not gate.ok:
+                label = preset["name"] if preset else "dense"
+                raise CohercerError(f"Launch guard refused ({label}, calibrate): {gate.reason}")
+        limits = guard.calibration_limits(uma_budget, swap_max=swap_max)
+    elif mem_avail is None:
+        if (is_moe_preset or guard_strict) and not args.force:
+            raise CohercerError(
+                "Launch guard refused: live MemAvailable is unreadable; cannot verify §7.1 gate "
+                "(pass --force to override)."
+            )
+        warn_msg = "warning: live MemAvailable is unreadable; launching with calibration guard limits."
+        print(warn_msg, file=sys.stderr)
+        notices.append(warn_msg)
+        limits = guard.calibration_limits(uma_budget, swap_max=swap_max)
+    else:
+        scope_res = guard.scope_limits(
+            uma_budget,
+            gtt_need,
+            mem_avail,
+            anon_need,
+            hot_cpu_file,
+            margin=GUARD_MARGIN_BYTES,
+            gtt_charged=gtt_charged,
+            swap_max=swap_max,
+        )
+        if not scope_res.ok:
+            if (is_moe_preset or guard_strict) and not args.force:
+                label = preset["name"] if preset else "dense"
+                raise CohercerError(f"Launch guard refused ({label}): {scope_res.reason}")
+            warn_msg = f"warning: launch guard gate missed: {scope_res.reason}"
+            print(warn_msg, file=sys.stderr)
+            notices.append(warn_msg)
+            limits = guard.calibration_limits(uma_budget, swap_max=swap_max)
+        else:
+            limits = scope_res
+
+    guarded = guard.build_guarded_command(
+        plan["argv"],
+        limits,
+        use_systemd=probe_systemd_run(),
+    )
+    plan["argv"] = list(guarded.argv)
+    if not guarded.systemd_used and guarded.fallback_reason:
+        notices.append(guarded.fallback_reason)
 
     if args.dry_run:
         summary = {
@@ -2949,8 +3421,21 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "alias": alias,
             "env": plan["env"],
             "argv": plan["argv"],
+            "guard": {
+                "systemd_used": guarded.systemd_used,
+                "calibrate": guard_calibrate,
+                "gtt_charged": limits.gtt_charged,
+                "gtt_need_bytes": gtt_need,
+                "anon_need_bytes": anon_need,
+                "hot_cpu_file_bytes": hot_cpu_file,
+                "scope_phys_bytes": limits.scope_phys_bytes,
+                "memory_high_bytes": limits.memory_high_bytes,
+                "memory_max_bytes": limits.memory_max_bytes,
+                "memory_swap_max_bytes": limits.memory_swap_max_bytes,
+                "oom_policy": limits.oom_policy,
+            },
         }
-        if preset and preset.get("name") == "inkling":
+        if preset and preset.get("name") in ("inkling", "qwen4-35b"):
             summary["xdna"] = load_xdna
             summary["tuning"] = {
                 "threads": tuning["threads"],
@@ -3425,6 +3910,16 @@ def cmd_harness_opencode(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # Argument Parser & Entrypoint
 # ---------------------------------------------------------------------------
+def _parse_byte_count(raw: str) -> int:
+    try:
+        val = int(raw.strip(), 0)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected integer byte count, got {raw!r}") from exc
+    if val < 0:
+        raise argparse.ArgumentTypeError(f"byte count must be non-negative, got {val}")
+    return val
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cohercer",
@@ -3490,7 +3985,11 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=MODEL_MODE_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p_srv.add_argument("--preset", choices=("auto", *PRESETS), help="Built-in model preset (auto, 27b, 9b, inkling; default: auto when --model is omitted).")
+    p_srv.add_argument(
+        "--preset",
+        choices=("auto", *PRESETS),
+        help="Built-in model preset (auto, 27b, 9b, inkling, qwen4-35b; default: auto when --model is omitted).",
+    )
     p_srv.add_argument("--model", help="Explicit path to GGUF model file.")
     p_srv.add_argument("--profile", help="GGML_XDNA_PROFILE override (default: preset profile or auto).")
     p_srv.add_argument("--ngl", type=int, help="GPU offload layers.")
@@ -3577,6 +4076,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument(
         "--assume-vulkan-nvfp4-scale", action="store_true",
         help="MoE preflight: treat the llama.cpp build as able to run NVFP4+scale weights on Vulkan.",
+    )
+    p_srv.add_argument(
+        "--guard-calibrate", action="store_true", default=False,
+        help="Launch guard: use calibration scope limits (MemoryHigh=infinity, MemoryMax=uma_budget).",
+    )
+    p_srv.add_argument(
+        "--guard-swap", type=_parse_byte_count, default=None, metavar="BYTES",
+        help="Launch guard: override MemorySwapMax in bytes (default: 2 GiB).",
+    )
+    p_srv.add_argument(
+        "--guard-strict", action="store_true", default=False,
+        help="Launch guard: turn dense mode §7.1 gate misses into refusals (unless --force).",
     )
     p_srv.add_argument("--dry-run", action="store_true", help="Print resolved env and command without launching.")
     p_srv.add_argument("--json", action="store_true", help="Emit JSON output (for --dry-run / --daemon).")

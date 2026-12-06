@@ -21,6 +21,7 @@ Stdlib-only, lightweight, and clean under `-W error::ResourceWarning` and
 from __future__ import annotations
 
 import contextlib
+import gc
 import importlib.util
 import io
 import json
@@ -727,10 +728,30 @@ class CohercerServeModeRoutingTests(unittest.TestCase):
         cls.coh = _load_cohercer()
 
     def setUp(self) -> None:
-        for key in ("LLAMA_ARG_N_CPU_MOE", "LLAMA_ARG_CPU_MOE", "LLAMA_CPP_DIR", "GGML_BACKEND_PATH"):
+        for key in (
+            "LLAMA_ARG_N_CPU_MOE",
+            "LLAMA_ARG_CPU_MOE",
+            "LLAMA_ARG_LOAD_MODE",
+            "LLAMA_ARG_LAZY_MODE",
+            "LLAMA_ARG_MLOCK",
+            "LLAMA_ARG_MMAP",
+            "LLAMA_ARG_DIO",
+            "LLAMA_CPP_DIR",
+            "GGML_BACKEND_PATH",
+            "GGML_XDNA_CLAIM_MUL_MAT_ID",
+            "GGML_XDNA_ALLOW_T2",
+        ):
             os.environ.pop(key, None)
 
-    def _serve(self, preset_key: str, args: list[str], patches: list) -> tuple[int, str, str]:
+    def _serve(
+        self,
+        preset_key: str,
+        args: list[str],
+        patches: list,
+        *,
+        mem_available_bytes: int = int(17.5 * GIB),
+        systemd_available: bool = True,
+    ) -> tuple[int, str, str]:
         preset = self.coh.PRESETS[preset_key]
         model_path = Path("/models/fake.gguf")
         out, err = io.StringIO(), io.StringIO()
@@ -742,6 +763,12 @@ class CohercerServeModeRoutingTests(unittest.TestCase):
             ))
             stack.enter_context(mock.patch.object(
                 self.coh, "select_serve_toolchain", return_value=(Path("llama-server"), COHERCER_SCRIPT)
+            ))
+            stack.enter_context(mock.patch.object(
+                self.coh, "read_mem_available_bytes", return_value=mem_available_bytes
+            ))
+            stack.enter_context(mock.patch.object(
+                self.coh, "probe_systemd_run", return_value=systemd_available
             ))
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = self.coh.main(["serve", "--preset", preset_key, *args])
@@ -798,6 +825,355 @@ class CohercerServeModeRoutingTests(unittest.TestCase):
         self.assertFalse(self.coh.PRESETS["27b"]["moe"])
         self.assertFalse(self.coh.PRESETS["9b"]["moe"])
         self.assertTrue(self.coh.PRESETS["inkling"]["moe"])
+        self.assertTrue(self.coh.PRESETS["qwen4-35b"]["moe"])
+        self.assertFalse(self.coh.PRESETS["qwen4-35b"]["xdna"])
+        self.assertTrue(self.coh.PRESETS["qwen4-35b"]["requires_mmap"])
+
+
+class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
+    """WP-W1 dry-run contracts for 27B/9B, Inkling, Qwen4, Rule 6 guard, and globs."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.coh = _load_cohercer()
+        cls._fixtures: dict[str, dict] = {}
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._fixtures.clear()
+        gc.collect()
+
+    def _fixture(self, fixture_name: str) -> dict:
+        if fixture_name not in self._fixtures:
+            fixture_path = PY_DIR / "fixtures" / fixture_name
+            self._fixtures[fixture_name] = json.loads(fixture_path.read_text(encoding="utf-8"))
+        return self._fixtures[fixture_name]
+
+    def setUp(self) -> None:
+        env = mock.patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in (
+            "LLAMA_ARG_N_CPU_MOE",
+            "LLAMA_ARG_CPU_MOE",
+            "LLAMA_ARG_LOAD_MODE",
+            "LLAMA_ARG_LAZY_MODE",
+            "LLAMA_ARG_MLOCK",
+            "LLAMA_ARG_MMAP",
+            "LLAMA_ARG_DIO",
+            "LLAMA_CPP_DIR",
+            "GGML_BACKEND_PATH",
+            "GGML_XDNA_MODE",
+            "GGML_XDNA_CLAIM_MUL_MAT_ID",
+            "GGML_XDNA_ALLOW_T2",
+        ):
+            os.environ.pop(key, None)
+
+    def _run_qwen4_dry_run(
+        self,
+        fixture_name: str,
+        mem_available_bytes: int,
+        extra_cli: list[str] | None = None,
+        *,
+        gtt_free_bytes: int = int(10.0 * GIB),
+        systemd_available: bool = True,
+    ) -> tuple[int, dict, str]:
+        hdr = self._fixture(fixture_name)
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="cohercer_q4_") as td:
+            model_path = Path(td) / fixture_name.replace(".header.json", ".gguf")
+            model_path.write_bytes(b"GGUF")
+            hdr["path"] = str(model_path)
+            with (
+                mock.patch.object(self.coh, "read_gguf_model_tensors", return_value=hdr),
+                mock.patch.object(
+                    self.coh,
+                    "read_gpu_memory_info",
+                    return_value={
+                        "sysfs_path": "/sys/fake",
+                        "gtt_total_bytes": int(11.38 * GIB),
+                        "gtt_used_bytes": max(int(11.38 * GIB) - gtt_free_bytes, 0),
+                        "vram_total_bytes": 512 * MIB,
+                        "vram_used_bytes": 0,
+                    },
+                ),
+                mock.patch.object(
+                    self.coh, "read_mem_available_bytes", return_value=mem_available_bytes
+                ),
+                mock.patch.object(
+                    self.coh, "probe_systemd_run", return_value=systemd_available
+                ),
+                mock.patch.object(
+                    self.coh,
+                    "select_serve_toolchain",
+                    return_value=(Path("/opt/llama-inkling/llama-server"), Path("/repo/build-v3/libggml-xdna.so")),
+                ),
+                mock.patch.object(
+                    self.coh, "derive_physical_core_affinity", return_value=None
+                ),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = self.coh.main([
+                    "serve",
+                    "--preset", "qwen4-35b",
+                    "--model", str(model_path),
+                    "--dry-run",
+                    "--json",
+                    *(extra_cli or []),
+                ])
+        plan = json.loads(out.getvalue()) if rc == 0 else {}
+        return rc, plan, err.getvalue()
+
+    def test_dense_27b_and_9b_guard_prefix_and_warn_not_refuse_unless_strict(self) -> None:
+        meta_27b: list[tuple[str, object]] = [
+            ("general.architecture", "qwen35"),
+            ("general.name", "Synthetic-27B"),
+            ("qwen35.context_length", 262144),
+            ("qwen35.block_count", 64),
+            ("qwen35.embedding_length", 5120),
+            ("qwen35.attention.head_count", 24),
+            ("qwen35.attention.head_count_kv", 4),
+            ("qwen35.attention.key_length", 256),
+            ("qwen35.attention.value_length", 256),
+            ("qwen35.full_attention_interval", 4),
+        ]
+        with tempfile.TemporaryDirectory(prefix="cohercer_dense_guard_") as td:
+            p27 = Path(td) / "Huihui-Qwen3.8-27B-abliterated-Q4_K.gguf"
+            p27.write_bytes(_build_gguf_v3_bytes(meta_27b))
+            os.truncate(p27, int(15.66 * GIB))
+
+            p9 = Path(td) / "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf"
+            p9.write_bytes(_build_gguf_v3_bytes(meta_27b[:10]))
+            os.truncate(p9, int(5.24 * GIB))
+
+            # Healthy MemAvailable: both 27B and 9B get guard prefix, inner argv unchanged.
+            for preset_key, mpath in (("27b", p27), ("9b", p9)):
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.object(self.coh, "read_mem_available_bytes", return_value=20 * GIB),
+                    mock.patch.object(self.coh, "probe_systemd_run", return_value=True),
+                    mock.patch.object(
+                        self.coh, "select_serve_toolchain",
+                        return_value=(Path("llama-server"), Path("/repo/build/libggml-xdna.so")),
+                    ),
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    rc = self.coh.main([
+                        "serve", "--preset", preset_key, "--model", str(mpath), "--dry-run", "--json"
+                    ])
+                self.assertEqual(rc, 0, err.getvalue())
+                plan = json.loads(out.getvalue())
+                argv = plan["argv"]
+                self.assertEqual(argv[:4], ["systemd-run", "--user", "--scope", "--quiet"])
+                self.assertIn("OOMPolicy=kill", argv)
+                self.assertNotIn("-fit", argv)
+                self.assertNotIn("-lm", argv)
+                self.assertEqual(plan["guard"]["hot_cpu_file_bytes"], 0)
+
+            # Gate miss on 27B (12.5 GiB): warns and succeeds without --guard-strict.
+            out_w, err_w = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(self.coh, "read_mem_available_bytes", return_value=int(12.5 * GIB)),
+                mock.patch.object(self.coh, "probe_systemd_run", return_value=True),
+                mock.patch.object(
+                    self.coh, "select_serve_toolchain",
+                    return_value=(Path("llama-server"), Path("/repo/build/libggml-xdna.so")),
+                ),
+                contextlib.redirect_stdout(out_w),
+                contextlib.redirect_stderr(err_w),
+            ):
+                rc_w = self.coh.main([
+                    "serve", "--preset", "27b", "--model", str(p27), "--dry-run", "--json"
+                ])
+            self.assertEqual(rc_w, 0, err_w.getvalue())
+            self.assertIn("launch guard gate missed", err_w.getvalue())
+
+            # --guard-strict turns dense gate miss into refusal unless --force.
+            err_s = io.StringIO()
+            with (
+                mock.patch.object(self.coh, "read_mem_available_bytes", return_value=int(12.5 * GIB)),
+                mock.patch.object(self.coh, "probe_systemd_run", return_value=True),
+                mock.patch.object(
+                    self.coh, "select_serve_toolchain",
+                    return_value=(Path("llama-server"), Path("/repo/build/libggml-xdna.so")),
+                ),
+                contextlib.redirect_stderr(err_s),
+            ):
+                rc_s = self.coh.main([
+                    "serve", "--preset", "27b", "--model", str(p27), "--guard-strict", "--dry-run"
+                ])
+            self.assertEqual(rc_s, 1)
+            self.assertIn("shortfall", err_s.getvalue())
+
+    def test_qwen4_iq2_m_and_iq3_xxs_dry_run_contract(self) -> None:
+        os.environ["GGML_XDNA_CLAIM_MUL_MAT_ID"] = "0"
+        os.environ["GGML_XDNA_ALLOW_T2"] = "1"
+        rc2, plan2, err2 = self._run_qwen4_dry_run(
+            "qwen4_35b_a3b_iq2_m.header.json", mem_available_bytes=int(17.5 * GIB)
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertEqual(plan2["env"], {})
+        for key in self.coh.XDNA_ENV_KEYS:
+            self.assertNotIn(key, plan2["env"])
+        self.assertIn("GGML_XDNA_CLAIM_MUL_MAT_ID", self.coh.XDNA_ENV_KEYS)
+        self.assertIn("GGML_XDNA_ALLOW_T2", self.coh.XDNA_ENV_KEYS)
+        self.assertTrue(
+            any("GGML_XDNA_CLAIM_MUL_MAT_ID" in n and "GGML_XDNA_ALLOW_T2" in n for n in plan2.get("notices", [])),
+            plan2.get("notices"),
+        )
+        argv2 = plan2["argv"]
+        self.assertEqual(argv2[:4], ["systemd-run", "--user", "--scope", "--quiet"])
+        self.assertTrue(any(a.startswith("MemoryHigh=") for a in argv2))
+        self.assertTrue(any(a.startswith("MemoryMax=") for a in argv2))
+        self.assertTrue(any(a.startswith("MemorySwapMax=") for a in argv2))
+        self.assertIn("OOMPolicy=kill", argv2)
+        for flag, val in (
+            ("-lm", "mmap"),
+            ("-lzm", "on"),
+            ("-fit", "off"),
+            ("-c", "32768"),
+            ("-np", "1"),
+        ):
+            self.assertTrue(_has_pair(argv2, flag, val), (flag, val, argv2))
+        self.assertIn("-nr", argv2)
+        ncmoe2 = int(argv2[argv2.index("--n-cpu-moe") + 1])
+        self.assertIn(ncmoe2, (11, 12, 13))
+
+        rc3, plan3, err3 = self._run_qwen4_dry_run(
+            "qwen4_35b_a3b_iq3_xxs.header.json", mem_available_bytes=int(18.5 * GIB)
+        )
+        self.assertEqual(rc3, 0, err3)
+        self.assertEqual(plan3["env"], {})
+        argv3 = plan3["argv"]
+        self.assertTrue(_has_pair(argv3, "-lm", "mmap"))
+        self.assertTrue(_has_pair(argv3, "-lzm", "on"))
+        self.assertIn("-nr", argv3)
+        self.assertTrue(_has_pair(argv3, "-fit", "off"))
+        ncmoe3 = int(argv3[argv3.index("--n-cpu-moe") + 1])
+        self.assertEqual(ncmoe3, 17)
+
+    def test_qwen4_refuses_at_12_5_gib_with_shortfall(self) -> None:
+        rc, _, err = self._run_qwen4_dry_run(
+            "qwen4_35b_a3b_iq2_m.header.json", mem_available_bytes=int(12.5 * GIB)
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("shortfall", err)
+
+    def test_calibrate_does_not_bypass_moe_live_gate(self) -> None:
+        argv = ["--guard-calibrate", "--guard-swap", "0"]
+        rc, _, err = self._run_qwen4_dry_run(
+            "qwen4_35b_a3b_iq2_m.header.json", mem_available_bytes=int(12.5 * GIB), extra_cli=argv
+        )
+        self.assertEqual(rc, 1, err)
+        self.assertIn("calibrate", err)
+        rc, _, err = self._run_qwen4_dry_run(
+            "qwen4_35b_a3b_iq2_m.header.json",
+            mem_available_bytes=int(12.5 * GIB),
+            extra_cli=argv + ["--force"],
+        )
+        self.assertEqual(rc, 0, err)
+
+    def test_guard_calibrate_swap_and_systemd_fallback(self) -> None:
+        rc_cal, plan_cal, err_cal = self._run_qwen4_dry_run(
+            "qwen4_35b_a3b_iq2_m.header.json",
+            mem_available_bytes=int(17.5 * GIB),
+            extra_cli=["--guard-calibrate", "--guard-swap", "0"],
+        )
+        self.assertEqual(rc_cal, 0, err_cal)
+        self.assertIn("MemoryHigh=infinity", plan_cal["argv"])
+        self.assertIn("MemorySwapMax=0", plan_cal["argv"])
+        self.assertTrue(plan_cal["guard"]["calibrate"])
+
+        rc_fb, plan_fb, err_fb = self._run_qwen4_dry_run(
+            "qwen4_35b_a3b_iq2_m.header.json",
+            mem_available_bytes=int(17.5 * GIB),
+            systemd_available=False,
+        )
+        self.assertEqual(rc_fb, 0, err_fb)
+        self.assertFalse(plan_fb["guard"]["systemd_used"])
+        self.assertNotIn("systemd-run", plan_fb["argv"])
+        self.assertEqual(plan_fb["argv"][:2], ["sh", "-c"])
+        self.assertTrue(
+            any("systemd-run --user is unavailable" in n for n in plan_fb.get("notices", [])),
+            plan_fb.get("notices"),
+        )
+
+    def test_rule6_guard_blocks_forbidden_flags_and_env_unless_forced(self) -> None:
+        flag_cases: list[list[str]] = [
+            ["--extra-arg=--no-mmap"],
+            ["--extra-arg=--mlock"],
+            ["--extra-arg=-dio"],
+            ["--extra-arg=--direct-io"],
+            ["--extra-arg=-lm", "--extra-arg=none"],
+            ["--extra-arg=-lm", "--extra-arg=mlock"],
+            ["--extra-arg=-lm", "--extra-arg=mmap+mlock"],
+            ["--extra-arg=-lm", "--extra-arg=dio"],
+            ["--extra-arg=--load-mode=none"],
+            ["--extra-arg=-lzm", "--extra-arg=off"],
+            ["--extra-arg=--lazy-mode", "--extra-arg=off"],
+            ["--extra-arg=--lazy-mode=off"],
+        ]
+        for extra in flag_cases:
+            with self.subTest(extra=extra):
+                rc, _, err = self._run_qwen4_dry_run(
+                    "qwen4_35b_a3b_iq2_m.header.json",
+                    mem_available_bytes=int(17.5 * GIB),
+                    extra_cli=extra,
+                )
+                self.assertEqual(rc, 1)
+                self.assertIn("Rule 6", err)
+
+                rc_f, _, err_f = self._run_qwen4_dry_run(
+                    "qwen4_35b_a3b_iq2_m.header.json",
+                    mem_available_bytes=int(17.5 * GIB),
+                    extra_cli=[*extra, "--force"],
+                )
+                self.assertEqual(rc_f, 0, err_f)
+
+        env_cases: list[dict[str, str]] = [
+            {"LLAMA_ARG_LOAD_MODE": "none"},
+            {"LLAMA_ARG_LAZY_MODE": "off"},
+            {"LLAMA_ARG_MLOCK": "1"},
+            {"LLAMA_ARG_MMAP": "0"},
+            {"LLAMA_ARG_DIO": "1"},
+            {"GGML_XDNA_CLAIM_MUL_MAT_ID": "1"},
+        ]
+        for env_patch in env_cases:
+            with self.subTest(env=env_patch):
+                with mock.patch.dict(os.environ, env_patch):
+                    rc, _, err = self._run_qwen4_dry_run(
+                        "qwen4_35b_a3b_iq2_m.header.json",
+                        mem_available_bytes=int(17.5 * GIB),
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertIn("Rule 6", err)
+
+                    rc_f, _, err_f = self._run_qwen4_dry_run(
+                        "qwen4_35b_a3b_iq2_m.header.json",
+                        mem_available_bytes=int(17.5 * GIB),
+                        extra_cli=["--force"],
+                    )
+                    self.assertEqual(rc_f, 0, err_f)
+
+    def test_qwen4_globs_exclude_qwen3_and_sidecars_and_prefer_iq3_xxs(self) -> None:
+        preset = self.coh.PRESETS["qwen4-35b"]
+        with tempfile.TemporaryDirectory(prefix="cohercer_q4_glob_") as td:
+            mdir = Path(td)
+            (mdir / "Qwen3.6-35B-A3B-Q4_K_M.gguf").write_bytes(b"x")
+            (mdir / "mtp-Qwen4-35B-A3B-Q4_0.gguf").write_bytes(b"x")
+            (mdir / "mmproj-Qwen4-35B-A3B-f16.gguf").write_bytes(b"x")
+            self.assertIsNone(self.coh._find_preset_gguf(preset, [mdir]))
+
+            iq2 = mdir / "Qwen4-35B-A3B-IQ2_M.gguf"
+            iq2.write_bytes(b"x")
+            self.assertEqual(self.coh._find_preset_gguf(preset, [mdir]), iq2)
+
+            iq3 = mdir / "Qwen4-35B-A3B-IQ3_XXS.gguf"
+            iq3.write_bytes(b"x")
+            # D3: IQ2_M stays preferred; IQ3_XXS is gated behind Q6.
+            self.assertEqual(self.coh._find_preset_gguf(preset, [mdir]), iq2)
 
 
 if __name__ == "__main__":

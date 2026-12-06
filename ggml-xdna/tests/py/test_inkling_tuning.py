@@ -39,7 +39,14 @@ TUNING_ENV = (
     "GGML_XDNA_STATS_OUT",
     "GGML_XDNA_LOG_LEVEL",
     "GGML_XDNA_DISABLE",
+    "GGML_XDNA_CLAIM_MUL_MAT_ID",
+    "GGML_XDNA_ALLOW_T2",
     "LLAMA_CPP_DIR",
+    "LLAMA_ARG_LOAD_MODE",
+    "LLAMA_ARG_LAZY_MODE",
+    "LLAMA_ARG_MLOCK",
+    "LLAMA_ARG_MMAP",
+    "LLAMA_ARG_DIO",
 )
 
 
@@ -92,6 +99,8 @@ class InklingTuningBase(unittest.TestCase):
             cpu_affinity=tuning["cpu_affinity"],
             flash_attn=tuning["flash_attn"],
             xdna=tuning["xdna"],
+            moe=bool(preset.get("moe", False)),
+            fit=preset.get("fit"),
         )
         kwargs.update(overrides)
         return self.coh.build_serve_command(**kwargs)
@@ -101,6 +110,8 @@ class InklingTuningBase(unittest.TestCase):
         serve_args: list[str],
         preset_key: str = "inkling",
         preset_overrides: dict | None = None,
+        mem_available_bytes: int = int(17.5 * 1024**3),
+        systemd_available: bool = True,
     ) -> tuple[int, dict, str]:
         preset = dict(self.coh.PRESETS[preset_key])
         if preset_overrides:
@@ -117,6 +128,8 @@ class InklingTuningBase(unittest.TestCase):
                 return_value=(Path("llama-server"), Path("/repo/libggml-xdna.so")),
             ),
             mock.patch.object(self.coh, "_resolve_serve_cpu_moe", return_value=(None, None)),
+            mock.patch.object(self.coh, "read_mem_available_bytes", return_value=mem_available_bytes),
+            mock.patch.object(self.coh, "probe_systemd_run", return_value=systemd_available),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
@@ -198,8 +211,22 @@ class PresetContractTests(InklingTuningBase):
         self.assertTrue(_has_pair(argv, "-ub", "512"))
         self.assertTrue(_has_pair(argv, "-b", "2048"))
         self.assertTrue(_has_pair(argv, "-dev", "Vulkan0"))
+        self.assertTrue(_has_pair(argv, "-fit", "off"))
         self.assertIn("GGML_BACKEND_PATH", plan["env"])
+        self.assertEqual(plan["env"]["GGML_XDNA_CLAIM_MUL_MAT_ID"], "0")
         self.assertTrue(plan["xdna"])
+
+    def test_inkling_dry_run_adds_guard_prefix_fit_off_and_claim_zero(self) -> None:
+        rc, plan, err = self._dry_run([])
+        self.assertEqual(rc, 0, err)
+        argv = plan["argv"]
+        self.assertEqual(argv[:4], ["systemd-run", "--user", "--scope", "--quiet"])
+        self.assertTrue(any(arg.startswith("MemoryHigh=") for arg in argv))
+        self.assertTrue(any(arg.startswith("MemoryMax=") for arg in argv))
+        self.assertTrue(any(arg.startswith("MemorySwapMax=") for arg in argv))
+        self.assertIn("OOMPolicy=kill", argv)
+        self.assertTrue(_has_pair(argv, "-fit", "off"))
+        self.assertEqual(plan["env"]["GGML_XDNA_CLAIM_MUL_MAT_ID"], "0")
 
     def test_inkling_falls_back_to_llama_defaults_when_topology_unavailable(self) -> None:
         with mock.patch.object(self.coh, "derive_physical_core_affinity", return_value=None):
@@ -550,6 +577,10 @@ class BackendDisabledTests(InklingTuningBase):
                 return_value=(Path("llama-server"), Path("/repo/libggml-xdna.so")),
             ),
             mock.patch.object(self.coh, "_resolve_serve_cpu_moe", return_value=(None, None)),
+            mock.patch.object(
+                self.coh, "read_mem_available_bytes", return_value=int(17.5 * 1024**3)
+            ),
+            mock.patch.object(self.coh, "probe_systemd_run", return_value=True),
             contextlib.redirect_stdout(out),
         ):
             rc = self.coh.main(["serve", "--preset", "inkling", "--no-xdna", "--dry-run"])

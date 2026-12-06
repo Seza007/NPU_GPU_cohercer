@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import importlib.util
 import io
 import json
@@ -151,9 +152,12 @@ class _Base(unittest.TestCase):
         )
         return stack
 
-    def _main(self, argv: list[str]) -> tuple[int, str, str]:
+    def _main(self, argv: list[str], *, systemd_available: bool = True) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(self.coh.subprocess, "Popen", side_effect=AssertionError("must not launch")):
+        with (
+            mock.patch.object(self.coh.subprocess, "Popen", side_effect=AssertionError("must not launch")),
+            mock.patch.object(self.coh, "probe_systemd_run", return_value=systemd_available),
+        ):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = self.coh.main(argv)
         return rc, out.getvalue(), err.getvalue()
@@ -307,8 +311,9 @@ class MoeSelectionTests(_Base):
 
     def test_host_buffer_keeps_overridden_experts_in_gtt(self) -> None:
         report = self._run(64 * GIB, 64 * GIB, no_host=False)
-        self.assertEqual(report["rows"][3]["vulkan_host_bytes"], 4 * GIB)
-        self.assertEqual(report["rows"][3]["cpu_bytes"], 0)
+        # Q1 places input layer token_embd (1 GiB) on CPU; 3 overridden experts (3 GiB) sit in Vulkan_Host.
+        self.assertEqual(report["rows"][3]["vulkan_host_bytes"], 3 * GIB)
+        self.assertEqual(report["rows"][3]["cpu_bytes"], 1 * GIB)
         self.assertEqual(len({r["gtt_need_bytes"] for r in report["rows"]}), 1)
         self.assertTrue(any("frees no memory" in n for n in report["notes"]))
 
@@ -415,13 +420,21 @@ class PlacementTests(_Base):
         gguf = self.coh.read_gguf_model_tensors(_write_gguf(self.tmp / "q5.gguf", meta, tensors))
         size = gguf["tensors"][0]["nbytes"]
         off = self.coh.compute_moe_preflight(gguf, 1024, "q8_0", 64 * GIB, 64 * GIB)
-        on = self.coh.compute_moe_preflight(gguf, 1024, "q8_0", 64 * GIB, 64 * GIB, xdna=True)
+        # D5=0 default: ACCEL does not claim MUL_MAT_ID unless claim_mul_mat_id=True.
+        on_default = self.coh.compute_moe_preflight(gguf, 1024, "q8_0", 64 * GIB, 64 * GIB, xdna=True)
+        self.assertEqual(on_default["rows"][2]["xdna_host_bytes"], 0)
+        self.assertEqual(on_default["rows"][2]["vulkan_host_bytes"], 2 * size)
+        on = self.coh.compute_moe_preflight(
+            gguf, 1024, "q8_0", 64 * GIB, 64 * GIB, xdna=True, claim_mul_mat_id=True,
+        )
         row, base = on["rows"][2], off["rows"][2]
         self.assertEqual((row["xdna_host_bytes"], row["vulkan_host_bytes"]), (2 * size, 0))
         self.assertEqual(base["gtt_need_bytes"] - row["gtt_need_bytes"], 2 * size)
         self.assertEqual(row["ram_need_bytes"] - base["ram_need_bytes"], 2 * size)
         self.assertTrue(any("XDNA_Host" in n for n in on["notes"]))
-        tight = self.coh.compute_moe_preflight(gguf, 1024, "q8_0", GIB // 2 + size + MIB * 4, 64 * GIB, xdna=True)
+        tight = self.coh.compute_moe_preflight(
+            gguf, 1024, "q8_0", GIB // 2 + size + MIB * 4, 64 * GIB, xdna=True, claim_mul_mat_id=True,
+        )
         self.assertEqual(tight["selected_n"], 1)
 
     def test_xdna_active_needs_an_enabled_plugin(self) -> None:
@@ -667,14 +680,17 @@ class PreflightCliTests(_Base):
         self.assertEqual(backend, repo / "ggml-xdna" / "build" / "libggml-xdna.so")
 
         model = str(self._model())
-        with self._fake_host(4 * GIB, 8 * GIB):
+        with self._fake_host(5 * GIB, 9 * GIB):
             rc, out, err = self._main(
                 ["serve", "--preset", "inkling", "--model", model, "--dry-run", "--json"]
             )
         self.assertEqual(rc, 0, err)
         plan = json.loads(out)
-        self.assertIn("llama.cpp-inkling", plan["argv"][0])
+        self.assertTrue(any("llama.cpp-inkling" in arg for arg in plan["argv"]))
         self.assertIn("build-v3", plan["env"]["GGML_BACKEND_PATH"])
+        self.assertEqual(plan["env"]["GGML_XDNA_CLAIM_MUL_MAT_ID"], "0")
+        self.assertIn("-fit", plan["argv"])
+        self.assertEqual(plan["argv"][plan["argv"].index("-fit") + 1], "off")
 
         os.environ["LLAMA_CPP_DIR"] = str(self.tmp / "llama.cpp")
         os.environ["GGML_BACKEND_PATH"] = "/custom/backend.so"
@@ -736,6 +752,98 @@ class ServeModeRoutingTests(_Base):
         self.assertTrue(self.coh.is_moe_model_mode(None, self._model()))
         self.assertFalse(self.coh.is_moe_model_mode(None, self._dense_model()))
         self.assertFalse(self.coh.is_moe_model_mode(None, None))
+
+
+class Qwen4PreflightTests(_Base):
+    """WP-W1: Q1/Q2 preflight routing on Q0 Qwen4 fixtures + MoE preset no-fit refusals."""
+
+    FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+    def _load_fixture(self, filename: str) -> dict:
+        data = json.loads((self.FIXTURES_DIR / filename).read_text(encoding="utf-8"))
+        data["path"] = str(self.tmp / filename.replace(".header.json", ".gguf"))
+        return data
+
+    def test_per_layer_suffixes_preserve_qwen4_arrays_over_64_items(self) -> None:
+        meta = _moe_metadata(80)
+        meta["synthmoe.attention.recurrent_layers"] = [i % 4 != 3 for i in range(80)]
+        meta["synthmoe.attention.compress_ratios"] = [0 if i % 4 != 3 else 4 for i in range(80)]
+        parsed = self.coh.parse_gguf_metadata(_write_gguf(self.tmp / "q4_arr.gguf", meta, []))
+        self.assertEqual(len(parsed["metadata"]["synthmoe.attention.recurrent_layers"]), 80)
+        self.assertEqual(len(parsed["metadata"]["synthmoe.attention.compress_ratios"]), 80)
+
+    def test_qwen4_iq2_m_and_iq3_xxs_preflight_through_q1_and_q2(self) -> None:
+        try:
+            iq2_m = self._load_fixture("qwen4_35b_a3b_iq2_m.header.json")
+            r_iq2 = self.coh.compute_moe_preflight(
+                iq2_m,
+                ctx=32768,
+                kv_type="q8_0",
+                gtt_free_bytes=int(10.0 * GIB),
+                mem_available_bytes=int(17.5 * GIB),
+                ngl=99,
+                ubatch=512,
+                parallel=1,
+                mmap=True,
+                lazy_mode="on",
+                load_mtp=False,
+                repack=False,
+                xdna=False,
+            )
+            self.assertTrue(r_iq2["applicable"])
+            self.assertTrue(r_iq2["fits"])
+            self.assertIn(r_iq2["selected_n"], (11, 12, 13))
+            self.assertEqual(r_iq2["kv"]["attn_layers"], 10)
+            self.assertEqual(r_iq2["kv"]["recurrent_layers"], 30)
+            self.assertGreater(r_iq2["kv"]["indexer_bytes"], 0)
+            self.assertGreater(r_iq2["kv"]["ple_conv_bytes"], 0)
+            row = r_iq2["rows"][r_iq2["selected_n"]]
+            self.assertGreater(row["lazy_file_bytes"], 10 * GIB)
+            self.assertGreater(row["hot_cpu_file_bytes"], 3 * GIB)
+            self.assertEqual(row["xdna_host_bytes"], 0)
+            del iq2_m, r_iq2
+
+            iq3_xxs = self._load_fixture("qwen4_35b_a3b_iq3_xxs.header.json")
+            r_iq3 = self.coh.compute_moe_preflight(
+                iq3_xxs,
+                ctx=32768,
+                kv_type="q8_0",
+                gtt_free_bytes=int(10.0 * GIB),
+                mem_available_bytes=int(18.5 * GIB),
+                ngl=99,
+                ubatch=512,
+                parallel=1,
+                mmap=True,
+                lazy_mode="on",
+                load_mtp=False,
+                repack=False,
+                xdna=False,
+            )
+            self.assertTrue(r_iq3["fits"])
+            self.assertEqual(r_iq3["selected_n"], 17)
+            row3 = r_iq3["rows"][r_iq3["selected_n"]]
+            self.assertLessEqual(
+                row3["gtt_need_bytes"] + row3["anon_need_bytes"] + row3["hot_cpu_file_bytes"],
+                int(18.25 * GIB),
+            )
+            del iq3_xxs, r_iq3
+        finally:
+            gc.collect()
+
+    def test_inkling_and_qwen4_refuse_no_fit_unless_forced(self) -> None:
+        model = str(self._model())
+        for preset_key in ("inkling", "qwen4-35b"):
+            with self.subTest(preset=preset_key):
+                with self._fake_host(GIB, GIB):
+                    rc, _, err = self._main(["serve", "--preset", preset_key, "--model", model, "--dry-run"])
+                    self.assertEqual(rc, 1)
+                    self.assertIn("shortfall", err)
+                    # With --force, preflight/guard no-fit is bypassed cleanly in dry-run.
+                    rc_force, out_force, err_force = self._main(
+                        ["serve", "--preset", preset_key, "--model", model, "--dry-run", "--json", "--force"]
+                    )
+                    self.assertEqual(rc_force, 0, err_force)
+                    self.assertIn("argv", json.loads(out_force))
 
 
 if __name__ == "__main__":
