@@ -85,6 +85,7 @@ struct XdnaConfig {
     bool        enable_repack     = false; // GGML_XDNA_ENABLE_REPACK=1 (opt-in XDNA_Excl R-2)
     bool        inject_fault      = false; // GGML_XDNA_INJECT_FAULT=1 (R-9 test hook)
     bool        enable_fa         = false; // GGML_XDNA_ENABLE_FA=1 (K4 FLASH_ATTN_EXT prefill)
+    bool        claim_mul_mat_id  = false; // GGML_XDNA_CLAIM_MUL_MAT_ID=1 (ACCEL MoE claim; D5=0)
     int32_t     min_batch         = XDNA_DEFAULT_MIN_BATCH; // GGML_XDNA_MIN_BATCH (R-6)
     int32_t     log_level         = 2;     // GGML_XDNA_LOG_LEVEL
     int32_t     cpu_threads       = 0;     // GGML_XDNA_THREADS (0 = auto physical cores)

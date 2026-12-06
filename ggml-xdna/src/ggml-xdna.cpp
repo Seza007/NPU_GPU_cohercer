@@ -245,6 +245,13 @@ XdnaConfig XdnaConfig::from_env() {
     t1.fast_math = parse_env_bool(std::getenv("GGML_XDNA_FAST_MATH"), named_profile);
     t1.allow_t2  = parse_env_bool(std::getenv("GGML_XDNA_ALLOW_T2"), false);
     t1.stats     = parse_env_bool(std::getenv("GGML_XDNA_STATS"), false);
+
+    // D5=0: ACCEL keeps rejecting MUL_MAT_ID unless explicitly opted in. The opt-in
+    // T2 MoE path (GGML_XDNA_ALLOW_T2=1) implies the claim so existing T2 runs work.
+    cfg.claim_mul_mat_id = parse_env_bool(std::getenv("GGML_XDNA_CLAIM_MUL_MAT_ID"), false);
+    if (t1.allow_t2) {
+        cfg.claim_mul_mat_id = true;
+    }
     if (const char * v = std::getenv("GGML_XDNA_PROFILE_DIR")) {
         t1.profile_dir = v;
     }
@@ -1283,6 +1290,9 @@ bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const struct g
         if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) {
             return false;
         }
+        if (op->op == GGML_OP_MUL_MAT_ID && !cfg.claim_mul_mat_id) {
+            return false;
+        }
         if (!op->src[0] || !op->src[1]) {
             return false;
         }
@@ -1444,6 +1454,9 @@ void ensure_devices_enumerated(ggml_backend_reg_t reg) {
                  ctx->num_cols, ctx->num_rows, ctx->aie_mhz,
                  ctx->xrt_available ? "yes" : "no",
                  cfg.accel_mode ? "accel" : "igpu");
+        XDNA_LOG(xdna::LogLevel::INFO,
+                 "MUL_MAT_ID ACCEL claim: %d (GGML_XDNA_CLAIM_MUL_MAT_ID, allow_t2=%d)",
+                 cfg.claim_mul_mat_id ? 1 : 0, cfg.t1.allow_t2 ? 1 : 0);
 
         state.dev_ctxs.push_back(std::move(ctx));
         state.devices.push_back(std::move(dev));

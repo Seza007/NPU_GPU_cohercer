@@ -572,7 +572,25 @@ void check_supports_op_mode(ggml_backend_dev_t dev, const OpFixtures & fx, const
 
     // Positive controls
     expect(ggml_backend_dev_supports_op(dev, fx.mm_q4k_valid),   lbl("accepts valid Q4_K MUL_MAT"));
-    expect(ggml_backend_dev_supports_op(dev, fx.mmid_q4k_valid), lbl("accepts valid Q4_K MUL_MAT_ID"));
+    if (!accel) {
+        expect(ggml_backend_dev_supports_op(dev, fx.mmid_q4k_valid), lbl("accepts valid Q4_K MUL_MAT_ID"));
+    } else {
+        // D5=0: ACCEL only claims MUL_MAT_ID when GGML_XDNA_CLAIM_MUL_MAT_ID is set
+        // (or the opt-in T2 MoE path is on). Assert both sides of the gate.
+        EnvRestore restore_claim("GGML_XDNA_CLAIM_MUL_MAT_ID");
+        EnvRestore restore_t2("GGML_XDNA_ALLOW_T2");
+        unsetenv("GGML_XDNA_CLAIM_MUL_MAT_ID");
+        unsetenv("GGML_XDNA_ALLOW_T2");
+        xdna::XdnaConfig::reload_from_env();
+        expect(!ggml_backend_dev_supports_op(dev, fx.mmid_q4k_valid),
+               lbl("rejects valid Q4_K MUL_MAT_ID when the claim is off"));
+        setenv("GGML_XDNA_CLAIM_MUL_MAT_ID", "1", 1);
+        xdna::XdnaConfig::reload_from_env();
+        expect(ggml_backend_dev_supports_op(dev, fx.mmid_q4k_valid),
+               lbl("accepts valid Q4_K MUL_MAT_ID when the claim is on"));
+        unsetenv("GGML_XDNA_CLAIM_MUL_MAT_ID");
+        xdna::XdnaConfig::reload_from_env();
+    }
     expect(ggml_backend_dev_supports_op(dev, fx.fa_valid),       lbl("accepts valid FLASH_ATTN_EXT (FA enabled)"));
     if (!accel) {
         expect(ggml_backend_dev_supports_op(dev, fx.mm_f32),     lbl("IGPU/HAX accepts unscaled F32 MUL_MAT"));

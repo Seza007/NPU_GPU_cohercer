@@ -1087,6 +1087,7 @@ void test_apr_chunking_and_staging() {
 namespace {
 
 constexpr const char * kEnvAllowT2  = "GGML_XDNA_ALLOW_T2";
+constexpr const char * kEnvClaimMmid = "GGML_XDNA_CLAIM_MUL_MAT_ID";
 constexpr const char * kEnvStatsOut = "GGML_XDNA_STATS_OUT";
 constexpr const char * kStatsPath   = "/tmp/ggml_xdna_test_hax_routing_stats.json";
 
@@ -1602,8 +1603,16 @@ void test_mul_mat_id_supports_op_routing() {
 
     set_mode("accel");
     expect(xdna_dev0() == dev, "ACCEL run uses the same XDNA device");
-    expect(supports(dev, f.dst), "ACCEL accepts plain MUL_MAT_ID at M=32");
-    expect(!supports(dev, small.dst), "ACCEL rejects MUL_MAT_ID below prefill gate (M=8 < 32)");
+    {
+        EnvScope no_claim(kEnvClaimMmid, nullptr);
+        expect(!supports(dev, f.dst), "ACCEL rejects plain MUL_MAT_ID at M=32 when claim is off");
+        expect(!supports(dev, small.dst), "ACCEL rejects MUL_MAT_ID below prefill gate (M=8 < 32)");
+    }
+    {
+        EnvScope claim_on(kEnvClaimMmid, "1");
+        expect(supports(dev, f.dst), "ACCEL accepts plain MUL_MAT_ID at M=32 when claim is on");
+        expect(!supports(dev, small.dst), "ACCEL still rejects MUL_MAT_ID below prefill gate when claim is on");
+    }
     set_mode(nullptr);
 }
 
@@ -2690,8 +2699,16 @@ void test_mul_mat_id_scales_dtypes_zero_and_modes() {
     expect(ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU && supports(dev, f.dst),
            "MUL_MAT_ID mode=auto keeps the IGPU/HAX route");
     set_mode("accel");
-    expect(ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL && supports(dev, f.dst),
-           "MUL_MAT_ID mode=accel claims prefill-size work");
+    {
+        EnvScope no_claim(kEnvClaimMmid, nullptr);
+        expect(ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL && !supports(dev, f.dst),
+               "MUL_MAT_ID mode=accel rejects prefill-size work when the claim is off");
+    }
+    {
+        EnvScope claim_on(kEnvClaimMmid, "1");
+        expect(ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL && supports(dev, f.dst),
+               "MUL_MAT_ID mode=accel claims prefill-size work when the claim is on");
+    }
     set_mode(nullptr);
 }
 
