@@ -1,0 +1,6 @@
+ggml_vulkan: Found 1 Vulkan devices:
+ggml_vulkan: 0 = AMD Radeon 860M Graphics (RADV KRACKAN1) (radv) | uma: 1 | fp16: dot2 | bf16: 0 | fp4: 0 | warp size: 64 | shared memory: 65536 | int dot: 1 | matrix cores: KHR_coopmat
+load_backend: loaded XDNA backend from /home/eternal_whisker/development/NPU_GPU_cohercer/ggml-xdna/build/libggml-xdna.so
+[ggml-xdna] T1: ignoring bundle /home/eternal_whisker/.cache/ggml-xdna/profiles/qwen35-9b/q6k_m512_n4096_k12288.insts.bin: unknown transaction opcode 4 at word 2129 (op 222)
+[ggml-xdna] T1: ignoring bundle /home/eternal_whisker/.cache/ggml-xdna/profiles/qwen35-9b/q6k_m512_n1024_k4096.insts.bin: unknown transaction opcode 4 at word 2129 (op 222)
+[ggml-xdna] stats: profile=qwen35-9b fast_math=1 npu_t1_dispatches=376 npu_t1_slices=376 npu_t1_flops=13331578486784 npu_t1_us=14491919 npu_t1_kernel_us=12630902 (919.9 GFLOPS wall, 1055.5 GFLOPS kernel) cpu_fallbacks_no_bundle=104 cpu_fallbacks_other=48 hw_faults=0 shapes=6
