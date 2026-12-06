@@ -1,0 +1,250 @@
+555555555000-555555a00000 rw-p 00000000 00:00 0                          [heap]
+Size:              20480 kB
+KernelPageSize:        4 kB
+MMUPageSize:           4 kB
+Rss:               16384 kB
+Pss:               16384 kB
+Pss_Dirty:         16384 kB
+Shared_Clean:          0 kB
+Shared_Dirty:          0 kB
+Private_Clean:         0 kB
+Private_Dirty:     16384 kB
+Referenced:        16384 kB
+Anonymous:         16384 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:                0 kB
+THPeligible:           1
+VmFlags: rd wr mr mw me ac sd
+7f0000000000-7f003e800000 r--p 00000000 08:01 14321                      /opt/models/demo-q4_k_m-00001-of-00002.gguf
+Size:            1024000 kB
+KernelPageSize:        4 kB
+MMUPageSize:           4 kB
+Rss:              256000 kB
+Pss:              250000 kB
+Pss_Dirty:             0 kB
+Shared_Clean:     250000 kB
+Shared_Dirty:          0 kB
+Private_Clean:      6000 kB
+Private_Dirty:         0 kB
+Referenced:       256000 kB
+Anonymous:             0 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:                0 kB
+THPeligible:           0
+VmFlags: rd mr mw me sd
+7f003e800000-7f005dc00000 r--p 00100000 08:01 14322                      /opt/models/demo-q4_k_m-00002-of-00002.gguf
+Size:             512000 kB
+KernelPageSize:        4 kB
+MMUPageSize:           4 kB
+Rss:              128000 kB
+Pss:              125000 kB
+Pss_Dirty:             0 kB
+Shared_Clean:     125000 kB
+Shared_Dirty:          0 kB
+Private_Clean:      3000 kB
+Private_Dirty:         0 kB
+Referenced:       128000 kB
+Anonymous:             0 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:                0 kB
+THPeligible:           0
+VmFlags: rd mr mw me sd
+7f005dc00000-7f005dc1fb00 r--p 00000000 08:01 5512                       /usr/lib/x86_64-linux-gnu/libc.so.6
+Size:               2028 kB
+KernelPageSize:        4 kB
+MMUPageSize:           4 kB
+Rss:                1500 kB
+Pss:                 800 kB
+Pss_Dirty:             0 kB
+Shared_Clean:        800 kB
+Shared_Dirty:          0 kB
+Private_Clean:       700 kB
+Private_Dirty:         0 kB
+Referenced:         1500 kB
+Anonymous:             0 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:                0 kB
+THPeligible:           0
+VmFlags: rd mr mw me sd
+7f005dc20000-7f005dc24000 rw-p 00000000 00:00 0 
+Size:               8192 kB
+KernelPageSize:        4 kB
+MMUPageSize:           4 kB
+Rss:                8192 kB
+Pss:                8192 kB
+Pss_Dirty:          8192 kB
+Shared_Clean:          0 kB
+Shared_Dirty:          0 kB
+Private_Clean:         0 kB
+Private_Dirty:      8192 kB
+Referenced:         8192 kB
+Anonymous:          8192 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:                0 kB
+THPeligible:           1
+VmFlags: rd wr mr mw me ac sd
+7ffd6f400000-7ffd6f421000 rw-p 00000000 00:00 0                          [stack]
+Size:                132 kB
+KernelPageSize:        4 kB
+MMUPageSize:           4 kB
+Rss:                  24 kB
+Pss:                  24 kB
+Pss_Dirty:            24 kB
+Shared_Clean:          0 kB
+Shared_Dirty:          0 kB
+Private_Clean:         0 kB
+Private_Dirty:        24 kB
+Referenced:           24 kB
+Anonymous:            24 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:                0 kB
+THPeligible:           0
+VmFlags: rd wr mr mw me ac sd
+7f005dc30000-7f005dc70000 rw-p 00000000 00:00 0                          [anon:demo-arena]
+Size:               4096 kB
+KernelPageSize:        4 kB
+MMUPageSize:           4 kB
+Rss:                4096 kB
+Pss:                4096 kB
+Pss_Dirty:          4096 kB
+Shared_Clean:          0 kB
+Shared_Dirty:          0 kB
+Private_Clean:         0 kB
+Private_Dirty:      4096 kB
+Referenced:         4096 kB
+Anonymous:          4096 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:                0 kB
+THPeligible:           0
+VmFlags: rd wr mr mw me ac sd
+7f005dc80000-7f005dc90000 rw-s 00000000 00:05 9001                       /dev/accel/accel0
+Size:              65536 kB
+KernelPageSize:        4 kB
+MMUPageSize:           4 kB
+Rss:               65536 kB
+Pss:               65536 kB
+Pss_Dirty:             0 kB
+Shared_Clean:      65536 kB
+Shared_Dirty:          0 kB
+Private_Clean:         0 kB
+Private_Dirty:         0 kB
+Referenced:        65536 kB
+Anonymous:             0 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:            65536 kB
+THPeligible:           0
+VmFlags: rd wr sh mr mw me ms io
+7f005dca0000-7f005dca4000 rw-s 00000000 226:0 9002                      /dev/dri/renderD128
+Size:               4096 kB
+KernelPageSize:        4 kB
+MMUPageSize:           4 kB
+Rss:                2048 kB
+Pss:                2048 kB
+Pss_Dirty:             0 kB
+Shared_Clean:       2048 kB
+Shared_Dirty:          0 kB
+Private_Clean:         0 kB
+Private_Dirty:         0 kB
+Referenced:         2048 kB
+Anonymous:             0 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:                0 kB
+THPeligible:           0
+VmFlags: rd wr sh mr mw me ms io
+7f005dca8000-7f005dcac000 r--p 00000000 00:01 4001                       /dev/shm/demo-ipc (deleted)
+Size:               1024 kB
+KernelPageSize:        4 kB
+MMUPageSize:           4 kB
+Rss:                1024 kB
+Pss:                1024 kB
+Pss_Dirty:             0 kB
+Shared_Clean:       1024 kB
+Shared_Dirty:          0 kB
+Private_Clean:         0 kB
+Private_Dirty:         0 kB
+Referenced:         1024 kB
+Anonymous:             0 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:                0 kB
+THPeligible:           0
+VmFlags: rd mr mw me sd

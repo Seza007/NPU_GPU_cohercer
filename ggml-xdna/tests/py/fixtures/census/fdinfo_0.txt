@@ -1,0 +1,24 @@
+pos:	0
+flags:	02100002
+mnt_id:	29
+ino:	1234
+drm-driver:	amdgpu
+drm-client-id:	7
+drm-pdev:	0000:63:00.0
+drm-total-system:	0 KiB
+drm-shared-system:	0 KiB
+drm-active-system:	0 KiB
+drm-resident-system:	0 KiB
+drm-purgeable-system:	0 KiB
+drm-total-gtt:	5242880 KiB
+drm-shared-gtt:	0 KiB
+drm-active-gtt:	0 KiB
+drm-resident-gtt:	5242880 KiB
+drm-purgeable-gtt:	0 KiB
+drm-total-vram:	1572864 KiB
+drm-shared-vram:	0 KiB
+drm-active-vram:	0 KiB
+drm-resident-vram:	1572864 KiB
+drm-memory-gtt:	5242880 KiB
+drm-memory-cpu:	0 KiB
+drm-memory-vram:	1572864 KiB
