@@ -1,0 +1,11 @@
+# ggml-xdna v2 co-execution split table (WP-08, plan r2 section 3.1)
+# columns: <dtype> <N> <K> <npu_ns_per_row> <co_ns_per_row>
+# dtype: ggml_type_name(); rates: wall ns per token row; last duplicate wins
+# engine: cpu
+
+q4_K 1024 4096 13852.539062 20778.8
+q4_K 4096 4096 18360.221354 27540.3
+q4_K 4096 12288 47282.335069 70923.5
+q4_K 8192 4096 36925.292969 55387.9
+q4_K 12288 4096 41134.521484 61701.8
+q5_K 8192 4096 348005.220853 522007.8

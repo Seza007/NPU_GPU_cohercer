@@ -1,0 +1,15 @@
+{
+  "schema": "ggml-xdna-stats-v1",
+  "profile": "qwen35-9b",
+  "fast_math": true,
+  "accel_mode": true,
+  "npu_t1_dispatches": 0,
+  "npu_t1_slices": 0,
+  "npu_t1_flops": 0,
+  "npu_t1_us": 0,
+  "npu_t1_kernel_us": 0,
+  "cpu_fallbacks_no_bundle": 0,
+  "cpu_fallbacks_other": 0,
+  "hw_faults": 0,
+  "per_shape": {}
+}

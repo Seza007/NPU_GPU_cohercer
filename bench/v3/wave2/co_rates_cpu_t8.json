@@ -1,0 +1,12 @@
+{
+  "engine": "cpu",
+  "threads": 8,
+  "shapes": [
+    {"dtype": "q4_K", "n": 1024, "k": 4096, "ns_per_row": 11421.9},
+    {"dtype": "q4_K", "n": 12288, "k": 4096, "ns_per_row": 132720.4},
+    {"dtype": "q4_K", "n": 4096, "k": 12288, "ns_per_row": 145505.8},
+    {"dtype": "q4_K", "n": 4096, "k": 4096, "ns_per_row": 43985.8},
+    {"dtype": "q4_K", "n": 8192, "k": 4096, "ns_per_row": 88520.2},
+    {"dtype": "q5_K", "n": 8192, "k": 4096, "ns_per_row": 133679.7}
+  ]
+}

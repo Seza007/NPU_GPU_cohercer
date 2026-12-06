@@ -1,0 +1,10 @@
+cohercer serve --dry-run (no process started, state_dir untouched):
+  GGML_BACKEND_PATH=/home/eternal_whisker/development/NPU_GPU_cohercer/ggml-xdna/build/libggml-xdna.so
+  GGML_XDNA_MODE=accel
+  GGML_XDNA_PROFILE=qwen35-9b
+  GGML_XDNA_FAST_MATH=1
+  GGML_XDNA_STATS=1
+  GGML_XDNA_STATS_OUT=/home/eternal_whisker/.local/state/cohercer/stats.json
+  GGML_XDNA_LOG_LEVEL=2
+  note: dense offload: --ngl 16 leaves 17 of 33 cache slots off the GPU, but all 33 fit in GTT at ctx=32768 (q8_0, 6.70 GiB estimated). Plain Vulkan prefills much faster at --ngl 33 (see --preset 9b).
+  CMD: systemd-run --user --scope --quiet -p MemoryHigh=11741384021 -p MemoryMax=12815125845 -p MemorySwapMax=2147483648 -p OOMPolicy=kill -- sh -c echo 1000 > /proc/self/oom_score_adj && exec "$@" sh /home/eternal_whisker/llama.cpp/build/bin/llama-server -m /home/eternal_whisker/models/Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf -dev Vulkan0 -ngl 16 -c 32768 -fa on -ctk q8_0 -ctv q8_0 -ub 512 -b 2048 -np 1 --host 127.0.0.1 --port 8080 --jinja --webui --alias qwen3.5-9b --reasoning-format deepseek
