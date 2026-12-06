@@ -1,5 +1,7 @@
 #include "xdna_common.hpp"
+#include "xdna-cache.hpp"
 #include "xdna-coexec.hpp"
+#include "xdna-buffer-hook.hpp"
 #if defined(__GNUC__)
 #    pragma GCC diagnostic push
 #    pragma GCC diagnostic ignored "-Wunused-function"
@@ -348,8 +350,20 @@ void xdna_stats_dump() noexcept {
           << "  \"cpu_fallbacks_other\": " << s.fallback_other << ",\n"
           << "  \"hw_faults\": " << s.hw_faults << ",\n";
         if (staging_on) {
+            // V3-D4/D5 counters share the staging gate: the default document stays v1.0.3.
+            const XdnaBackendCounters & bc = xdna_counters();
+            const auto ld = [](const std::atomic<uint64_t> & a) { return a.load(std::memory_order_relaxed); };
             j << "  \"staging_bytes_now\": " << s.staging_now << ",\n"
-              << "  \"staging_bytes_peak\": " << s.staging_peak << ",\n";
+              << "  \"staging_bytes_peak\": " << s.staging_peak << ",\n"
+              << "  \"t1_ctx_evictions\": " << ld(bc.t1_ctx_evictions) << ",\n"
+              << "  \"t1_evict_all_calls\": " << ld(bc.t1_evict_all_calls) << ",\n"
+              << "  \"t1_xclbin_registrations\": " << ld(bc.t1_xclbin_registrations) << ",\n"
+              << "  \"t1_scan_calls\": " << ld(bc.t1_scan_calls) << ",\n"
+              << "  \"t2_seq_hits\": " << ld(bc.t2_seq_hits) << ",\n"
+              << "  \"t2_seq_misses\": " << ld(bc.t2_seq_misses) << ",\n"
+              << "  \"t2_stream_hits\": " << ld(bc.t2_stream_hits) << ",\n"
+              << "  \"t2_stream_misses\": " << ld(bc.t2_stream_misses) << ",\n"
+              << "  \"t2_inst_sync_skips\": " << ld(bc.t2_inst_sync_skips) << ",\n";
         }
         j << "  \"per_shape\": {";
         const char * sep = "";
@@ -678,6 +692,7 @@ std::vector<fs::path> t1_search_dirs(const XdnaConfig & cfg) {
 // All bundles for (dtype, N, K). The preferred variant is searched through every directory
 // before the fallback one; within a variant and M_tile, directory order is the priority.
 std::vector<T1Bundle> t1_scan_bundles(const XdnaConfig & cfg, const char * dtype, int64_t N, int64_t K) {
+    xdna_counters().t1_scan_calls.fetch_add(1, std::memory_order_relaxed);
     std::vector<T1Bundle> out;
     const std::vector<fs::path> dirs = t1_search_dirs(cfg);
     const char * variants[2] = { cfg.t1.fast_math ? "_fm" : "", cfg.t1.fast_math ? "" : "_fm" };
@@ -865,6 +880,16 @@ struct XdnaStageRing {
     // bo_inst holds anything else (T2 / FA streams) or is fresh. Cleared by reset(), by a
     // bo_inst reallocation in ensure(), and by every non-T1 writer of ptr_inst.
     std::string last_t1_insts_path;
+    // V3-D5: id of the patched T2 stream currently synced into bo_inst (0 = none/unknown). Same
+    // rules as last_t1_insts_path; both are cleared together by invalidate_inst_tag().
+    uint64_t    last_t2_stream_id = 0;
+
+    // Call before ANY write to ptr_inst/bo_inst that is not xdna_t2_install(): the tags no
+    // longer describe the BO contents.
+    void invalidate_inst_tag() noexcept {
+        last_t1_insts_path.clear();
+        last_t2_stream_id = 0;
+    }
 
     // WP-M2: bytes currently held across the activation, weight, output and
     // instruction BOs of this ring (0 when reset).
@@ -876,7 +901,7 @@ struct XdnaStageRing {
         if (const size_t bytes = staging_bytes(); bytes != 0) {
             xdna_staging_sub(bytes);
         }
-        last_t1_insts_path.clear();
+        invalidate_inst_tag();
         ptr_a    = nullptr;
         ptr_b    = nullptr;
         ptr_c    = nullptr;
@@ -933,7 +958,7 @@ struct XdnaStageRing {
             ptr_inst = new_ptr;
             cap_inst = alloc_sz;
             grp_inst = req_grp_inst;
-            last_t1_insts_path.clear();
+            invalidate_inst_tag();
             if (old_cap != 0) {
                 xdna_staging_sub(old_cap);
             }
@@ -1200,10 +1225,103 @@ void unstage_fa_output_f32(
 
 } // namespace
 
+namespace {
+
+// V3-D5: GGML_XDNA_T2_STREAM_CACHE=0 rebuilds, re-patches and re-validates every T2 dispatch
+// (A/B escape hatch; outputs are bit-identical either way). Unset or anything else: on.
+bool t2_stream_cache_enabled_from_env() noexcept {
+    const char * v = std::getenv("GGML_XDNA_T2_STREAM_CACHE");
+    if (!v || !v[0]) {
+        return true;
+    }
+    std::string s(v);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return !(s == "0" || s == "false" || s == "no" || s == "off");
+}
+
+// Tells the T2 stream cache when an XDNA buffer is freed, so patched streams that name freed
+// addresses do not stay resident. Lock-free callback (no engine mutex: frees can run on paths
+// that already hold one). Removed before the cache is destroyed.
+struct T2FreeHook {
+    int token = 0;
+    explicit T2FreeHook(XdnaT2StreamCache & c) {
+        token = xdna::v2::buffer_free_listener_add(&T2FreeHook::on_free, &c);
+    }
+    ~T2FreeHook() {
+        if (token > 0) {
+            xdna::v2::buffer_free_listener_remove(token);
+        }
+    }
+    T2FreeHook(const T2FreeHook &)             = delete;
+    T2FreeHook & operator=(const T2FreeHook &) = delete;
+    static void on_free(void * user, const void *, size_t) {
+        static_cast<XdnaT2StreamCache *>(user)->note_buffer_freed();
+    }
+};
+
+} // namespace
+
+// XdnaT2StreamCache is hidden-visibility on purpose (no new exported symbols); Impl keeps its
+// existing visibility, so silence the field-visibility warning for this class only.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wattributes"
 struct XdnaExecEngine::Impl {
     XdnaDeviceContext * dev_ctx = nullptr;
     std::mutex          mu;
     std::string         active_xclbin_path;
+
+    // V3-D5 (guarded by mu except note_buffer_freed()): memoized, validated T2 sequences and
+    // their patched streams.
+    XdnaT2StreamCache t2cache;
+    T2FreeHook        t2_free_hook{ t2cache };
+
+    // Memoized xdna_build_or_load_sequence() + static BD validation. Null on failure; then
+    // *err holds the reason and *rejected_by_validator says whether the BD validator said no
+    // (as opposed to the sequence not being buildable at all). Hidden so its build lambda does not
+    // add an exported std::function handler / typeinfo to the shared object.
+    __attribute__((visibility("hidden"))) std::shared_ptr<const XdnaT2Seq> t2_sequence(
+        const XdnaKernelShapeKey & key, std::string * err, bool * rejected_by_validator) {
+        const XdnaConfig & cfg = XdnaConfig::get();
+        std::string scope = cfg.xclbin_dir;
+        scope.push_back('\x1e');
+        scope += cfg.cache_dir;
+        scope.push_back('\x1e');
+        scope += std::to_string(dev_ctx->num_cols);
+        bool vfail = false;
+        auto sp = t2cache.sequence(
+            scope, key,
+            [&](XdnaInstSequence & out, std::string & why) {
+                if (!xdna_build_or_load_sequence(*dev_ctx, key, out, &why)) {
+                    return false;
+                }
+                const XdnaBdValidationResult val = xdna_validate_inst_stream(
+                    out.words.data(), out.words.size(),
+                    out.expected_a_bytes, out.expected_b_bytes, out.expected_c_bytes);
+                if (!val.ok) {
+                    vfail = true;
+                    why   = val.error_msg;
+                    return false;
+                }
+                return true;
+            },
+            err);
+        if (rejected_by_validator) {
+            *rejected_by_validator = vfail;
+        }
+        return sp;
+    }
+
+    // True when the xclbin can be loaded. A path the engine already holds needs no file check
+    // (the loaded xclbin does not depend on the file any more), which drops one access(2) per
+    // dispatch in steady state. Anything not yet loaded is still checked every time.
+    bool xclbin_file_ok(const std::string & path) {
+#if defined(GGML_XDNA_HAS_XRT)
+        if (xclbins.find(path) != xclbins.end()) {
+            return true;
+        }
+#endif
+        return file_readable(path);
+    }
 
     // T1 bundle caches (guarded by mu). Directories are scanned once per (config, shape).
     std::unordered_map<std::string, std::vector<T1Bundle>> t1_index;
@@ -1311,16 +1429,35 @@ struct XdnaExecEngine::Impl {
     std::vector<std::string> t1_lru;                  // live T1 hw_contexts, oldest first
     bool                     t1_no_zero_copy = false; // XRT rejected a (sub-)BO over a weight buffer
 
-    // Drops every T1 hw_context. No xrt::run outlives a single try_execute_t1 call, so no
-    // cached run can reference an evicted context. The instruction-stream tag is cleared too:
-    // bo_inst itself is device-scoped and survives, but a conservative re-sync after a fault
-    // or slot exhaustion costs one memcpy and rules out reusing a stream across a recovery.
+    // Drops every T1 hw_context and its registration. Explicit last resort (fault recovery, or
+    // the backstop of the LRU when single evictions did not free a slot). No xrt::run outlives
+    // a single try_execute_t1 call, so no cached run can reference an evicted context. The
+    // instruction-stream tags are cleared too: bo_inst itself is device-scoped and survives,
+    // but a conservative re-sync after a fault or slot exhaustion costs one memcpy and rules
+    // out reusing a stream across a recovery.
     void t1_evict_all() noexcept {
+        xdna_counters().t1_evict_all_calls.fetch_add(1, std::memory_order_relaxed);
         for (const std::string & p : t1_lru) {
             xclbins.erase(p);
         }
         t1_lru.clear();
-        ring.last_t1_insts_path.clear();
+        ring.invalidate_inst_tag();
+    }
+
+    // V3-D4: releases ONE T1 context (the LRU victim). The hw_context and its kernels go, which
+    // frees the device slot; the loaded xclbin and its registered uuid stay, so reopening it
+    // later builds a hw_context only and does not call register_xclbin again (the same state
+    // teardown_and_recreate_hw_context() already leaves behind and get_or_load_xclbin() heals).
+    void t1_evict_one(const std::string & victim) noexcept {
+        const auto it = xclbins.find(victim);
+        if (it != xclbins.end()) {
+            it->second.kernels.clear();
+            it->second.hw_ctx = xrt::hw_context();
+        }
+        if (active_xclbin_path == victim) {
+            active_xclbin_path.clear();
+        }
+        ring.invalidate_inst_tag();
     }
 
     xrt::kernel & t1_open_kernel(const std::string & path) {
@@ -1343,42 +1480,36 @@ struct XdnaExecEngine::Impl {
     xrt::kernel & t1_kernel(const std::string & path) {
         auto pos = std::find(t1_lru.begin(), t1_lru.end(), path);
         if (pos != t1_lru.end()) {
-            t1_lru.erase(pos);
             // Hot path: resident context with its kernel already open -> no XRT calls at all.
             // teardown_and_recreate_hw_context() may have cleared `kernels` or `hw_ctx`; then
-            // fall through to t1_open_kernel(), which recreates them.
+            // fall through to the LRU policy below, which recreates them.
             auto it = xclbins.find(path);
             if (it != xclbins.end() && it->second.hw_ctx && !it->second.t1_kname.empty()) {
                 auto kit = it->second.kernels.find(it->second.t1_kname);
                 if (kit != it->second.kernels.end()) {
+                    t1_lru.erase(pos);
                     active_xclbin_path = path;
                     t1_lru.push_back(path);
                     return kit->second;
                 }
             }
-        } else {
-            while (t1_lru.size() >= XDNA_T1_MAX_HW_CTX) {
-                xclbins.erase(t1_lru.front());
-                t1_lru.erase(t1_lru.begin());
-            }
         }
-        try {
-            xrt::kernel & k = t1_open_kernel(path);
-            t1_lru.push_back(path);
-            return k;
-        } catch (const std::exception &) {
-            // Context slots exhausted: release every T1 context and try once more.
-            xclbins.erase(path);
-            t1_evict_all();
-        }
-        try {
-            xrt::kernel & k = t1_open_kernel(path);
-            t1_lru.push_back(path);
-            return k;
-        } catch (...) {
-            xclbins.erase(path);
-            throw;
-        }
+        // Miss: the shared policy evicts only the LRU victim(s) needed (cap, or a device that is
+        // out of hw_context slots) and keeps evict-all as the explicit backstop.
+        xrt::kernel * opened = nullptr;
+        xdna_t1_lru_acquire(
+            t1_lru, path, XDNA_T1_MAX_HW_CTX,
+            [&]() {
+                try {
+                    opened = &t1_open_kernel(path);
+                } catch (...) {
+                    xclbins.erase(path); // drop a half-built entry so it holds no slot
+                    throw;
+                }
+            },
+            [&](const std::string & victim) { t1_evict_one(victim); },
+            [&]() { t1_evict_all(); });
+        return *opened;
     }
 #endif
 
@@ -1407,6 +1538,26 @@ struct XdnaExecEngine::Impl {
     std::vector<XdnaStageRing>                    batch_slots;
     std::vector<XdnaAStageSlot>                   a_pool;
 
+    // Patches (cached), BD-validates (cached) and leaves `r.bo_inst` holding the stream for
+    // (s, A, B, C); the bo_inst copy + sync is skipped when `r` already holds exactly that
+    // stream. Throws std::runtime_error(what + validator message) when validation rejects it.
+    // The caller must have called r.ensure() with room for the stream.
+    std::shared_ptr<const XdnaT2Patched> t2_install_stream(
+        XdnaStageRing & r, const XdnaT2Seq & s, uint64_t addr_a, uint64_t addr_b, uint64_t addr_c,
+        const char * what) {
+        std::string why;
+        std::shared_ptr<const XdnaT2Patched> p = t2cache.patched(s, addr_a, addr_b, addr_c, &why);
+        if (!p) {
+            throw std::runtime_error(std::string(what) + why);
+        }
+        xdna_t2_install(r.last_t2_stream_id, r.last_t1_insts_path, *p,
+                        [&](const uint32_t * words, size_t bytes) {
+                            std::memcpy(r.ptr_inst, words, bytes);
+                            r.bo_inst.sync(XCL_BO_SYNC_BO_TO_DEVICE, bytes, 0);
+                        });
+        return p;
+    }
+
     // WP-M2: release the staging bytes still held when a backend is freed without a
     // prior teardown. The xrt::bo destructors run after this body, so read the
     // capacities now. (A user-declared destructor suppresses no needed move here:
@@ -1433,6 +1584,8 @@ struct XdnaExecEngine::Impl {
             LoadedXclbin entry;
             entry.xclbin = xrt::xclbin(xclbin_path);
             entry.uuid   = dev_ctx->xrt_dev->register_xclbin(entry.xclbin);
+            // Counts every xclbin (T1, T2, FA); after warm-up a steady forward pass adds none.
+            xdna_counters().t1_xclbin_registrations.fetch_add(1, std::memory_order_relaxed);
             entry.hw_ctx = xrt::hw_context(*dev_ctx->xrt_dev, entry.uuid);
             it = xclbins.emplace(xclbin_path, std::move(entry)).first;
         } else if (!it->second.hw_ctx) {
@@ -1626,10 +1779,12 @@ struct XdnaExecEngine::Impl {
         ggml_backend_t       hax_cpu_backend,
         bool                 skip_fault_inject_check = false) noexcept;
 };
+#pragma GCC diagnostic pop
 
 XdnaExecEngine::XdnaExecEngine(XdnaDeviceContext * dev_ctx)
     : impl_(std::make_unique<Impl>()) {
     impl_->dev_ctx = dev_ctx;
+    impl_->t2cache.set_enabled(t2_stream_cache_enabled_from_env());
 }
 
 XdnaExecEngine::~XdnaExecEngine() = default;
@@ -2068,7 +2223,7 @@ bool XdnaExecEngine::Impl::try_execute_t1(
             // The tag is cleared before the copy and set only after a successful sync, so a
             // throw mid-update never leaves a valid-looking tag over a half-written stream.
             if (ring.last_t1_insts_path != b.insts) {
-                ring.last_t1_insts_path.clear();
+                ring.invalidate_inst_tag();
                 std::memcpy(ring.ptr_inst, ins->words.data(), inst_bytes);
                 ring.bo_inst.sync(XCL_BO_SYNC_BO_TO_DEVICE, inst_bytes, 0);
                 ring.last_t1_insts_path = b.insts;
@@ -2321,7 +2476,8 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_locked(
         //    pairs before any hardware submission.
         const size_t n_k = k_chunks.size();
         const size_t n_m = m_slices.size();
-        std::vector<XdnaInstSequence> seqs(n_k * n_m);
+        // Memoized, statically BD-validated sequences (V3-D5): steady state does no disk load.
+        std::vector<std::shared_ptr<const XdnaT2Seq>> seq_ptrs(n_k * n_m);
 
         for (size_t ki = 0; ki < n_k; ++ki) {
             for (size_t mi = 0; mi < n_m; ++mi) {
@@ -2333,27 +2489,23 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_locked(
                 key.coalesce_2r  = compute_q6k_coalesce_2r(src0->type, k_chunks[ki].k_len);
                 key.accumulate_c = k_chunks[ki].accumulate_c;
 
-                XdnaInstSequence & seq = seqs[ki * n_m + mi];
                 std::string err;
-                if (!xdna_build_or_load_sequence(*dev_ctx, key, seq, &err)) {
-                    XDNA_LOG(LogLevel::DEBUG, "Sequence build fallback to CPU (%s)", err.c_str());
+                bool        rejected = false;
+                seq_ptrs[ki * n_m + mi] = t2_sequence(key, &err, &rejected);
+                if (!seq_ptrs[ki * n_m + mi]) {
+                    if (rejected) {
+                        XDNA_LOG(LogLevel::ERROR, "Static BD validation rejected stream: %s; falling back to CPU",
+                                 err.c_str());
+                    } else {
+                        XDNA_LOG(LogLevel::DEBUG, "Sequence build fallback to CPU (%s)", err.c_str());
+                    }
                     return recompute_single_node_on_cpu(dst, hax_cpu_backend)
                         ? XdnaDispatchStatus::OK_CPU_FALLBACK
                         : XdnaDispatchStatus::FAILED_UNRECOVERABLE;
                 }
+                const XdnaInstSequence & seq = seq_ptrs[ki * n_m + mi]->seq;
 
-                const XdnaBdValidationResult val = xdna_validate_inst_stream(
-                    seq.words.data(), seq.words.size(),
-                    seq.expected_a_bytes, seq.expected_b_bytes, seq.expected_c_bytes);
-                if (!val.ok) {
-                    XDNA_LOG(LogLevel::ERROR, "Static BD validation rejected stream: %s; falling back to CPU",
-                             val.error_msg.c_str());
-                    return recompute_single_node_on_cpu(dst, hax_cpu_backend)
-                        ? XdnaDispatchStatus::OK_CPU_FALLBACK
-                        : XdnaDispatchStatus::FAILED_UNRECOVERABLE;
-                }
-
-                if (!file_readable(seq.xclbin_path) || !dev_ctx->xrt_available) {
+                if (!xclbin_file_ok(seq.xclbin_path) || !dev_ctx->xrt_available) {
                     return recompute_single_node_on_cpu(dst, hax_cpu_backend)
                         ? XdnaDispatchStatus::OK_CPU_FALLBACK
                         : XdnaDispatchStatus::FAILED_UNRECOVERABLE;
@@ -2364,7 +2516,7 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_locked(
 #if defined(GGML_XDNA_HAS_XRT)
         // 4. Hardware NPU dispatch via XRT
         xrt::run active_run;
-        std::string current_xclbin = seqs[0].xclbin_path;
+        std::string current_xclbin = seq_ptrs[0]->seq.xclbin_path;
         try {
             size_t weight_base_offset = 0;
             XdnaBufferContext * w_ctx = xdna_get_buffer_ctx(src0, &weight_base_offset);
@@ -2393,7 +2545,7 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_locked(
 
                     for (size_t ki = 0; ki < n_k; ++ki) {
                         const KChunk & kc = k_chunks[ki];
-                        const XdnaInstSequence & seq0 = seqs[ki * n_m];
+                        const XdnaInstSequence & seq0 = seq_ptrs[ki * n_m]->seq;
                         current_xclbin = seq0.xclbin_path;
 
                         xrt::kernel & krnl = get_or_load_kernel(seq0.xclbin_path, seq0.kernel_name);
@@ -2401,7 +2553,7 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_locked(
                         size_t max_inst_bytes = 0;
                         size_t max_b_bytes    = 0;
                         for (size_t mi = 0; mi < n_m; ++mi) {
-                            const XdnaInstSequence & s = seqs[ki * n_m + mi];
+                            const XdnaInstSequence & s = seq_ptrs[ki * n_m + mi]->seq;
                             max_inst_bytes = std::max(max_inst_bytes, s.words.size() * sizeof(uint32_t));
                             max_b_bytes    = std::max(max_b_bytes, s.expected_b_bytes);
                         }
@@ -2453,11 +2605,11 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_locked(
 
                         for (size_t mi = 0; mi < n_m; ++mi) {
                             const MSlice & ms = m_slices[mi];
-                            const XdnaInstSequence & seq = seqs[ki * n_m + mi];
+                            const XdnaT2Seq &        seq_e = *seq_ptrs[ki * n_m + mi];
+                            const XdnaInstSequence & seq   = seq_e.seq;
 
                             const size_t a_bytes    = ms.m_padded * static_cast<size_t>(kc.k_len) * sizeof(uint16_t);
                             const size_t c_bytes    = ms.m_padded * N_padded * sizeof(float);
-                            const size_t inst_bytes = seq.words.size() * sizeof(uint32_t);
 
                             xdna_stage_activations_bf16_subrange(
                                 src1,
@@ -2471,28 +2623,15 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_locked(
                                 b1);
                             ring.bo_a.sync(XCL_BO_SYNC_BO_TO_DEVICE, a_bytes, 0);
 
-                            std::vector<uint32_t> patched = seq.words;
-                            xdna_patch_sequence_addresses(
-                                patched,
-                                seq.patches,
-                                ring.bo_a.address(),
-                                addr_b,
-                                ring.bo_c.address());
-
-                            const XdnaBdValidationResult patched_val = xdna_validate_inst_stream(
-                                patched.data(), patched.size(),
-                                seq.expected_a_bytes, seq.expected_b_bytes, seq.expected_c_bytes);
-                            if (!patched_val.ok) {
-                                throw std::runtime_error("Patched BD validation failed: " + patched_val.error_msg);
-                            }
-
-                            ring.last_t1_insts_path.clear(); // bo_inst no longer holds a T1 stream
-                            std::memcpy(ring.ptr_inst, patched.data(), inst_bytes);
-                            ring.bo_inst.sync(XCL_BO_SYNC_BO_TO_DEVICE, inst_bytes, 0);
+                            // Patch + validate (cached per sequence and A/B/C address); bo_inst is
+                            // rewritten only when it does not already hold this exact stream.
+                            const std::shared_ptr<const XdnaT2Patched> patched = t2_install_stream(
+                                ring, seq_e, ring.bo_a.address(), addr_b, ring.bo_c.address(),
+                                "Patched BD validation failed: ");
 
                             active_run = xrt::run(krnl);
                             const uint32_t opcode       = 3;
-                            const uint32_t n_inst_words = static_cast<uint32_t>(patched.size());
+                            const uint32_t n_inst_words = static_cast<uint32_t>(patched->words.size());
                             active_run.set_arg(0, opcode);
                             active_run.set_arg(1, ring.bo_inst);
                             active_run.set_arg(2, n_inst_words);
@@ -3007,7 +3146,7 @@ XdnaDispatchStatus XdnaExecEngine::execute_mul_mat_batch(
                     int64_t              b0           = 0;
                     int64_t              b1           = 0;
                     size_t               batch_w_off  = 0;
-                    XdnaInstSequence     seq;
+                    std::shared_ptr<const XdnaT2Seq> seq; // memoized: shared, never copied per dispatch
                 };
 
                 struct XclbinBucket {
@@ -3038,7 +3177,7 @@ XdnaDispatchStatus XdnaExecEngine::execute_mul_mat_batch(
 
                     const size_t n_k = k_chunks.size();
                     const size_t n_m = m_slices.size();
-                    std::vector<XdnaInstSequence> seqs(n_k * n_m);
+                    std::vector<std::shared_ptr<const XdnaT2Seq>> seqs(n_k * n_m);
                     bool node_ready = true;
 
                     for (size_t ki = 0; ki < n_k && node_ready; ++ki) {
@@ -3051,16 +3190,14 @@ XdnaDispatchStatus XdnaExecEngine::execute_mul_mat_batch(
                             key.coalesce_2r  = compute_q6k_coalesce_2r(src0->type, k_chunks[ki].k_len);
                             key.accumulate_c = k_chunks[ki].accumulate_c;
 
-                            XdnaInstSequence & seq = seqs[ki * n_m + mi];
                             std::string err;
-                            if (!xdna_build_or_load_sequence(*dev_ctx, key, seq, &err)) {
+                            seqs[ki * n_m + mi] = impl_->t2_sequence(key, &err, nullptr);
+                            if (!seqs[ki * n_m + mi]) {
                                 node_ready = false;
                                 break;
                             }
-                            const XdnaBdValidationResult val = xdna_validate_inst_stream(
-                                seq.words.data(), seq.words.size(),
-                                seq.expected_a_bytes, seq.expected_b_bytes, seq.expected_c_bytes);
-                            if (!val.ok || !file_readable(seq.xclbin_path) || !dev_ctx->xrt_available) {
+                            if (!impl_->xclbin_file_ok(seqs[ki * n_m + mi]->seq.xclbin_path) ||
+                                !dev_ctx->xrt_available) {
                                 node_ready = false;
                                 break;
                             }
@@ -3081,7 +3218,7 @@ XdnaDispatchStatus XdnaExecEngine::execute_mul_mat_batch(
                     const int64_t r2  = std::max<int64_t>(1, ne2 / std::max<int64_t>(1, src0->ne[2]));
                     const int64_t r3  = std::max<int64_t>(1, ne3 / std::max<int64_t>(1, src0->ne[3]));
 
-                    const std::string & xb_path = seqs[0].xclbin_path;
+                    const std::string & xb_path = seqs[0]->seq.xclbin_path;
                     auto bit = std::find_if(buckets.begin(), buckets.end(),
                                             [&](const XclbinBucket & b) { return b.xclbin_path == xb_path; });
                     if (bit == buckets.end()) {
@@ -3158,7 +3295,7 @@ XdnaDispatchStatus XdnaExecEngine::execute_mul_mat_batch(
                             const struct ggml_tensor * src0 = pd.dst->src[0];
                             const struct ggml_tensor * src1 = pd.dst->src[1];
 
-                            xrt::kernel & krnl = impl_->get_or_load_kernel(pd.seq.xclbin_path, pd.seq.kernel_name);
+                            xrt::kernel & krnl = impl_->get_or_load_kernel(pd.seq->seq.xclbin_path, pd.seq->seq.kernel_name);
 
                             size_t weight_base_offset = 0;
                             XdnaBufferContext * w_ctx = xdna_get_buffer_ctx(src0, &weight_base_offset);
@@ -3184,9 +3321,9 @@ XdnaDispatchStatus XdnaExecEngine::execute_mul_mat_batch(
                             const size_t  type_sz         = ggml_type_size(src0->type);
                             const size_t  row_chunk_bytes = (static_cast<size_t>(pd.k_len) / static_cast<size_t>(blck)) * type_sz;
                             const size_t  active_b_bytes  = static_cast<size_t>(pd.N_real) * row_chunk_bytes;
-                            const size_t  stage_b_bytes   = std::max(active_b_bytes, pd.seq.expected_b_bytes);
+                            const size_t  stage_b_bytes   = std::max(active_b_bytes, pd.seq->seq.expected_b_bytes);
                             const size_t  c_bytes         = pd.m_padded * pd.N_padded * sizeof(float);
-                            const size_t  inst_bytes      = pd.seq.words.size() * sizeof(uint32_t);
+                            const size_t  inst_bytes      = pd.seq->seq.words.size() * sizeof(uint32_t);
                             c_bytes_vec[r_idx] = c_bytes;
 
                             XdnaStageRing & slot = impl_->batch_slots[r_idx];
@@ -3216,35 +3353,22 @@ XdnaDispatchStatus XdnaExecEngine::execute_mul_mat_batch(
                                     pd.K_total,
                                     pd.k_offset,
                                     pd.k_len,
-                                    pd.seq.expected_b_bytes,
+                                    pd.seq->seq.expected_b_bytes,
                                     slot.ptr_b);
                                 slot.bo_b.sync(XCL_BO_SYNC_BO_TO_DEVICE, stage_b_bytes, 0);
                                 bo_b_ptr = &slot.bo_b;
                                 addr_b   = slot.bo_b.address();
                             }
 
-                            std::vector<uint32_t> patched = pd.seq.words;
-                            xdna_patch_sequence_addresses(
-                                patched,
-                                pd.seq.patches,
-                                a_slot.bo.address(),
-                                addr_b,
-                                slot.bo_c.address());
-
-                            const XdnaBdValidationResult patched_val = xdna_validate_inst_stream(
-                                patched.data(), patched.size(),
-                                pd.seq.expected_a_bytes, pd.seq.expected_b_bytes, pd.seq.expected_c_bytes);
-                            if (!patched_val.ok) {
-                                throw std::runtime_error("Batch patched BD validation failed: " + patched_val.error_msg);
-                            }
-
-                            slot.last_t1_insts_path.clear(); // bo_inst no longer holds a T1 stream
-                            std::memcpy(slot.ptr_inst, patched.data(), inst_bytes);
-                            slot.bo_inst.sync(XCL_BO_SYNC_BO_TO_DEVICE, inst_bytes, 0);
+                            // Patch + validate cached per (sequence, A/B/C address); this ring slot
+                            // rewrites bo_inst only when it does not already hold the stream.
+                            const std::shared_ptr<const XdnaT2Patched> patched = impl_->t2_install_stream(
+                                slot, *pd.seq, a_slot.bo.address(), addr_b, slot.bo_c.address(),
+                                "Batch patched BD validation failed: ");
 
                             xrt::run run(krnl);
                             const uint32_t opcode       = 3;
-                            const uint32_t n_inst_words = static_cast<uint32_t>(patched.size());
+                            const uint32_t n_inst_words = static_cast<uint32_t>(patched->words.size());
                             run.set_arg(0, opcode);
                             run.set_arg(1, slot.bo_inst);
                             run.set_arg(2, n_inst_words);
@@ -3484,27 +3608,22 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_id_locked(
         probe_key.K           = static_cast<uint32_t>(K);
         probe_key.coalesce_2r = compute_q6k_coalesce_2r(src0->type, K);
 
-        XdnaInstSequence probe_seq;
         std::string err;
-        if (!xdna_build_or_load_sequence(*dev_ctx, probe_key, probe_seq, &err)) {
+        bool        probe_rejected = false;
+        const std::shared_ptr<const XdnaT2Seq> probe_sp = t2_sequence(probe_key, &err, &probe_rejected);
+        if (!probe_sp) {
+            if (probe_rejected) {
+                XDNA_LOG(LogLevel::ERROR, "Static BD validation rejected MoE stream: %s; falling back to CPU",
+                         err.c_str());
+            }
             return recompute_single_node_on_cpu(dst, hax_cpu_backend)
                 ? XdnaDispatchStatus::OK_CPU_FALLBACK
                 : XdnaDispatchStatus::FAILED_UNRECOVERABLE;
         }
-
-        const XdnaBdValidationResult probe_val = xdna_validate_inst_stream(
-            probe_seq.words.data(), probe_seq.words.size(),
-            probe_seq.expected_a_bytes, probe_seq.expected_b_bytes, probe_seq.expected_c_bytes);
-        if (!probe_val.ok) {
-            XDNA_LOG(LogLevel::ERROR, "Static BD validation rejected MoE stream: %s; falling back to CPU",
-                     probe_val.error_msg.c_str());
-            return recompute_single_node_on_cpu(dst, hax_cpu_backend)
-                ? XdnaDispatchStatus::OK_CPU_FALLBACK
-                : XdnaDispatchStatus::FAILED_UNRECOVERABLE;
-        }
+        const XdnaInstSequence & probe_seq = probe_sp->seq;
 
         // 3. Check .xclbin existence and XRT availability
-        if (!file_readable(probe_seq.xclbin_path) || !dev_ctx->xrt_available) {
+        if (!xclbin_file_ok(probe_seq.xclbin_path) || !dev_ctx->xrt_available) {
             return recompute_single_node_on_cpu(dst, hax_cpu_backend)
                 ? XdnaDispatchStatus::OK_CPU_FALLBACK
                 : XdnaDispatchStatus::FAILED_UNRECOVERABLE;
@@ -3536,18 +3655,17 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_id_locked(
                 key.K           = static_cast<uint32_t>(K);
                 key.coalesce_2r = compute_q6k_coalesce_2r(src0->type, K);
 
-                XdnaInstSequence seq;
-                if (!xdna_build_or_load_sequence(*dev_ctx, key, seq, &err)) {
+                bool                                   group_rejected = false;
+                const std::shared_ptr<const XdnaT2Seq> seq_sp = t2_sequence(key, &err, &group_rejected);
+                if (!seq_sp) {
+                    if (group_rejected) {
+                        throw std::runtime_error("MoE BD validation failed: " + err);
+                    }
                     return recompute_single_node_on_cpu(dst, hax_cpu_backend)
                         ? XdnaDispatchStatus::OK_CPU_FALLBACK
                         : XdnaDispatchStatus::FAILED_UNRECOVERABLE;
                 }
-                const XdnaBdValidationResult val = xdna_validate_inst_stream(
-                    seq.words.data(), seq.words.size(),
-                    seq.expected_a_bytes, seq.expected_b_bytes, seq.expected_c_bytes);
-                if (!val.ok) {
-                    throw std::runtime_error("MoE BD validation failed: " + val.error_msg);
-                }
+                const XdnaInstSequence & seq = seq_sp->seq;
 
                 current_xclbin = seq.xclbin_path;
                 xrt::kernel & krnl = get_or_load_kernel(seq.xclbin_path, seq.kernel_name);
@@ -3593,28 +3711,13 @@ XdnaDispatchStatus XdnaExecEngine::Impl::execute_mul_mat_id_locked(
                     addr_b   = ring.bo_b.address();
                 }
 
-                std::vector<uint32_t> patched = seq.words;
-                xdna_patch_sequence_addresses(
-                    patched,
-                    seq.patches,
-                    ring.bo_a.address(),
-                    addr_b,
-                    ring.bo_c.address());
-
-                const XdnaBdValidationResult patched_val = xdna_validate_inst_stream(
-                    patched.data(), patched.size(),
-                    seq.expected_a_bytes, seq.expected_b_bytes, seq.expected_c_bytes);
-                if (!patched_val.ok) {
-                    throw std::runtime_error("MoE patched BD validation failed: " + patched_val.error_msg);
-                }
-
-                ring.last_t1_insts_path.clear(); // bo_inst no longer holds a T1 stream
-                std::memcpy(ring.ptr_inst, patched.data(), inst_bytes);
-                ring.bo_inst.sync(XCL_BO_SYNC_BO_TO_DEVICE, inst_bytes, 0);
+                const std::shared_ptr<const XdnaT2Patched> patched = t2_install_stream(
+                    ring, *seq_sp, ring.bo_a.address(), addr_b, ring.bo_c.address(),
+                    "MoE patched BD validation failed: ");
 
                 active_run = xrt::run(krnl);
                 const uint32_t opcode       = 3;
-                const uint32_t n_inst_words = static_cast<uint32_t>(patched.size());
+                const uint32_t n_inst_words = static_cast<uint32_t>(patched->words.size());
                 active_run.set_arg(0, opcode);
                 active_run.set_arg(1, ring.bo_inst);
                 active_run.set_arg(2, n_inst_words);
@@ -3822,7 +3925,7 @@ XdnaDispatchStatus XdnaExecEngine::execute_flash_attn_ext(
 
             impl_->ring.ensure(*dev_ctx->xrt_dev, krnl, q_bytes, kv_bytes, o_bytes, inst_bytes);
 
-            impl_->ring.last_t1_insts_path.clear(); // bo_inst no longer holds a T1 stream
+            impl_->ring.invalidate_inst_tag(); // bo_inst no longer holds a T1/T2 stream
             std::memcpy(impl_->ring.ptr_inst, fa_words.data(), inst_bytes);
             impl_->ring.bo_inst.sync(XCL_BO_SYNC_BO_TO_DEVICE, inst_bytes, 0);
 
