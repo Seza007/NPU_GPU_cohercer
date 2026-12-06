@@ -37,7 +37,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-COHERCER_VERSION = "1.0.3"
+COHERCER_VERSION = "2.0.0"
 
 PRESETS: dict[str, dict[str, Any]] = {
     "27b": {

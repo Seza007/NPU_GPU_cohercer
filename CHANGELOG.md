@@ -2,6 +2,27 @@
 
 All notable changes to `NPU_GPU_cohercer` and `ggml-xdna` are documented in this file.
 
+## [2.0.0] - 2026-12-06
+
+### Added
+- **Qwen4-35B-A3B support**: `--preset qwen4-35b` (IQ2_M preferred) on its own `~/llama.cpp-qwen4` tree (falls back to `~/llama.cpp-inkling` with a notice), mmap + lazy loading, `--no-op-offload`. Measured at 32k ctx: pp512 210.8 t/s, tg128 16.3 t/s, GTT peak 10.50 GiB.
+- **Memory safety layer**: header-only MoE placement model (`scripts/moe_place.py`), hybrid KV model (`scripts/hybrid_kv.py`), cgroup v2 guarded launcher (`scripts/launch_guard.py`, `systemd-run --user --scope`), memory census tool (`scripts/mem_census.py`), and the Rust `xdna-memguard` watchdog (`tools/memguard`, static musl, libc only). MoE presets refuse launches that do not fit unless `--force`.
+- **v2 co-execution infrastructure** (off by default, `GGML_XDNA_V2_COEXEC`): wave executor, planner, split tables, CPU co-engine. Measured: the planner correctly declines CPU co-execution on this CPU.
+- **`GGML_XDNA_MIN_N`**: opt-in N-aware NPU gate for small `MUL_MAT` shapes (gated nodes run on the in-process CPU path, never fall through to Vulkan).
+- **NPU dispatch caches**: single-victim T1 context eviction and T2 instruction-stream cache (`GGML_XDNA_T2_STREAM_CACHE=0` disables).
+- Staging buffer accounting in stats (gated).
+
+### Changed
+- **`--preset 9b` now runs all layers on plain Vulkan** (pp512 215.8 vs 85.5 t/s hybrid). The old hybrid NPU mode is `--preset 9b-npu`.
+- `inkling` preset uses mmap/lazy loading; with the guard it refuses on 22 GiB machines unless about 20 GiB is free.
+- `MUL_MAT_ID` is no longer claimed by the NPU in ACCEL mode by default (`GGML_XDNA_CLAIM_MUL_MAT_ID=1` restores it).
+- MoE preflight uses a 1 GiB GTT compute margin and fits against the 10.88 GiB stop line.
+
+### Known limitations
+- The NPU is about 2.5× slower than Vulkan on dense prefill that fits in GTT; it only helps where work would otherwise run on CPU. 27B NPU-vs-CPU comparison not yet measured.
+- T2 stream cache and T1 eviction changes are not yet exercised on silicon by a T2 or >14-shape workload.
+- Inkling Unbound v3.1 Q4_K_M does not fit this machine under the guard.
+
 ## [1.0.3] - 2026-11-29
 
 ### Added
