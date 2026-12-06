@@ -78,6 +78,14 @@ enum class LogLevel : int32_t {
 // ============================================================================
 // Environment & Runtime Configuration
 // ============================================================================
+// V3-R2: per-quant override for the ACCEL N gate (GGML_XDNA_MIN_N_<TYPE>, e.g.
+// GGML_XDNA_MIN_N_Q6_K). An override wins over the global GGML_XDNA_MIN_N, and a value of
+// 0 disables the gate for that dtype.
+struct XdnaMinNOverride {
+    ggml_type type  = GGML_TYPE_COUNT;
+    int32_t   min_n = 0;
+};
+
 struct XdnaConfig {
     bool        disabled          = false; // GGML_XDNA_DISABLE=1
     bool        accel_mode        = false; // GGML_XDNA_MODE=accel -> ACCEL, else IGPU (R-1)
@@ -87,6 +95,26 @@ struct XdnaConfig {
     bool        enable_fa         = false; // GGML_XDNA_ENABLE_FA=1 (K4 FLASH_ATTN_EXT prefill)
     bool        claim_mul_mat_id  = false; // GGML_XDNA_CLAIM_MUL_MAT_ID=1 (ACCEL MoE claim; D5=0)
     int32_t     min_batch         = XDNA_DEFAULT_MIN_BATCH; // GGML_XDNA_MIN_BATCH (R-6)
+    // V3-R2: N-aware ACCEL gate. N is the MUL_MAT output width / weight row count
+    // (src0->ne[1]), i.e. the "n" of the per-shape stats keys q4k_n256_k1536. Refuse NPU
+    // admission when N < min_n. 0 = disabled (default: routing is bit-identical to R2).
+    int32_t     min_n             = 0;     // GGML_XDNA_MIN_N
+    XdnaMinNOverride min_n_overrides[8];   // GGML_XDNA_MIN_N_<TYPE> (per-quant override wins)
+    int32_t     min_n_override_count = 0;
+
+    bool min_n_enabled() const noexcept { return min_n > 0 || min_n_override_count > 0; }
+
+    // Per-dtype threshold: a matching override wins even when it is 0 (gate off for that type),
+    // otherwise fall back to the global GGML_XDNA_MIN_N.
+    int32_t min_n_for(ggml_type type) const noexcept {
+        for (int32_t i = 0; i < min_n_override_count; ++i) {
+            if (min_n_overrides[i].type == type) {
+                return min_n_overrides[i].min_n;
+            }
+        }
+        return min_n;
+    }
+
     int32_t     log_level         = 2;     // GGML_XDNA_LOG_LEVEL
     int32_t     cpu_threads       = 0;     // GGML_XDNA_THREADS (0 = auto physical cores)
     size_t      max_mem_bytes     = 0;     // GGML_XDNA_MAX_MEM_MB (0 = 50% MemTotal)
@@ -99,6 +127,17 @@ struct XdnaConfig {
     static const XdnaConfig & get();
     static void reload_from_env();
 };
+
+// V3-R2: internal N-gate predicate (N = weight rows / output width, src0->ne[1]).
+// Declared here so the CTest suite can exercise the predicate directly. It is defined with
+// hidden visibility in src/ggml-xdna.cpp: the C++ tests link ggml-xdna-objs and resolve it,
+// while libggml-xdna.so gains no exported symbol (the plugin ABI is unchanged).
+#if defined(__GNUC__)
+#    define XDNA_INTERNAL_API __attribute__((visibility("hidden")))
+#else
+#    define XDNA_INTERNAL_API
+#endif
+XDNA_INTERNAL_API bool mul_mat_n_below_gate(const XdnaConfig & cfg, const struct ggml_tensor * op) noexcept;
 
 #define XDNA_LOG(lvl, fmt, ...)                                                        \
     do {                                                                               \

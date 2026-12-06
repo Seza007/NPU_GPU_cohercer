@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -95,6 +96,45 @@ int32_t parse_env_i32(const char * val, int32_t default_val, int32_t min_val, in
     }
     return static_cast<int32_t>(parsed);
 }
+
+// V3-R2: strict non-negative integer for the N gate. Unlike parse_env_i32 this rejects
+// trailing junk instead of clamping it, so a typo cannot silently change routing.
+bool parse_env_min_n(const char * val, int32_t & out) noexcept {
+    if (!val || val[0] == '\0') {
+        return false;
+    }
+    errno = 0;
+    char * end = nullptr;
+    const long parsed = std::strtol(val, &end, 10);
+    if (end == val) {
+        return false;
+    }
+    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
+        ++end;
+    }
+    if (*end != '\0' || errno == ERANGE || parsed < 0 || parsed > 1048576) {
+        return false;
+    }
+    out = static_cast<int32_t>(parsed);
+    return true;
+}
+
+// Env suffixes accepted for GGML_XDNA_MIN_N_<TYPE>. These are the weight dtypes the NPU
+// sequencer knows about (t1_dtype_tag) plus the T2-only q4_0/q8_0, so a profile can carry an
+// override for a dtype before its T1 bundle lands.
+struct MinNTypeName {
+    ggml_type   type;
+    const char * suffix;
+};
+constexpr MinNTypeName kMinNTypeNames[] = {
+    { GGML_TYPE_Q4_K, "Q4_K" },
+    { GGML_TYPE_Q5_K, "Q5_K" },
+    { GGML_TYPE_Q6_K, "Q6_K" },
+    { GGML_TYPE_Q4_0, "Q4_0" },
+    { GGML_TYPE_Q8_0, "Q8_0" },
+    { GGML_TYPE_BF16, "BF16" },
+    { GGML_TYPE_F16,  "F16"  },
+};
 
 size_t parse_env_size_mb(const char * val, size_t default_bytes, bool allow_zero) noexcept {
     if (!val || val[0] == '\0') {
@@ -205,6 +245,49 @@ XdnaConfig XdnaConfig::from_env() {
     cfg.cpu_threads       = parse_env_i32(std::getenv("GGML_XDNA_THREADS"), 0, 0, 1024);
     cfg.mem_reserve_bytes = parse_env_size_mb(std::getenv("GGML_XDNA_MEM_RESERVE_MB"), XDNA_DEFAULT_MEM_RESERVE, true);
 
+    // V3-R2: N-aware ACCEL gate. Default 0 = disabled, so routing is unchanged unless opted in.
+    // N is the weight row count / output width (src0->ne[1]) of a MUL_MAT.
+    if (const char * v = std::getenv("GGML_XDNA_MIN_N")) {
+        if (v[0] != '\0') {
+            int32_t parsed = 0;
+            if (parse_env_min_n(v, parsed)) {
+                cfg.min_n = parsed;
+            } else if (cfg.log_level >= static_cast<int32_t>(LogLevel::WARN)) {
+                // Not XDNA_LOG: XdnaConfig::get() holds g_cfg_mu while it runs from_env().
+                std::fprintf(stderr,
+                             "[ggml-xdna] invalid GGML_XDNA_MIN_N '%s' (expected 0..1048576); N gate disabled\n",
+                             v);
+            }
+        }
+    }
+    for (const MinNTypeName & e : kMinNTypeNames) {
+        const std::string name = std::string("GGML_XDNA_MIN_N_") + e.suffix;
+        const char * v = std::getenv(name.c_str());
+        if (!v || v[0] == '\0') {
+            continue;
+        }
+        int32_t parsed = 0;
+        if (!parse_env_min_n(v, parsed)) {
+            if (cfg.log_level >= static_cast<int32_t>(LogLevel::WARN)) {
+                std::fprintf(stderr,
+                             "[ggml-xdna] invalid %s '%s' (expected 0..1048576); override ignored\n",
+                             name.c_str(), v);
+            }
+            continue;
+        }
+        if (cfg.min_n_override_count >=
+            static_cast<int32_t>(sizeof(cfg.min_n_overrides) / sizeof(cfg.min_n_overrides[0]))) {
+            if (cfg.log_level >= static_cast<int32_t>(LogLevel::WARN)) {
+                std::fprintf(stderr, "[ggml-xdna] too many GGML_XDNA_MIN_N_<TYPE> overrides; ignoring %s\n",
+                             name.c_str());
+            }
+            continue;
+        }
+        XdnaMinNOverride & o = cfg.min_n_overrides[cfg.min_n_override_count++];
+        o.type  = e.type;
+        o.min_n = parsed;
+    }
+
     cfg.max_mem_bytes = parse_env_size_mb(std::getenv("GGML_XDNA_MAX_MEM_MB"), 0, false);
     if (cfg.max_mem_bytes == 0) {
         cfg.max_mem_bytes = detect_half_system_mem_bytes();
@@ -257,6 +340,28 @@ XdnaConfig XdnaConfig::from_env() {
     }
     if (const char * v = std::getenv("GGML_XDNA_STATS_OUT")) {
         t1.stats_out = v;
+    }
+
+    // One INFO line when the N gate is active; silent at the default (disabled) so existing
+    // logs and default routing stay byte-identical.
+    if (cfg.min_n_enabled() && cfg.log_level >= static_cast<int32_t>(LogLevel::INFO)) {
+        std::string line = "ACCEL N gate: MUL_MAT needs N >= " + std::to_string(cfg.min_n) + " (default)";
+        for (int32_t i = 0; i < cfg.min_n_override_count; ++i) {
+            const XdnaMinNOverride & o = cfg.min_n_overrides[i];
+            const char * suffix = "?";
+            for (const MinNTypeName & e : kMinNTypeNames) {
+                if (e.type == o.type) {
+                    suffix = e.suffix;
+                    break;
+                }
+            }
+            line += i == 0 ? "; overrides:" : ",";
+            line += " ";
+            line += suffix;
+            line += "=";
+            line += std::to_string(o.min_n);
+        }
+        std::fprintf(stderr, "[ggml-xdna] INFO %s\n", line.c_str());
     }
 
     return cfg;
@@ -836,14 +941,30 @@ enum ggml_status ggml_backend_xdna_graph_compute(ggml_backend_t backend, struct 
                 const int64_t M = cfg.accel_mode ? compute_accel_batch(node) : compute_effective_batch(node);
                 bool no_npu_kernel = false;
                 if (node->op == GGML_OP_MUL_MAT) {
-                    if (ggml_get_op_params_i32(node, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
+                    // V3-R2: the N gate is enforced here rather than in supports_op. A small-N
+                    // node is still claimed by XDNA (see the ACCEL rationale in
+                    // ggml_backend_xdna_device_supports_op) so the scheduler cannot hand its
+                    // host-resident weight to Vulkan; it stays in this partition, falls through
+                    // to NodeRoute::HAX_OR_SKIP and runs on the in-process HAX CPU backend
+                    // straight from XDNA_Host weights. Enforcing the gate in supports_op instead
+                    // would let the op_offload pass copy that weight into Vulkan compute buffers.
+                    const bool hadamard = ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD;
+                    const bool n_gated  = !hadamard && M >= threshold &&
+                                          xdna::mul_mat_n_below_gate(cfg, node);
+                    if (!hadamard &&
                         M >= threshold &&
+                        !n_gated &&
                         bctx->exec_engine->supports_mul_mat_shape(node, &no_npu_kernel)) {
                         route = NodeRoute::NPU_MUL_MAT;
                     }
                     if (no_npu_kernel) {
-                        // In T1 mode this is the documented "no bundle" CPU fallback.
+                        // In T1 mode no_npu_kernel is the documented "no bundle" CPU fallback.
                         xdna::xdna_stats_record_fallback(cfg.accel_mode && cfg.t1.profile != "off");
+                    } else if (n_gated) {
+                        // An N-gated node runs on HAX by policy, not for lack of a bundle, so it
+                        // counts as cpu_fallbacks_other. Only reachable with GGML_XDNA_MIN_N set,
+                        // so the default stats JSON is unchanged.
+                        xdna::xdna_stats_record_fallback(false);
                     }
                 } else if (node->op == GGML_OP_MUL_MAT_ID) {
                     if (M >= threshold && bctx->exec_engine->supports_mul_mat_shape(node, &no_npu_kernel)) {
@@ -1318,7 +1439,11 @@ bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const struct g
         // ssm_alpha/ssm_beta projections with N=32/48) are claimed on purpose. The T1 lookup
         // is not consulted here: try_execute_t1() misses its cached index in O(1) and the op
         // runs on the in-process HAX CPU backend straight from the XDNA_Host weights
-        // (OK_CPU_FALLBACK, never an R-9 fault). Rejecting would NOT route it to plain CPU:
+        // (OK_CPU_FALLBACK, never an R-9 fault). The same reasoning applies to N-gated small-N
+        // MUL_MATs (GGML_XDNA_MIN_N): supports_op still claims them, and the graph_compute
+        // route check leaves them on HAX instead of the NPU.
+        //
+        // Rejecting either case would NOT route it to plain CPU:
         // ggml_backend_sched_backend_from_buffer() would pick CPU (last backend) for the
         // host-resident weight, then the op_offload pass (llama-bench default: on) asks every
         // higher-priority backend; Vulkan's supports_op does not inspect src buffers and its
@@ -1546,6 +1671,26 @@ int ggml_backend_xdna_score(void) {
 }
 
 } // namespace
+
+// V3-R2: N-aware ACCEL routing gate. The "N" of the per-shape stats keys (q4k_n256_k1536) is
+// the weight row count, i.e. src0->ne[1] / the output width; K is src0->ne[0]. Refuse NPU
+// admission for a dense MUL_MAT when that N is below the configured threshold. A per-quant
+// override (GGML_XDNA_MIN_N_<TYPE>) wins over the global GGML_XDNA_MIN_N. Defaults to 0
+// (disabled) so the historical M >= min_batch decision is unchanged.
+//
+// This lives in namespace xdna (not the file-local anonymous namespace) only so the test
+// suite can call it; XDNA_INTERNAL_API keeps it out of the .so's exported symbol list.
+namespace xdna {
+
+XDNA_INTERNAL_API bool mul_mat_n_below_gate(const XdnaConfig & cfg, const struct ggml_tensor * op) noexcept {
+    if (!op || op->op != GGML_OP_MUL_MAT || !op->src[0]) {
+        return false;
+    }
+    const int32_t min_n = cfg.min_n_for(op->src[0]->type);
+    return min_n > 0 && op->src[0]->ne[1] < static_cast<int64_t>(min_n);
+}
+
+} // namespace xdna
 
 // ============================================================================
 // Public C API (include/ggml-xdna.h) & Dynamic Plugin Entrypoints
