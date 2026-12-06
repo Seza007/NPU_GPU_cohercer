@@ -1,0 +1,1752 @@
+{
+  "pid": 1240131,
+  "interval_s": 0.5,
+  "count": 13,
+  "started_at_unix": 1796572095.938,
+  "finished_at_unix": 1796572102.857,
+  "duration_s": 6.919462,
+  "pid_exited": true,
+  "reason": "pid 1240131 exited",
+  "min": {
+    "cgroup.current_bytes": 4504641536,
+    "cgroup.events.high": 13724,
+    "cgroup.events.low": 0,
+    "cgroup.events.max": 0,
+    "cgroup.events.oom": 0,
+    "cgroup.events.oom_group_kill": 0,
+    "cgroup.events.oom_kill": 0,
+    "cgroup.events.sock_throttled": 8,
+    "cgroup.swap_current_bytes": 73764864,
+    "deltas.dt_s": 0.0,
+    "deltas.majflt_delta": 0,
+    "deltas.majflt_per_s": 0.0,
+    "deltas.minflt_delta": 0,
+    "deltas.read_bytes_delta": 0,
+    "deltas.read_mib_per_s": 0.0,
+    "fdinfo_drm.memory.cpu": 0,
+    "fdinfo_drm.memory.gtt": 10702905344,
+    "fdinfo_drm.memory.vram": 24956928,
+    "fdinfo_drm.resident.cpu": 0,
+    "fdinfo_drm.resident.doorbell": 0,
+    "fdinfo_drm.resident.gds": 0,
+    "fdinfo_drm.resident.gtt": 10702905344,
+    "fdinfo_drm.resident.gws": 0,
+    "fdinfo_drm.resident.mmioremap": 0,
+    "fdinfo_drm.resident.oa": 0,
+    "fdinfo_drm.resident.vram": 24956928,
+    "fdinfo_drm.total.cpu": 0,
+    "fdinfo_drm.total.doorbell": 0,
+    "fdinfo_drm.total.gds": 0,
+    "fdinfo_drm.total.gtt": 87408640,
+    "fdinfo_drm.total.gws": 0,
+    "fdinfo_drm.total.mmioremap": 0,
+    "fdinfo_drm.total.oa": 0,
+    "fdinfo_drm.total.vram": 10640453632,
+    "meminfo.AnonPages": 3138674688,
+    "meminfo.Cached": 7194947584,
+    "meminfo.MemAvailable": 7233048576,
+    "meminfo.Mlocked": 3387392,
+    "meminfo.SwapFree": 18512347136,
+    "meminfo.Unevictable": 87146496,
+    "proc_io.cancelled_write_bytes": 0,
+    "proc_io.rchar": 11562681,
+    "proc_io.read_bytes": 11361923072,
+    "proc_io.syscr": 3190,
+    "proc_io.syscw": 131,
+    "proc_io.wchar": 4268,
+    "proc_io.write_bytes": 16384,
+    "proc_stat.majflt": 13180,
+    "proc_stat.minflt": 376578,
+    "psi_memory.full.avg10": 1.57,
+    "psi_memory.full.avg300": 0.28,
+    "psi_memory.full.avg60": 0.91,
+    "psi_memory.full.total": 268379847,
+    "psi_memory.some.avg10": 1.57,
+    "psi_memory.some.avg300": 0.28,
+    "psi_memory.some.avg60": 0.91,
+    "psi_memory.some.total": 269623227,
+    "smaps.accel_bytes": 0,
+    "smaps.anon_bytes": 993878016,
+    "smaps.dri_bytes": 10707828736,
+    "smaps.entries": 419,
+    "smaps.file_gguf_bytes": 15459913728,
+    "smaps.file_other_bytes": 338006016,
+    "smaps.heap_bytes": 67469312,
+    "smaps.locked_bytes": 0,
+    "smaps.pss_bytes": 370299904,
+    "smaps.rss_bytes": 389062656,
+    "smaps.size_bytes": 27567095808,
+    "sysfs.cards": 1,
+    "sysfs.gtt_used_bytes": 11207479296,
+    "sysfs.vram_used_bytes": 478879744,
+    "t": 1e-06
+  },
+  "max": {
+    "cgroup.current_bytes": 4507787264,
+    "cgroup.events.high": 17602,
+    "cgroup.events.low": 0,
+    "cgroup.events.max": 0,
+    "cgroup.events.oom": 0,
+    "cgroup.events.oom_group_kill": 0,
+    "cgroup.events.oom_kill": 0,
+    "cgroup.events.sock_throttled": 8,
+    "cgroup.swap_current_bytes": 73871360,
+    "deltas.dt_s": 0.542002,
+    "deltas.majflt_delta": 619,
+    "deltas.majflt_per_s": 1173.9949638036073,
+    "deltas.minflt_delta": 19673,
+    "deltas.read_bytes_delta": 210051072,
+    "deltas.read_mib_per_s": 380.99104608539136,
+    "fdinfo_drm.memory.cpu": 0,
+    "fdinfo_drm.memory.gtt": 10769063936,
+    "fdinfo_drm.memory.vram": 26484736,
+    "fdinfo_drm.resident.cpu": 0,
+    "fdinfo_drm.resident.doorbell": 0,
+    "fdinfo_drm.resident.gds": 0,
+    "fdinfo_drm.resident.gtt": 10769063936,
+    "fdinfo_drm.resident.gws": 0,
+    "fdinfo_drm.resident.mmioremap": 0,
+    "fdinfo_drm.resident.oa": 0,
+    "fdinfo_drm.resident.vram": 26484736,
+    "fdinfo_drm.total.cpu": 0,
+    "fdinfo_drm.total.doorbell": 0,
+    "fdinfo_drm.total.gds": 0,
+    "fdinfo_drm.total.gtt": 153567232,
+    "fdinfo_drm.total.gws": 0,
+    "fdinfo_drm.total.mmioremap": 0,
+    "fdinfo_drm.total.oa": 0,
+    "fdinfo_drm.total.vram": 10641981440,
+    "meminfo.AnonPages": 3227709440,
+    "meminfo.Cached": 7280807936,
+    "meminfo.MemAvailable": 7433572352,
+    "meminfo.Mlocked": 3387392,
+    "meminfo.SwapFree": 18512457728,
+    "meminfo.Unevictable": 87146496,
+    "proc_io.cancelled_write_bytes": 0,
+    "proc_io.rchar": 11668902,
+    "proc_io.read_bytes": 13006082048,
+    "proc_io.syscr": 3228,
+    "proc_io.syscw": 151,
+    "proc_io.wchar": 4975,
+    "proc_io.write_bytes": 16384,
+    "proc_stat.majflt": 18397,
+    "proc_stat.minflt": 430540,
+    "psi_memory.full.avg10": 2.6,
+    "psi_memory.full.avg300": 0.28,
+    "psi_memory.full.avg60": 0.97,
+    "psi_memory.full.total": 268430907,
+    "psi_memory.some.avg10": 2.6,
+    "psi_memory.some.avg300": 0.28,
+    "psi_memory.some.avg60": 0.97,
+    "psi_memory.some.total": 269675120,
+    "smaps.accel_bytes": 0,
+    "smaps.anon_bytes": 1063034880,
+    "smaps.dri_bytes": 10775506944,
+    "smaps.entries": 427,
+    "smaps.file_gguf_bytes": 15459913728,
+    "smaps.file_other_bytes": 338006016,
+    "smaps.heap_bytes": 68980736,
+    "smaps.locked_bytes": 0,
+    "smaps.pss_bytes": 1440995328,
+    "smaps.rss_bytes": 1459593216,
+    "smaps.size_bytes": 27705442304,
+    "sysfs.cards": 1,
+    "sysfs.gtt_used_bytes": 11273637888,
+    "sysfs.vram_used_bytes": 480407552,
+    "t": 6.385018
+  },
+  "last": {
+    "t": 6.385018,
+    "proc_stat.minflt": 430540,
+    "proc_stat.majflt": 18397,
+    "smaps.anon_bytes": 1063034880,
+    "smaps.file_gguf_bytes": 15459913728,
+    "smaps.file_other_bytes": 338006016,
+    "smaps.heap_bytes": 68980736,
+    "smaps.accel_bytes": 0,
+    "smaps.dri_bytes": 10775506944,
+    "smaps.locked_bytes": 0,
+    "smaps.rss_bytes": 1459593216,
+    "smaps.pss_bytes": 1440995328,
+    "smaps.size_bytes": 27705442304,
+    "smaps.entries": 427,
+    "proc_io.rchar": 11668902,
+    "proc_io.wchar": 4975,
+    "proc_io.read_bytes": 13006082048,
+    "proc_io.write_bytes": 16384,
+    "proc_io.syscr": 3228,
+    "proc_io.syscw": 151,
+    "proc_io.cancelled_write_bytes": 0,
+    "meminfo.MemAvailable": 7233048576,
+    "meminfo.Cached": 7199019008,
+    "meminfo.AnonPages": 3227709440,
+    "meminfo.Unevictable": 87146496,
+    "meminfo.Mlocked": 3387392,
+    "meminfo.SwapFree": 18512457728,
+    "sysfs.gtt_used_bytes": 11273637888,
+    "sysfs.vram_used_bytes": 480407552,
+    "sysfs.cards": 1,
+    "fdinfo_drm.memory.cpu": 0,
+    "fdinfo_drm.memory.gtt": 10769063936,
+    "fdinfo_drm.memory.vram": 26484736,
+    "fdinfo_drm.resident.cpu": 0,
+    "fdinfo_drm.resident.doorbell": 0,
+    "fdinfo_drm.resident.gds": 0,
+    "fdinfo_drm.resident.gtt": 10769063936,
+    "fdinfo_drm.resident.gws": 0,
+    "fdinfo_drm.resident.mmioremap": 0,
+    "fdinfo_drm.resident.oa": 0,
+    "fdinfo_drm.resident.vram": 26484736,
+    "fdinfo_drm.total.cpu": 0,
+    "fdinfo_drm.total.doorbell": 0,
+    "fdinfo_drm.total.gds": 0,
+    "fdinfo_drm.total.gtt": 153567232,
+    "fdinfo_drm.total.gws": 0,
+    "fdinfo_drm.total.mmioremap": 0,
+    "fdinfo_drm.total.oa": 0,
+    "fdinfo_drm.total.vram": 10641981440,
+    "psi_memory.some.avg10": 1.57,
+    "psi_memory.some.avg60": 0.91,
+    "psi_memory.some.avg300": 0.28,
+    "psi_memory.some.total": 269675120,
+    "psi_memory.full.avg10": 1.57,
+    "psi_memory.full.avg60": 0.91,
+    "psi_memory.full.avg300": 0.28,
+    "psi_memory.full.total": 268430907,
+    "cgroup.current_bytes": 4506279936,
+    "cgroup.swap_current_bytes": 73764864,
+    "cgroup.events.high": 17602,
+    "cgroup.events.low": 0,
+    "cgroup.events.max": 0,
+    "cgroup.events.oom": 0,
+    "cgroup.events.oom_group_kill": 0,
+    "cgroup.events.oom_kill": 0,
+    "cgroup.events.sock_throttled": 8,
+    "deltas.dt_s": 0.54007,
+    "deltas.minflt_delta": 2465,
+    "deltas.majflt_delta": 184,
+    "deltas.read_bytes_delta": 40857600,
+    "deltas.majflt_per_s": 340.69661042661653,
+    "deltas.read_mib_per_s": 72.14777277949855
+  },
+  "rates": {
+    "minflt": 53962,
+    "majflt": 5217,
+    "read_bytes": 1644158976,
+    "majflt_per_s": 753.9603550053033,
+    "read_mib_per_s": 226.60608517022084
+  },
+  "pools": {
+    "smaps_anon_bytes": 1063034880,
+    "smaps_heap_bytes": 68980736,
+    "smaps_file_gguf_bytes": 15459913728,
+    "smaps_file_other_bytes": 338006016,
+    "smaps_accel_bytes": 0,
+    "smaps_dri_bytes": 10775506944,
+    "smaps_locked_bytes": 0,
+    "smaps_rss_bytes": 1459593216,
+    "smaps_pss_bytes": 1440995328,
+    "smaps_mapped_bytes": 27705442304,
+    "gguf_by_path": {
+      "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+    },
+    "gguf_rss_by_path": {
+      "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 1294598144
+    },
+    "gtt_used_bytes": 11273637888,
+    "vram_used_bytes": 480407552,
+    "drm_memory_bytes": {
+      "cpu": 0,
+      "gtt": 10769063936,
+      "vram": 26484736
+    },
+    "drm_resident_bytes": {
+      "cpu": 0,
+      "doorbell": 0,
+      "gds": 0,
+      "gtt": 10769063936,
+      "gws": 0,
+      "mmioremap": 0,
+      "oa": 0,
+      "vram": 26484736
+    },
+    "drm_total_bytes": {
+      "cpu": 0,
+      "doorbell": 0,
+      "gds": 0,
+      "gtt": 153567232,
+      "gws": 0,
+      "mmioremap": 0,
+      "oa": 0,
+      "vram": 10641981440
+    },
+    "cgroup_current_bytes": 4506279936,
+    "cgroup_swap_current_bytes": 73764864,
+    "cgroup_events": {
+      "high": 17602,
+      "low": 0,
+      "max": 0,
+      "oom": 0,
+      "oom_group_kill": 0,
+      "oom_kill": 0,
+      "sock_throttled": 8
+    },
+    "mem_available_bytes": 7233048576,
+    "meminfo_cached_bytes": 7199019008,
+    "meminfo_anon_pages_bytes": 3227709440,
+    "meminfo_unevictable_bytes": 87146496,
+    "meminfo_mlocked_bytes": 3387392,
+    "meminfo_swap_free_bytes": 18512457728,
+    "psi_some_avg10": 1.57,
+    "psi_full_avg10": 1.57,
+    "plan_1_2": {
+      "vulkan_weights_gtt_bytes": 10769063936,
+      "host_layer_pinned_anon_bytes": null,
+      "xdna_accel_map_bytes": 0,
+      "locked_bytes_total": 0,
+      "cpu_mapped_gguf_bytes": 15459913728,
+      "cpu_mapped_gguf_resident_bytes": 1294598144,
+      "kv_and_state_anon_bytes": 1063034880,
+      "compute_dri_bytes": 10775506944,
+      "xdna_staging_bytes": null,
+      "library_bytes": null,
+      "process_rss_bytes": 1459593216,
+      "system_unevictable_bytes": 87146496,
+      "system_mlocked_bytes": 3387392,
+      "gpu_gtt_used_bytes": 11273637888,
+      "gpu_vram_used_bytes": 480407552
+    }
+  },
+  "samples": [
+    {
+      "t": 1e-06,
+      "proc_stat": {
+        "minflt": 376578,
+        "majflt": 13180
+      },
+      "smaps": {
+        "anon_bytes": 993878016,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 67469312,
+        "accel_bytes": 0,
+        "dri_bytes": 10707828736,
+        "locked_bytes": 0,
+        "rss_bytes": 389062656,
+        "pss_bytes": 370299904,
+        "size_bytes": 27567095808,
+        "entries": 419,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 296669184
+        }
+      },
+      "proc_io": {
+        "rchar": 11562681,
+        "wchar": 4268,
+        "read_bytes": 11361923072,
+        "write_bytes": 16384,
+        "syscr": 3190,
+        "syscw": 131,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7433572352,
+        "Cached": 7280807936,
+        "AnonPages": 3138973696,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512347136
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11207479296,
+        "vram_used_bytes": 478879744,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10702905344,
+          "vram": 24956928
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10702905344,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 24956928
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 87408640,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10640453632
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 2.6,
+          "avg60": 0.97,
+          "avg300": 0.28,
+          "total": 269623227
+        },
+        "full": {
+          "avg10": 2.6,
+          "avg60": 0.97,
+          "avg300": 0.28,
+          "total": 268379847
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4507299840,
+        "swap_current_bytes": 73871360,
+        "events": {
+          "high": 13724,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.0,
+        "minflt_delta": 0,
+        "majflt_delta": 0,
+        "read_bytes_delta": 0,
+        "majflt_per_s": 0.0,
+        "read_mib_per_s": 0.0
+      }
+    },
+    {
+      "t": 0.52328,
+      "proc_stat": {
+        "minflt": 380101,
+        "majflt": 13793
+      },
+      "smaps": {
+        "anon_bytes": 994025472,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 67641344,
+        "accel_bytes": 0,
+        "dri_bytes": 10707828736,
+        "locked_bytes": 0,
+        "rss_bytes": 489676800,
+        "pss_bytes": 470914048,
+        "size_bytes": 27567415296,
+        "entries": 420,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 395984896
+        }
+      },
+      "proc_io": {
+        "rchar": 11574331,
+        "wchar": 4268,
+        "read_bytes": 11566592000,
+        "write_bytes": 16384,
+        "syscr": 3192,
+        "syscw": 131,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7422193664,
+        "Cached": 7277694976,
+        "AnonPages": 3138674688,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512347136
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11207479296,
+        "vram_used_bytes": 478879744,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10702905344,
+          "vram": 24956928
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10702905344,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 24956928
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 87408640,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10640453632
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 2.6,
+          "avg60": 0.97,
+          "avg300": 0.28,
+          "total": 269629921
+        },
+        "full": {
+          "avg10": 2.6,
+          "avg60": 0.97,
+          "avg300": 0.28,
+          "total": 268386421
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4504715264,
+        "swap_current_bytes": 73871360,
+        "events": {
+          "high": 14174,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.523279,
+        "minflt_delta": 3523,
+        "majflt_delta": 613,
+        "read_bytes_delta": 204668928,
+        "majflt_per_s": 1171.4592740704522,
+        "read_mib_per_s": 373.0084943843824
+      }
+    },
+    {
+      "t": 1.047784,
+      "proc_stat": {
+        "minflt": 383455,
+        "majflt": 14399
+      },
+      "smaps": {
+        "anon_bytes": 994025472,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 67883008,
+        "accel_bytes": 0,
+        "dri_bytes": 10707881984,
+        "locked_bytes": 0,
+        "rss_bytes": 576479232,
+        "pss_bytes": 557716480,
+        "size_bytes": 27567710208,
+        "entries": 420,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 482115584
+        }
+      },
+      "proc_io": {
+        "rchar": 11599862,
+        "wchar": 4268,
+        "read_bytes": 11772055552,
+        "write_bytes": 16384,
+        "syscr": 3200,
+        "syscw": 131,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7418478592,
+        "Cached": 7275470848,
+        "AnonPages": 3139379200,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512347136
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11207479296,
+        "vram_used_bytes": 478932992,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10702905344,
+          "vram": 25010176
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10702905344,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 25010176
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 87408640,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10640506880
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 2.6,
+          "avg60": 0.97,
+          "avg300": 0.28,
+          "total": 269636842
+        },
+        "full": {
+          "avg10": 2.6,
+          "avg60": 0.97,
+          "avg300": 0.28,
+          "total": 268393337
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4504748032,
+        "swap_current_bytes": 73871360,
+        "events": {
+          "high": 14608,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.524504,
+        "minflt_delta": 3354,
+        "majflt_delta": 606,
+        "read_bytes_delta": 205463552,
+        "majflt_per_s": 1155.3771450726215,
+        "read_mib_per_s": 373.5820721891298
+      }
+    },
+    {
+      "t": 1.572564,
+      "proc_stat": {
+        "minflt": 387111,
+        "majflt": 14922
+      },
+      "smaps": {
+        "anon_bytes": 994025472,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 67883008,
+        "accel_bytes": 0,
+        "dri_bytes": 10707881984,
+        "locked_bytes": 0,
+        "rss_bytes": 667881472,
+        "pss_bytes": 649118720,
+        "size_bytes": 27567710208,
+        "entries": 420,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 573517824
+        }
+      },
+      "proc_io": {
+        "rchar": 11599862,
+        "wchar": 4268,
+        "read_bytes": 11980660736,
+        "write_bytes": 16384,
+        "syscr": 3200,
+        "syscw": 131,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7414190080,
+        "Cached": 7276183552,
+        "AnonPages": 3139174400,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512347136
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11207479296,
+        "vram_used_bytes": 478932992,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10702905344,
+          "vram": 25010176
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10702905344,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 25010176
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 87408640,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10640506880
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 2.12,
+          "avg60": 0.93,
+          "avg300": 0.28,
+          "total": 269644326
+        },
+        "full": {
+          "avg10": 2.12,
+          "avg60": 0.93,
+          "avg300": 0.28,
+          "total": 268400316
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4504903680,
+        "swap_current_bytes": 73871360,
+        "events": {
+          "high": 15030,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.52478,
+        "minflt_delta": 3656,
+        "majflt_delta": 523,
+        "read_bytes_delta": 208605184,
+        "majflt_per_s": 996.6072022414688,
+        "read_mib_per_s": 379.0945282845047
+      }
+    },
+    {
+      "t": 2.098351,
+      "proc_stat": {
+        "minflt": 390599,
+        "majflt": 15539
+      },
+      "smaps": {
+        "anon_bytes": 994025472,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 67883008,
+        "accel_bytes": 0,
+        "dri_bytes": 10707881984,
+        "locked_bytes": 0,
+        "rss_bytes": 752648192,
+        "pss_bytes": 733885440,
+        "size_bytes": 27567710208,
+        "entries": 420,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 658284544
+        }
+      },
+      "proc_io": {
+        "rchar": 11599862,
+        "wchar": 4268,
+        "read_bytes": 12190711808,
+        "write_bytes": 16384,
+        "syscr": 3200,
+        "syscw": 131,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7406624768,
+        "Cached": 7276695552,
+        "AnonPages": 3138846720,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512351232
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11207479296,
+        "vram_used_bytes": 478932992,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10702905344,
+          "vram": 25010176
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10702905344,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 25010176
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 87408640,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10640506880
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 2.12,
+          "avg60": 0.93,
+          "avg300": 0.28,
+          "total": 269652309
+        },
+        "full": {
+          "avg10": 2.12,
+          "avg60": 0.93,
+          "avg300": 0.28,
+          "total": 268408288
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4506353664,
+        "swap_current_bytes": 73871360,
+        "events": {
+          "high": 15446,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.525787,
+        "minflt_delta": 3488,
+        "majflt_delta": 617,
+        "read_bytes_delta": 210051072,
+        "majflt_per_s": 1173.4779788479339,
+        "read_mib_per_s": 380.99104608539136
+      }
+    },
+    {
+      "t": 2.625611,
+      "proc_stat": {
+        "minflt": 394289,
+        "majflt": 16158
+      },
+      "smaps": {
+        "anon_bytes": 1060052992,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 67883008,
+        "accel_bytes": 0,
+        "dri_bytes": 10708168704,
+        "locked_bytes": 0,
+        "rss_bytes": 833150976,
+        "pss_bytes": 814388224,
+        "size_bytes": 27634024448,
+        "entries": 424,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 738856960
+        }
+      },
+      "proc_io": {
+        "rchar": 11607918,
+        "wchar": 4268,
+        "read_bytes": 12390035456,
+        "write_bytes": 16384,
+        "syscr": 3206,
+        "syscw": 131,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7398678528,
+        "Cached": 7278825472,
+        "AnonPages": 3139731456,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512351232
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11207479296,
+        "vram_used_bytes": 479219712,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10702905344,
+          "vram": 25296896
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10702905344,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 25296896
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 87408640,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10640793600
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 2.12,
+          "avg60": 0.93,
+          "avg300": 0.28,
+          "total": 269658043
+        },
+        "full": {
+          "avg10": 2.12,
+          "avg60": 0.93,
+          "avg300": 0.28,
+          "total": 268414016
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4504641536,
+        "swap_current_bytes": 73871360,
+        "events": {
+          "high": 15872,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.52726,
+        "minflt_delta": 3690,
+        "majflt_delta": 619,
+        "read_bytes_delta": 199323648,
+        "majflt_per_s": 1173.9949638036073,
+        "read_mib_per_s": 360.52426370390083
+      }
+    },
+    {
+      "t": 3.156576,
+      "proc_stat": {
+        "minflt": 413962,
+        "majflt": 16530
+      },
+      "smaps": {
+        "anon_bytes": 1060052992,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 68694016,
+        "accel_bytes": 0,
+        "dri_bytes": 10774458368,
+        "locked_bytes": 0,
+        "rss_bytes": 969003008,
+        "pss_bytes": 950240256,
+        "size_bytes": 27701125120,
+        "entries": 425,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 807673856
+        }
+      },
+      "proc_io": {
+        "rchar": 11649725,
+        "wchar": 4268,
+        "read_bytes": 12517142528,
+        "write_bytes": 16384,
+        "syscr": 3218,
+        "syscw": 131,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7288532992,
+        "Cached": 7200456704,
+        "AnonPages": 3206598656,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512351232
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11273637888,
+        "vram_used_bytes": 479358976,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10769063936,
+          "vram": 25436160
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10769063936,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 25436160
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 153567232,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10640932864
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 2.12,
+          "avg60": 0.93,
+          "avg300": 0.28,
+          "total": 269662785
+        },
+        "full": {
+          "avg10": 2.12,
+          "avg60": 0.93,
+          "avg300": 0.28,
+          "total": 268418749
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4506087424,
+        "swap_current_bytes": 73871360,
+        "events": {
+          "high": 16396,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.530965,
+        "minflt_delta": 19673,
+        "majflt_delta": 372,
+        "read_bytes_delta": 127107072,
+        "majflt_per_s": 700.6108756135549,
+        "read_mib_per_s": 228.29885639322742
+      }
+    },
+    {
+      "t": 3.687761,
+      "proc_stat": {
+        "minflt": 417704,
+        "majflt": 16970
+      },
+      "smaps": {
+        "anon_bytes": 1063034880,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 68980736,
+        "accel_bytes": 0,
+        "dri_bytes": 10775506944,
+        "locked_bytes": 0,
+        "rss_bytes": 1064542208,
+        "pss_bytes": 1045779456,
+        "size_bytes": 27705442304,
+        "entries": 427,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 899870720
+        }
+      },
+      "proc_io": {
+        "rchar": 11668902,
+        "wchar": 4268,
+        "read_bytes": 12639289344,
+        "write_bytes": 16384,
+        "syscr": 3228,
+        "syscw": 131,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7269195776,
+        "Cached": 7196745728,
+        "AnonPages": 3209859072,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512363520
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11273637888,
+        "vram_used_bytes": 480407552,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10769063936,
+          "vram": 26484736
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10769063936,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 26484736
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 153567232,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10641981440
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 1.92,
+          "avg60": 0.94,
+          "avg300": 0.28,
+          "total": 269667069
+        },
+        "full": {
+          "avg10": 1.92,
+          "avg60": 0.94,
+          "avg300": 0.28,
+          "total": 268423018
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4506882048,
+        "swap_current_bytes": 73859072,
+        "events": {
+          "high": 16675,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.531185,
+        "minflt_delta": 3742,
+        "majflt_delta": 440,
+        "read_bytes_delta": 122146816,
+        "majflt_per_s": 828.3371176200528,
+        "read_mib_per_s": 219.29901619804326
+      }
+    },
+    {
+      "t": 4.226457,
+      "proc_stat": {
+        "minflt": 420652,
+        "majflt": 17290
+      },
+      "smaps": {
+        "anon_bytes": 1063034880,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 68980736,
+        "accel_bytes": 0,
+        "dri_bytes": 10775506944,
+        "locked_bytes": 0,
+        "rss_bytes": 1154650112,
+        "pss_bytes": 1135887360,
+        "size_bytes": 27705442304,
+        "entries": 427,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 989970432
+        }
+      },
+      "proc_io": {
+        "rchar": 11668902,
+        "wchar": 4268,
+        "read_bytes": 12732477440,
+        "write_bytes": 16384,
+        "syscr": 3228,
+        "syscw": 131,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7265714176,
+        "Cached": 7194947584,
+        "AnonPages": 3210190848,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512371712
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11273637888,
+        "vram_used_bytes": 480407552,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10769063936,
+          "vram": 26484736
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10769063936,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 26484736
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 153567232,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10641981440
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 1.92,
+          "avg60": 0.94,
+          "avg300": 0.28,
+          "total": 269669539
+        },
+        "full": {
+          "avg10": 1.92,
+          "avg60": 0.94,
+          "avg300": 0.28,
+          "total": 268425454
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4504793088,
+        "swap_current_bytes": 73850880,
+        "events": {
+          "high": 16900,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.538696,
+        "minflt_delta": 2948,
+        "majflt_delta": 320,
+        "read_bytes_delta": 93188096,
+        "majflt_per_s": 594.0269961724671,
+        "read_mib_per_s": 164.9744652089819
+      }
+    },
+    {
+      "t": 4.762249,
+      "proc_stat": {
+        "minflt": 423239,
+        "majflt": 17685
+      },
+      "smaps": {
+        "anon_bytes": 1063034880,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 68980736,
+        "accel_bytes": 0,
+        "dri_bytes": 10775506944,
+        "locked_bytes": 0,
+        "rss_bytes": 1238851584,
+        "pss_bytes": 1220088832,
+        "size_bytes": 27705442304,
+        "entries": 427,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 1074163712
+        }
+      },
+      "proc_io": {
+        "rchar": 11668902,
+        "wchar": 4268,
+        "read_bytes": 12824342528,
+        "write_bytes": 16384,
+        "syscr": 3228,
+        "syscw": 131,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7263440896,
+        "Cached": 7197138944,
+        "AnonPages": 3212271616,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512379904
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11273637888,
+        "vram_used_bytes": 480407552,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10769063936,
+          "vram": 26484736
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10769063936,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 26484736
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 153567232,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10641981440
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 1.92,
+          "avg60": 0.94,
+          "avg300": 0.28,
+          "total": 269671334
+        },
+        "full": {
+          "avg10": 1.92,
+          "avg60": 0.94,
+          "avg300": 0.28,
+          "total": 268427138
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4507787264,
+        "swap_current_bytes": 73842688,
+        "events": {
+          "high": 17145,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.535792,
+        "minflt_delta": 2587,
+        "majflt_delta": 395,
+        "read_bytes_delta": 91865088,
+        "majflt_per_s": 737.2270220140292,
+        "read_mib_per_s": 163.51392058673505
+      }
+    },
+    {
+      "t": 5.302946,
+      "proc_stat": {
+        "minflt": 425188,
+        "majflt": 17979
+      },
+      "smaps": {
+        "anon_bytes": 1063034880,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 68980736,
+        "accel_bytes": 0,
+        "dri_bytes": 10775506944,
+        "locked_bytes": 0,
+        "rss_bytes": 1297539072,
+        "pss_bytes": 1278776320,
+        "size_bytes": 27705442304,
+        "entries": 427,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 1132834816
+        }
+      },
+      "proc_io": {
+        "rchar": 11668902,
+        "wchar": 4268,
+        "read_bytes": 12896096256,
+        "write_bytes": 16384,
+        "syscr": 3228,
+        "syscw": 131,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7257960448,
+        "Cached": 7195119616,
+        "AnonPages": 3211689984,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512396288
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11273637888,
+        "vram_used_bytes": 480407552,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10769063936,
+          "vram": 26484736
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10769063936,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 26484736
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 153567232,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10641981440
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 1.57,
+          "avg60": 0.91,
+          "avg300": 0.28,
+          "total": 269673090
+        },
+        "full": {
+          "avg10": 1.57,
+          "avg60": 0.91,
+          "avg300": 0.28,
+          "total": 268428879
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4506267648,
+        "swap_current_bytes": 73826304,
+        "events": {
+          "high": 17328,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.540697,
+        "minflt_delta": 1949,
+        "majflt_delta": 294,
+        "read_bytes_delta": 71753728,
+        "majflt_per_s": 543.7430219753285,
+        "read_mib_per_s": 126.5583846057053
+      }
+    },
+    {
+      "t": 5.844948,
+      "proc_stat": {
+        "minflt": 428075,
+        "majflt": 18213
+      },
+      "smaps": {
+        "anon_bytes": 1063034880,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 68980736,
+        "accel_bytes": 0,
+        "dri_bytes": 10775506944,
+        "locked_bytes": 0,
+        "rss_bytes": 1383915520,
+        "pss_bytes": 1365152768,
+        "size_bytes": 27705442304,
+        "entries": 427,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 1219194880
+        }
+      },
+      "proc_io": {
+        "rchar": 11668902,
+        "wchar": 4268,
+        "read_bytes": 12965224448,
+        "write_bytes": 16384,
+        "syscr": 3228,
+        "syscw": 131,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7248064512,
+        "Cached": 7199277056,
+        "AnonPages": 3213680640,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512412672
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11273637888,
+        "vram_used_bytes": 480407552,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10769063936,
+          "vram": 26484736
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10769063936,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 26484736
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 153567232,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10641981440
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 1.57,
+          "avg60": 0.91,
+          "avg300": 0.28,
+          "total": 269674191
+        },
+        "full": {
+          "avg10": 1.57,
+          "avg60": 0.91,
+          "avg300": 0.28,
+          "total": 268429978
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4507058176,
+        "swap_current_bytes": 73809920,
+        "events": {
+          "high": 17490,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.542002,
+        "minflt_delta": 2887,
+        "majflt_delta": 234,
+        "read_bytes_delta": 69128192,
+        "majflt_per_s": 431.7325051700726,
+        "read_mib_per_s": 121.63377219810556
+      }
+    },
+    {
+      "t": 6.385018,
+      "proc_stat": {
+        "minflt": 430540,
+        "majflt": 18397
+      },
+      "smaps": {
+        "anon_bytes": 1063034880,
+        "file_gguf_bytes": 15459913728,
+        "file_other_bytes": 338006016,
+        "heap_bytes": 68980736,
+        "accel_bytes": 0,
+        "dri_bytes": 10775506944,
+        "locked_bytes": 0,
+        "rss_bytes": 1459593216,
+        "pss_bytes": 1440995328,
+        "size_bytes": 27705442304,
+        "entries": 427,
+        "by_gguf_path": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 15459913728
+        },
+        "by_gguf_path_rss": {
+          "/run/media/eternal_whisker/ADATA SC610/models/Qwen4-35B-A3B-IQ2_M.gguf": 1294598144
+        }
+      },
+      "proc_io": {
+        "rchar": 11668902,
+        "wchar": 4975,
+        "read_bytes": 13006082048,
+        "write_bytes": 16384,
+        "syscr": 3228,
+        "syscw": 151,
+        "cancelled_write_bytes": 0
+      },
+      "meminfo": {
+        "MemAvailable": 7233048576,
+        "Cached": 7199019008,
+        "AnonPages": 3227709440,
+        "Unevictable": 87146496,
+        "Mlocked": 3387392,
+        "SwapFree": 18512457728
+      },
+      "sysfs": {
+        "gtt_used_bytes": 11273637888,
+        "vram_used_bytes": 480407552,
+        "cards": 1
+      },
+      "fdinfo_drm": {
+        "memory": {
+          "cpu": 0,
+          "gtt": 10769063936,
+          "vram": 26484736
+        },
+        "resident": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 10769063936,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 26484736
+        },
+        "total": {
+          "cpu": 0,
+          "doorbell": 0,
+          "gds": 0,
+          "gtt": 153567232,
+          "gws": 0,
+          "mmioremap": 0,
+          "oa": 0,
+          "vram": 10641981440
+        }
+      },
+      "psi_memory": {
+        "some": {
+          "avg10": 1.57,
+          "avg60": 0.91,
+          "avg300": 0.28,
+          "total": 269675120
+        },
+        "full": {
+          "avg10": 1.57,
+          "avg60": 0.91,
+          "avg300": 0.28,
+          "total": 268430907
+        }
+      },
+      "cgroup": {
+        "current_bytes": 4506279936,
+        "swap_current_bytes": 73764864,
+        "events": {
+          "high": 17602,
+          "low": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_group_kill": 0,
+          "oom_kill": 0,
+          "sock_throttled": 8
+        }
+      },
+      "deltas": {
+        "dt_s": 0.54007,
+        "minflt_delta": 2465,
+        "majflt_delta": 184,
+        "read_bytes_delta": 40857600,
+        "majflt_per_s": 340.69661042661653,
+        "read_mib_per_s": 72.14777277949855
+      }
+    }
+  ]
+}

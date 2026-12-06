@@ -1,0 +1,35 @@
+MoE preflight: Inkling-2-Mini-Unbound-v3.1 (inkling2_loop) ctx=4096 kv=q8_0
+  weights 16.55 GiB (experts 15.19 GiB in 24 layers) | KV 195.5 MiB (48 cache slots: 8 full, 40 sliding-window @ 1536 tok)
+  build: Vulkan NVFP4+scale no (stock) | ngl=99 parallel=1 load=mmap ggml-xdna=yes
+  margins: GTT +1.00 GiB, RAM +0.50 GiB | free: GTT 10.90 GiB, MemAvailable 16.85 GiB
+  Vulkan0/Vk_Host/XDNA_Host/CPU = model buffers; GTT need and RAM need add KV and margins and share physical memory.
+    N     Vulkan0     Vk_Host   XDNA_Host         CPU    GTT need    RAM need  fit
+    0   16.31 GiB    0.00 GiB    0.00 GiB    0.24 GiB   17.50 GiB    0.50 GiB  no (GTT, GTT+RAM short)
+    1   15.62 GiB    0.00 GiB    0.00 GiB    0.93 GiB   16.81 GiB    0.50 GiB  no (GTT, GTT+RAM short)
+    2   14.92 GiB    0.00 GiB    0.00 GiB    1.63 GiB   16.11 GiB    0.50 GiB  no (GTT short)
+    3   14.23 GiB    0.00 GiB    0.00 GiB    2.32 GiB   15.42 GiB    0.50 GiB  no (GTT short)
+    4   13.54 GiB    0.00 GiB    0.00 GiB    3.01 GiB   14.73 GiB    0.50 GiB  no (GTT short)
+    5   12.85 GiB    0.00 GiB    0.00 GiB    3.70 GiB   14.04 GiB    0.50 GiB  no (GTT short)
+    6   12.15 GiB    0.00 GiB    0.00 GiB    4.40 GiB   13.35 GiB    0.50 GiB  no (GTT short)
+    7   11.58 GiB    0.00 GiB    0.00 GiB    4.97 GiB   12.77 GiB    0.50 GiB  no (GTT short)
+    8   11.01 GiB    0.00 GiB    0.00 GiB    5.54 GiB   12.20 GiB    0.50 GiB  no (GTT short)
+    9   10.32 GiB    0.00 GiB    0.00 GiB    6.23 GiB   11.51 GiB    0.50 GiB  no (GTT short)
+   10    9.74 GiB    0.00 GiB    0.00 GiB    6.81 GiB   10.93 GiB    0.50 GiB  no (GTT short)
+   11    9.17 GiB    0.00 GiB    0.00 GiB    7.38 GiB   10.36 GiB    0.50 GiB  yes
+   12    8.48 GiB    0.00 GiB    0.00 GiB    8.07 GiB    9.67 GiB    0.50 GiB  yes
+   13    7.90 GiB    0.00 GiB    0.00 GiB    8.65 GiB    9.09 GiB    0.50 GiB  yes
+   14    7.33 GiB    0.00 GiB    0.00 GiB    9.22 GiB    8.52 GiB    0.50 GiB  yes
+   15    6.64 GiB    0.00 GiB    0.00 GiB    9.91 GiB    7.83 GiB    0.50 GiB  yes
+   16    6.06 GiB    0.00 GiB    0.00 GiB   10.49 GiB    7.25 GiB    0.50 GiB  yes
+   17    5.49 GiB    0.00 GiB    0.00 GiB   11.06 GiB    6.68 GiB    0.50 GiB  yes
+   18    4.80 GiB    0.00 GiB    0.00 GiB   11.75 GiB    5.99 GiB    0.50 GiB  yes
+   19    4.22 GiB    0.00 GiB    0.00 GiB   12.33 GiB    5.42 GiB    0.50 GiB  yes
+   20    3.65 GiB    0.00 GiB    0.00 GiB   12.90 GiB    4.84 GiB    0.50 GiB  yes
+   21    2.96 GiB    0.00 GiB    0.00 GiB   13.59 GiB    4.15 GiB    0.50 GiB  yes
+   22    2.39 GiB    0.00 GiB    0.00 GiB   14.16 GiB    3.58 GiB    0.50 GiB  yes
+   23    1.81 GiB    0.00 GiB    0.00 GiB   14.74 GiB    3.00 GiB    0.50 GiB  yes
+   24    1.12 GiB    0.00 GiB    0.00 GiB   15.43 GiB    2.31 GiB    0.50 GiB  yes
+  Selected: --n-cpu-moe 11 (smallest N that fits)
+  WARNING: mmap: 7.38 GiB of weights are page cache but only 6.00 GiB is left for them; expect slow disk re-reads.
+  probe: /home/eternal_whisker/llama.cpp-inkling lacks mul_mat_scale.comp (stock Vulkan build)
+error: Launch guard refused (inkling): scope_phys 5.495 GiB (5900208512 bytes) is below the required floor 8.882 GiB (9536492544 bytes): shortfall 3.387 GiB (3636284032 bytes). Free MemAvailable or move bytes out of GTT/CPU residency before launching.

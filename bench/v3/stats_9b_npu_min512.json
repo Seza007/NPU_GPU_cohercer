@@ -1,0 +1,33 @@
+{
+  "schema": "ggml-xdna-stats-v1",
+  "profile": "qwen35-9b",
+  "fast_math": true,
+  "accel_mode": true,
+  "npu_t1_dispatches": 376,
+  "npu_t1_slices": 376,
+  "npu_t1_flops": 13331578486784,
+  "npu_t1_us": 14534484,
+  "npu_t1_kernel_us": 12617506,
+  "cpu_fallbacks_no_bundle": 0,
+  "cpu_fallbacks_other": 152,
+  "hw_faults": 0,
+  "staging_bytes_now": 0,
+  "staging_bytes_peak": 46142864,
+  "t1_ctx_evictions": 0,
+  "t1_evict_all_calls": 0,
+  "t1_xclbin_registrations": 6,
+  "t1_scan_calls": 8,
+  "t2_seq_hits": 0,
+  "t2_seq_misses": 0,
+  "t2_stream_hits": 0,
+  "t2_stream_misses": 0,
+  "t2_inst_sync_skips": 0,
+  "per_shape": {
+    "q4k_n1024_k4096": {"dispatches": 16, "slices": 16, "flops": 68719476736, "us": 117581},
+    "q4k_n12288_k4096": {"dispatches": 136, "slices": 136, "flops": 7009386627072, "us": 2875005},
+    "q4k_n4096_k12288": {"dispatches": 36, "slices": 36, "flops": 1855425871872, "us": 874983},
+    "q4k_n4096_k4096": {"dispatches": 120, "slices": 120, "flops": 2061584302080, "us": 1124918},
+    "q4k_n8192_k4096": {"dispatches": 16, "slices": 16, "flops": 549755813888, "us": 298261},
+    "q5k_n8192_k4096": {"dispatches": 52, "slices": 52, "flops": 1786706395136, "us": 9243733}
+  }
+}
