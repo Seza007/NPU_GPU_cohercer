@@ -49,7 +49,7 @@ REPO = HARNESS.parents[2]
 XDNA = REPO / "ggml-xdna"
 HOME = Path.home()
 
-MODEL_DEFAULT = str(HOME / "models" / "Inkling-2-Mini-UD-Q4_K_M.gguf")
+MODEL_DEFAULT = str(HOME / "models" / "Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf")
 MODEL_LOCK = hc.MODEL_LOCK
 NPU_LOCK = hc.NPU_LOCK
 

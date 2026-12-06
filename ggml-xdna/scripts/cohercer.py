@@ -62,7 +62,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "moe": False,
     },
     "inkling": {
-        "name": "inkling", "preferred_filename": "Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "name": "inkling", "preferred_filename": "Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf",
         "globs": ("*Inkling*2*Mini*.gguf", "*inkling2*.gguf"), "profile": "auto",
         "ngl": 99, "ctx": 32768, "kv_type": "q8_0", "alias": "inkling-2-mini",
         "moe": True,

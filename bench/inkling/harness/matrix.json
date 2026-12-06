@@ -2,7 +2,7 @@
   "schema": "ggml-xdna/inkling-c2-matrix/v2",
   "source": "ggml-xdna/docs/review/C2-redteam-rebuttal.md#4-definitive-test-matrix",
   "plan": "ggml-xdna/docs/inkling2_npu_plan_v2.md",
-  "model": "/home/eternal_whisker/models/Inkling-2-Mini-UD-Q4_K_M.gguf",
+  "model": "/home/eternal_whisker/models/Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf",
   "model_guard": {
     "flock": "/tmp/inkling-model.lock",
     "min_mem_available_gib": 17,

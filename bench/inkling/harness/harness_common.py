@@ -26,7 +26,7 @@ GUARD = HARNESS / "harness_guarded_run.sh"
 MODEL_PATH = Path(
     os.environ.get(
         "INKLING_MODEL",
-        "/home/eternal_whisker/models/Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "/home/eternal_whisker/models/Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf",
     )
 )
 MODEL_MIN_GIB = 17
