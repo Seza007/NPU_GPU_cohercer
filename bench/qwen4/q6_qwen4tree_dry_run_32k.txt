@@ -1,0 +1,52 @@
+MoE preflight: Qwen4 35B A3B (qwen4exp) ctx=32768 kv=q8_0
+  weights 23.76 GiB (experts 10.21 GiB in 40 layers) | KV 488.1 MiB (40 cache slots: 10 full)
+  build: Vulkan NVFP4+scale yes | ngl=99 parallel=1 load=mmap ggml-xdna=no
+  margins: GTT +0.50 GiB, RAM +0.50 GiB | free: GTT 11.09 GiB, MemAvailable 16.59 GiB
+  Vulkan0/Vk_Host/XDNA_Host/CPU = model buffers; GTT need and RAM need add KV and margins and share physical memory.
+    N     Vulkan0     Vk_Host   XDNA_Host         CPU    GTT need    RAM need  fit
+    0   12.07 GiB    0.00 GiB    0.00 GiB    0.50 GiB   13.05 GiB    0.50 GiB  no (GTT short)
+    1   11.78 GiB    0.00 GiB    0.00 GiB    0.80 GiB   12.76 GiB    0.50 GiB  no (GTT short)
+    2   11.48 GiB    0.00 GiB    0.00 GiB    1.09 GiB   12.46 GiB    0.50 GiB  no (GTT short)
+    3   11.19 GiB    0.00 GiB    0.00 GiB    1.39 GiB   12.17 GiB    0.50 GiB  no (GTT short)
+    4   10.89 GiB    0.00 GiB    0.00 GiB    1.68 GiB   11.87 GiB    0.50 GiB  no (GTT short)
+    5   10.63 GiB    0.00 GiB    0.00 GiB    1.95 GiB   11.60 GiB    0.50 GiB  no (GTT short)
+    6   10.36 GiB    0.00 GiB    0.00 GiB    2.22 GiB   11.34 GiB    0.50 GiB  no (GTT short)
+    7   10.09 GiB    0.00 GiB    0.00 GiB    2.49 GiB   11.07 GiB    0.50 GiB  yes
+    8    9.80 GiB    0.00 GiB    0.00 GiB    2.78 GiB   10.77 GiB    0.50 GiB  yes
+    9    9.53 GiB    0.00 GiB    0.00 GiB    3.05 GiB   10.51 GiB    0.50 GiB  yes
+   10    9.26 GiB    0.00 GiB    0.00 GiB    3.32 GiB   10.24 GiB    0.50 GiB  yes
+   11    9.02 GiB    0.00 GiB    0.00 GiB    3.56 GiB   10.00 GiB    0.50 GiB  yes
+   12    8.78 GiB    0.00 GiB    0.00 GiB    3.80 GiB    9.76 GiB    0.50 GiB  yes
+   13    8.54 GiB    0.00 GiB    0.00 GiB    4.04 GiB    9.52 GiB    0.50 GiB  yes
+   14    8.30 GiB    0.00 GiB    0.00 GiB    4.28 GiB    9.28 GiB    0.50 GiB  yes
+   15    8.06 GiB    0.00 GiB    0.00 GiB    4.52 GiB    9.04 GiB    0.50 GiB  yes
+   16    7.82 GiB    0.00 GiB    0.00 GiB    4.76 GiB    8.80 GiB    0.50 GiB  yes
+   17    7.58 GiB    0.00 GiB    0.00 GiB    5.00 GiB    8.56 GiB    0.50 GiB  yes
+   18    7.34 GiB    0.00 GiB    0.00 GiB    5.24 GiB    8.32 GiB    0.50 GiB  yes
+   19    7.10 GiB    0.00 GiB    0.00 GiB    5.48 GiB    8.08 GiB    0.50 GiB  yes
+   20    6.86 GiB    0.00 GiB    0.00 GiB    5.72 GiB    7.84 GiB    0.50 GiB  yes
+   21    6.62 GiB    0.00 GiB    0.00 GiB    5.96 GiB    7.60 GiB    0.50 GiB  yes
+   22    6.38 GiB    0.00 GiB    0.00 GiB    6.20 GiB    7.36 GiB    0.50 GiB  yes
+   23    6.14 GiB    0.00 GiB    0.00 GiB    6.44 GiB    7.12 GiB    0.50 GiB  yes
+   24    5.90 GiB    0.00 GiB    0.00 GiB    6.68 GiB    6.88 GiB    0.50 GiB  yes
+   25    5.66 GiB    0.00 GiB    0.00 GiB    6.92 GiB    6.64 GiB    0.50 GiB  yes
+   26    5.42 GiB    0.00 GiB    0.00 GiB    7.16 GiB    6.40 GiB    0.50 GiB  yes
+   27    5.18 GiB    0.00 GiB    0.00 GiB    7.40 GiB    6.15 GiB    0.50 GiB  yes
+   28    4.94 GiB    0.00 GiB    0.00 GiB    7.64 GiB    5.91 GiB    0.50 GiB  yes
+   29    4.70 GiB    0.00 GiB    0.00 GiB    7.88 GiB    5.67 GiB    0.50 GiB  yes
+   30    4.46 GiB    0.00 GiB    0.00 GiB    8.12 GiB    5.43 GiB    0.50 GiB  yes
+   31    4.22 GiB    0.00 GiB    0.00 GiB    8.36 GiB    5.19 GiB    0.50 GiB  yes
+   32    3.95 GiB    0.00 GiB    0.00 GiB    8.63 GiB    4.93 GiB    0.50 GiB  yes
+   33    3.71 GiB    0.00 GiB    0.00 GiB    8.87 GiB    4.69 GiB    0.50 GiB  yes
+   34    3.47 GiB    0.00 GiB    0.00 GiB    9.11 GiB    4.45 GiB    0.50 GiB  yes
+   35    3.23 GiB    0.00 GiB    0.00 GiB    9.35 GiB    4.21 GiB    0.50 GiB  yes
+   36    2.96 GiB    0.00 GiB    0.00 GiB    9.62 GiB    3.94 GiB    0.50 GiB  yes
+   37    2.72 GiB    0.00 GiB    0.00 GiB    9.86 GiB    3.70 GiB    0.50 GiB  yes
+   38    2.48 GiB    0.00 GiB    0.00 GiB   10.10 GiB    3.46 GiB    0.50 GiB  yes
+   39    2.24 GiB    0.00 GiB    0.00 GiB   10.34 GiB    3.22 GiB    0.50 GiB  yes
+   40    1.87 GiB    0.00 GiB    0.00 GiB   10.71 GiB    2.84 GiB    0.50 GiB  yes
+  Selected: --n-cpu-moe 7 (smallest N that fits)
+  probe: /home/eternal_whisker/llama.cpp-qwen4 has mul_mat_scale.comp (source check, build not inspected)
+cohercer serve --dry-run (no process started, state_dir untouched):
+  ggml-xdna=disabled (no GGML_BACKEND_PATH/GGML_XDNA_* env; llama-server runs stock)
+  CMD: systemd-run --user --scope --quiet -p MemoryHigh=3791171072 -p MemoryMax=4864912896 -p MemorySwapMax=2147483648 -p OOMPolicy=kill -- sh -c echo 1000 > /proc/self/oom_score_adj && exec "$@" sh /home/eternal_whisker/llama.cpp-qwen4/build/bin/llama-server -m /home/eternal_whisker/models/Qwen4-35B-A3B-IQ2_M.gguf -dev Vulkan0 -ngl 99 -c 32768 -fa on -ctk q8_0 -ctv q8_0 -ub 512 -b 2048 -np 1 --host 127.0.0.1 --port 8080 --jinja --webui -t 8 -C 0xff --cpu-strict 1 --alias qwen4-35b-a3b --n-cpu-moe 7 -lm mmap -lzm on -nr -fit off --reasoning-format deepseek

@@ -1,0 +1,37 @@
+{
+  "choices": [
+    {
+      "finish_reason": "length",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "The user wants an explanation of virtual memory page tables in 4 bullet points. Let me give a clear, accurate, concise explanation.\n\nKey concepts:\n1. Virtual address translation: virtual address split into virtual page number + offset; page table maps virtual page frames to physical page frames; TLB caches translations.\n2. Page table structure: array indexed by virtual page number, each entry holds physical frame number + valid/dirty/permission bits; base register (page table base register, PTBR) in PCB/CR3.\n3. Lookup process: MMU uses PTBR + page number to index table, combine"
+      }
+    }
+  ],
+  "created": 1796570423,
+  "model": "/home/eternal_whisker/models/Qwen4-35B-A3B-IQ2_M.gguf",
+  "system_fingerprint": "b2580-abc7f6f2",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 128,
+    "prompt_tokens": 36,
+    "total_tokens": 164,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "id": "chatcmpl-COFSj1M1MhfgiqwbQU7ZNQPMDz2D4oBc",
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 36,
+    "prompt_ms": 6176.158,
+    "prompt_per_token_ms": 171.55994444444445,
+    "prompt_per_second": 5.8288664247255335,
+    "predicted_n": 128,
+    "predicted_ms": 8669.435,
+    "predicted_per_token_ms": 68.26326771653542,
+    "predicted_per_second": 14.649166871889577
+  }
+}

@@ -1,0 +1,49 @@
+MoE preflight: Qwen4 35B A3B (qwen4exp) ctx=4096 kv=q8_0
+  weights 23.76 GiB (experts 10.21 GiB in 40 layers) | KV 116.2 MiB (40 cache slots: 10 full)
+  build: Vulkan NVFP4+scale yes | ngl=99 parallel=1 load=mmap ggml-xdna=no
+  margins: GTT +0.50 GiB, RAM +0.50 GiB | free: GTT 11.09 GiB, MemAvailable 17.75 GiB
+  Vulkan0/Vk_Host/XDNA_Host/CPU = model buffers; GTT need and RAM need add KV and margins and share physical memory.
+    N     Vulkan0     Vk_Host   XDNA_Host         CPU    GTT need    RAM need  fit
+    0   12.07 GiB    0.00 GiB    0.00 GiB    0.50 GiB   12.69 GiB    0.50 GiB  no (GTT short)
+    1   11.78 GiB    0.00 GiB    0.00 GiB    0.80 GiB   12.39 GiB    0.50 GiB  no (GTT short)
+    2   11.48 GiB    0.00 GiB    0.00 GiB    1.09 GiB   12.10 GiB    0.50 GiB  no (GTT short)
+    3   11.19 GiB    0.00 GiB    0.00 GiB    1.39 GiB   11.80 GiB    0.50 GiB  no (GTT short)
+    4   10.89 GiB    0.00 GiB    0.00 GiB    1.68 GiB   11.51 GiB    0.50 GiB  no (GTT short)
+    5   10.63 GiB    0.00 GiB    0.00 GiB    1.95 GiB   11.24 GiB    0.50 GiB  no (GTT short)
+    6   10.36 GiB    0.00 GiB    0.00 GiB    2.22 GiB   10.97 GiB    0.50 GiB  yes
+    7   10.09 GiB    0.00 GiB    0.00 GiB    2.49 GiB   10.71 GiB    0.50 GiB  yes
+    8    9.80 GiB    0.00 GiB    0.00 GiB    2.78 GiB   10.41 GiB    0.50 GiB  yes
+    9    9.53 GiB    0.00 GiB    0.00 GiB    3.05 GiB   10.14 GiB    0.50 GiB  yes
+   10    9.26 GiB    0.00 GiB    0.00 GiB    3.32 GiB    9.88 GiB    0.50 GiB  yes
+   11    9.02 GiB    0.00 GiB    0.00 GiB    3.56 GiB    9.64 GiB    0.50 GiB  yes
+   12    8.78 GiB    0.00 GiB    0.00 GiB    3.80 GiB    9.40 GiB    0.50 GiB  yes
+   13    8.54 GiB    0.00 GiB    0.00 GiB    4.04 GiB    9.15 GiB    0.50 GiB  yes
+   14    8.30 GiB    0.00 GiB    0.00 GiB    4.28 GiB    8.91 GiB    0.50 GiB  yes
+   15    8.06 GiB    0.00 GiB    0.00 GiB    4.52 GiB    8.67 GiB    0.50 GiB  yes
+   16    7.82 GiB    0.00 GiB    0.00 GiB    4.76 GiB    8.43 GiB    0.50 GiB  yes
+   17    7.58 GiB    0.00 GiB    0.00 GiB    5.00 GiB    8.19 GiB    0.50 GiB  yes
+   18    7.34 GiB    0.00 GiB    0.00 GiB    5.24 GiB    7.95 GiB    0.50 GiB  yes
+   19    7.10 GiB    0.00 GiB    0.00 GiB    5.48 GiB    7.71 GiB    0.50 GiB  yes
+   20    6.86 GiB    0.00 GiB    0.00 GiB    5.72 GiB    7.47 GiB    0.50 GiB  yes
+   21    6.62 GiB    0.00 GiB    0.00 GiB    5.96 GiB    7.23 GiB    0.50 GiB  yes
+   22    6.38 GiB    0.00 GiB    0.00 GiB    6.20 GiB    6.99 GiB    0.50 GiB  yes
+   23    6.14 GiB    0.00 GiB    0.00 GiB    6.44 GiB    6.75 GiB    0.50 GiB  yes
+   24    5.90 GiB    0.00 GiB    0.00 GiB    6.68 GiB    6.51 GiB    0.50 GiB  yes
+   25    5.66 GiB    0.00 GiB    0.00 GiB    6.92 GiB    6.27 GiB    0.50 GiB  yes
+   26    5.42 GiB    0.00 GiB    0.00 GiB    7.16 GiB    6.03 GiB    0.50 GiB  yes
+   27    5.18 GiB    0.00 GiB    0.00 GiB    7.40 GiB    5.79 GiB    0.50 GiB  yes
+   28    4.94 GiB    0.00 GiB    0.00 GiB    7.64 GiB    5.55 GiB    0.50 GiB  yes
+   29    4.70 GiB    0.00 GiB    0.00 GiB    7.88 GiB    5.31 GiB    0.50 GiB  yes
+   30    4.46 GiB    0.00 GiB    0.00 GiB    8.12 GiB    5.07 GiB    0.50 GiB  yes
+   31    4.22 GiB    0.00 GiB    0.00 GiB    8.36 GiB    4.83 GiB    0.50 GiB  yes
+   32    3.95 GiB    0.00 GiB    0.00 GiB    8.63 GiB    4.56 GiB    0.50 GiB  yes
+   33    3.71 GiB    0.00 GiB    0.00 GiB    8.87 GiB    4.32 GiB    0.50 GiB  yes
+   34    3.47 GiB    0.00 GiB    0.00 GiB    9.11 GiB    4.08 GiB    0.50 GiB  yes
+   35    3.23 GiB    0.00 GiB    0.00 GiB    9.35 GiB    3.84 GiB    0.50 GiB  yes
+   36    2.96 GiB    0.00 GiB    0.00 GiB    9.62 GiB    3.57 GiB    0.50 GiB  yes
+   37    2.72 GiB    0.00 GiB    0.00 GiB    9.86 GiB    3.33 GiB    0.50 GiB  yes
+   38    2.48 GiB    0.00 GiB    0.00 GiB   10.10 GiB    3.09 GiB    0.50 GiB  yes
+   39    2.24 GiB    0.00 GiB    0.00 GiB   10.34 GiB    2.85 GiB    0.50 GiB  yes
+   40    1.87 GiB    0.00 GiB    0.00 GiB   10.71 GiB    2.48 GiB    0.50 GiB  yes
+  User override: N=8 (fits)
+  probe: /home/eternal_whisker/llama.cpp-qwen4 has mul_mat_scale.comp (source check, build not inspected)

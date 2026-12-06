@@ -1,0 +1,8 @@
+{
+  "status": "running",
+  "pid": 1132818,
+  "webui_url": "http://127.0.0.1:8080",
+  "api_url": "http://127.0.0.1:8080/v1",
+  "log_file": "/home/eternal_whisker/.local/state/cohercer/server.log",
+  "stats_out": "/home/eternal_whisker/.local/state/cohercer/stats.json"
+}

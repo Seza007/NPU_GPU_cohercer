@@ -1,7 +1,7 @@
 MoE preflight: Qwen4 35B A3B (qwen4exp) ctx=4096 kv=q8_0
   weights 23.76 GiB (experts 10.21 GiB in 40 layers) | KV 116.2 MiB (40 cache slots: 10 full)
-  build: Vulkan NVFP4+scale no (stock) | ngl=99 parallel=1 load=mmap ggml-xdna=no
-  margins: GTT +0.50 GiB, RAM +0.50 GiB | free: GTT 11.07 GiB, MemAvailable 17.61 GiB
+  build: Vulkan NVFP4+scale yes | ngl=99 parallel=1 load=mmap ggml-xdna=no
+  margins: GTT +0.50 GiB, RAM +0.50 GiB | free: GTT 11.09 GiB, MemAvailable 17.67 GiB
   Vulkan0/Vk_Host/XDNA_Host/CPU = model buffers; GTT need and RAM need add KV and margins and share physical memory.
     N     Vulkan0     Vk_Host   XDNA_Host         CPU    GTT need    RAM need  fit
     0   12.07 GiB    0.00 GiB    0.00 GiB    0.50 GiB   12.69 GiB    0.50 GiB  no (GTT short)
@@ -45,16 +45,5 @@ MoE preflight: Qwen4 35B A3B (qwen4exp) ctx=4096 kv=q8_0
    38    2.48 GiB    0.00 GiB    0.00 GiB   10.10 GiB    3.09 GiB    0.50 GiB  yes
    39    2.24 GiB    0.00 GiB    0.00 GiB   10.34 GiB    2.85 GiB    0.50 GiB  yes
    40    1.87 GiB    0.00 GiB    0.00 GiB   10.71 GiB    2.48 GiB    0.50 GiB  yes
-  Selected: --n-cpu-moe 6 (smallest N that fits)
-  probe: /home/eternal_whisker/llama.cpp-inkling lacks mul_mat_scale.comp (stock Vulkan build)
-error: llama-server exited prematurely (rc=1). Log tail:
-0.00.031.203 I srv  llama_server: initializing ...
-0.00.031.218 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
-0.00.035.139 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
-0.00.037.378 I srv    load_model: loading model '/home/eternal_whisker/models/Qwen4-35B-A3B-IQ2_M.gguf'
-0.00.130.025 E llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'
-0.00.130.031 E llama_model_load_from_file_impl: failed to load model
-0.00.130.039 E cmn  common_init_: failed to load model '/home/eternal_whisker/models/Qwen4-35B-A3B-IQ2_M.gguf'
-0.00.130.044 E srv    load_model: failed to load model, '/home/eternal_whisker/models/Qwen4-35B-A3B-IQ2_M.gguf'
-0.00.130.067 I srv    operator(): operator(): cleaning up before exit...
-0.00.131.253 E srv  server_run_i: exiting due to model loading error
+  User override: N=8 (fits)
+  probe: /home/eternal_whisker/llama.cpp-qwen4 has mul_mat_scale.comp (source check, build not inspected)

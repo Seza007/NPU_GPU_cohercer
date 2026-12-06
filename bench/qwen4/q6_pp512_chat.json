@@ -1,0 +1,37 @@
+{
+  "choices": [
+    {
+      "finish_reason": "length",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "The user wants a summary of architectural differences between dense transformers and MoE models, covering routing, memory bandwidth, cache locality, and latency tradeoffs. The repeated prompt is likely just an artifact; I should answer once, thoroughly.\n\nLet me write a well-organized technical summary.\n\nKey points:\n\n1."
+      }
+    }
+  ],
+  "created": 1796569966,
+  "model": "qwen4-35b-a3b",
+  "system_fingerprint": "b2580-abc7f6f2",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 64,
+    "prompt_tokens": 563,
+    "total_tokens": 627,
+    "prompt_tokens_details": {
+      "cached_tokens": 13
+    }
+  },
+  "id": "chatcmpl-xf4gXkKsAEr96RWJNzRqkkBzL83OrPB1",
+  "timings": {
+    "cache_n": 13,
+    "prompt_n": 550,
+    "prompt_ms": 3822.004,
+    "prompt_per_token_ms": 6.949098181818182,
+    "prompt_per_second": 143.90356472677684,
+    "predicted_n": 64,
+    "predicted_ms": 3690.459,
+    "predicted_per_token_ms": 58.578714285714284,
+    "predicted_per_second": 17.07104725997498
+  }
+}
