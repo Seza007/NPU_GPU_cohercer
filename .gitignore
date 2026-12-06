@@ -61,3 +61,7 @@ plan_ggml_xdna.md
 **/.fault-*/
 **/dist/
 
+
+# Local workspace rules (not published)
+CLAUDE.md
+AGENTS.md
