@@ -1,8 +1,16 @@
 """Offline unit tests for WP-M3, ``scripts/mem_census.py`` (plan section 5, B7).
 
 Every parser is exercised against committed fixture text under
-``tests/py/fixtures/census/``; nothing here reads a live ``/proc`` except this
-test process' own entry, and no model file is ever opened or spawned.
+``tests/py/fixtures/census/``, and no model file is ever opened or spawned.
+
+Two tests need a *real* measurement (the tool's own footprint) and a real
+self-sample.  Both run ``scripts/mem_census.py`` in a fresh ``python3 -I`` child
+that targets **its own** pid, so neither result can inherit the state of the
+unittest runner (a full-suite runner has already imported the rest of the suite
+and its RSS says nothing about the tool).  The child's peak RSS is taken from
+``os.wait4``, i.e. per-child rusage; ``RUSAGE_CHILDREN`` is deliberately not
+used because it reports the maximum over *every* child the runner ever spawned
+and would attribute other tests' subprocesses to this tool.
 
 Expected byte values are computed by hand from the fixtures:
 
@@ -29,8 +37,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import resource
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -45,10 +53,6 @@ KIB = 1024
 MIB = 1024 ** 2
 GIB = 1024 ** 3
 RSS_LIMIT_MIB = 40
-
-# Peak RSS before this module imports the tool, so a full-suite run that already
-# loaded heavier modules cannot attribute their footprint to mem_census.
-_RSS_BASELINE_BYTES = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * KIB
 
 
 def _load_module(name: str, path: Path):
@@ -69,6 +73,75 @@ def _fixture(name: str) -> str:
 
 def _mem_census():
     return _load_module("mem_census", MEM_CENSUS_SCRIPT)
+
+
+def _run_tool_isolated(*args: str) -> tuple[int, str, str, int]:
+    """Run ``scripts/mem_census.py`` in a fresh ``python3 -I`` interpreter.
+
+    Returns ``(returncode, stdout, stderr, peak_rss_bytes)``.  The peak RSS is
+    this child's own ``ru_maxrss`` from ``os.wait4`` -- not the unittest runner's
+    (whose memory reflects everything the suite imported) and not
+    ``RUSAGE_CHILDREN`` (a global maximum across every child ever reaped, which
+    would attribute other tests' subprocesses to this tool).
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        out_path = Path(tmp) / "stdout.txt"
+        err_path = Path(tmp) / "stderr.txt"
+        with out_path.open("wb") as out, err_path.open("wb") as err:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", str(MEM_CENSUS_SCRIPT), *args],
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+            )
+            try:
+                _, status, usage = os.wait4(proc.pid, 0)
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                raise
+            proc.returncode = os.waitstatus_to_exitcode(status)
+        return (
+            proc.returncode,
+            out_path.read_text(encoding="utf-8", errors="replace"),
+            err_path.read_text(encoding="utf-8", errors="replace"),
+            usage.ru_maxrss * KIB,
+        )
+
+
+_SELF_SAMPLE_CHILD = r"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+
+spec = importlib.util.spec_from_file_location("mem_census", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+before = mod.parse_proc_stat_faults(Path("/proc/self/stat").read_text(encoding="utf-8"))
+sample = mod.sample_process(os.getpid())
+print(json.dumps({"before": list(before), "sample": sample}))
+"""
+
+
+def _self_sample_in_fresh_interpreter() -> dict:
+    """Sample the calling child's own ``/proc`` entry from a clean process.
+
+    The sample is taken by a fresh ``python3 -I`` child against **its own** pid,
+    so the result cannot carry the unittest runner's accumulated state.
+    """
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", _SELF_SAMPLE_CHILD, str(MEM_CENSUS_SCRIPT)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(f"self-sample child failed: {completed.stderr}")
+    return json.loads(completed.stdout)
 
 
 class TestScriptHygiene(unittest.TestCase):
@@ -99,22 +172,15 @@ class TestScriptHygiene(unittest.TestCase):
         )
 
     def test_tool_rss_under_40_mib(self):
-        mod = _mem_census()
-        self.assertTrue(hasattr(mod, "parse_smaps"))
-        peak_bytes = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * KIB
-        if _RSS_BASELINE_BYTES <= RSS_LIMIT_MIB * MIB:
-            self.assertLessEqual(
-                peak_bytes,
-                RSS_LIMIT_MIB * MIB,
-                f"peak RSS {peak_bytes / MIB:.1f} MiB exceeds {RSS_LIMIT_MIB} MiB",
-            )
-        else:
-            self.assertLessEqual(
-                peak_bytes - _RSS_BASELINE_BYTES,
-                8 * MIB,
-                "loading mem_census added more than 8 MiB on top of an already "
-                f"loaded {_RSS_BASELINE_BYTES / MIB:.1f} MiB test process",
-            )
+        rc, _stdout, stderr, peak_bytes = _run_tool_isolated(
+            "--pid", str(os.getpid()), "--count", "1", "--interval", "0"
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertLessEqual(
+            peak_bytes,
+            RSS_LIMIT_MIB * MIB,
+            f"peak RSS {peak_bytes / MIB:.1f} MiB exceeds {RSS_LIMIT_MIB} MiB",
+        )
 
 
 class TestParseSmaps(unittest.TestCase):
@@ -716,22 +782,16 @@ class TestSamplerWiring(_ProcTreeFixture):
 class TestLiveSelfSample(unittest.TestCase):
     """One real self-sample: the tool must parse its own ``/proc`` entry."""
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.mod = _mem_census()
-
     def test_self_sample_when_proc_available(self):
         if not Path("/proc/self/stat").exists():
             self.skipTest("/proc is not mounted")
-        before_minflt, before_majflt = self.mod.parse_proc_stat_faults(
-            Path("/proc/self/stat").read_text(encoding="utf-8")
-        )
-        sample = self.mod.sample_process(os.getpid())
-        assert sample is not None
+        result = _self_sample_in_fresh_interpreter()
+        before_minflt, before_majflt = result["before"]
+        sample = result["sample"]
+        self.assertIsNotNone(sample)
         self.assertGreaterEqual(sample["proc_stat"]["minflt"], before_minflt)
         self.assertGreaterEqual(sample["proc_stat"]["majflt"], before_majflt)
         self.assertIsNotNone(sample["smaps"])
-        self.assertLessEqual(sample["smaps"]["rss_bytes"], RSS_LIMIT_MIB * MIB)
         self.assertIsNotNone(sample["meminfo"])
         self.assertGreater(sample["meminfo"]["MemAvailable"], 0)
 
