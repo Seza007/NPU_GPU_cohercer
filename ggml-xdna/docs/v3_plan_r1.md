@@ -98,3 +98,24 @@ Same rules as `rust_qwen4_plan_r2.md` §7: one model process at a time, guarded 
 - No rewrite of llama.cpp scheduling.
 - No push to `main` without approval.
 - No Inkling Q4_K_M launch without the V3-P2 preset and the guard.
+
+## 6. Addendum after waves 1–2 (2026-12-06)
+
+Measured ([M], `docs/notes/2026-12-06-v3-bench-wave1.md`, `-wave2.md`):
+
+- 9b plain Vulkan (new `9b` preset): pp512 215.8, tg128 11.65. Hybrid `9b-npu`: pp512 87.1, tg128 9.9. No regression vs v1 when run back to back (the earlier −8% was thermal).
+- V3-D4/D5: no effect on 9b. 9b uses only T1 (t2 counters 0) and 6 xclbins (no LRU pressure). Still unverified on a T2 or >14-shape workload.
+- V3-R2 (`GGML_XDNA_MIN_N`): no effect on 9b. No dispatched shape has N < 1024. Default stays off.
+- V3-R4 CPU co-exec: the planner correctly refuses (CPU 133–224 µs/row vs NPU 82 µs/row). Forced split: pp512 −12%. CPU co-exec is a dead end on this CPU.
+- Qwen4-35B IQ2_M at 32k, N=10, `--no-op-offload`: pp512 210.8, tg128 16.29, GTT peak 10.50 GiB.
+- Inkling Unbound Q4_K_M: the guard refuses (needs about 20.3 GiB MemAvailable). It does not fit this box safely.
+
+### Pivot
+
+The NPU cannot beat Vulkan on work that fits in GTT. It is 2.5× slower at dense prefill. v3 uses the NPU only where the alternative is the **CPU**:
+
+1. **27b overflow layers** (layers that do not fit GTT run on NPU instead of CPU). This needs the decisive A/B: 27b NPU hybrid vs 27b Vulkan+CPU, same `ngl`. Blocked on about 18.7 GiB free memory.
+2. **MoE CPU experts** (`--n-cpu-moe` layers). Today these run on CPU. The NPU route needs (a) a `MUL_MAT_ID` T1 path and (b) NPU kernels for the expert quant types. Qwen4 IQ2_M experts are IQ2/IQ3 types, which have no NPU dequant today, so this is large work. Measure CPU expert time share first (`GGML_SCHED`/perf) before building.
+3. **Kernel work (V3-D1/D2)** only if (1) shows the NPU beating CPU by a margin that kernel gains would widen.
+
+Dropped: V3-R4 CPU co-exec as a speed feature (kept as code, off by default).
