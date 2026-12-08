@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
 import importlib.util
 import io
 import json
@@ -453,21 +454,49 @@ class TestCohercerWarmExpertsWrapper(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.coh = _load_module("cohercer", COHERCER_PATH)
 
-    def _run_dry_run(self, root: Path, extra_flags: list[str]) -> dict:
-        model = root / "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf"
-        if not model.exists():
-            _write_synthetic_gguf_with_data(
-                model,
-                {
-                    "general.architecture": "qwen35",
-                    "qwen35.block_count": 32,
-                    "qwen35.context_length": 32768,
-                    "qwen35.embedding_length": 4096,
-                    "qwen35.attention.head_count": 32,
-                    "qwen35.attention.head_count_kv": 8,
-                },
-                [],
-            )
+    @staticmethod
+    @contextlib.contextmanager
+    def _llama_arg_env(env: dict[str, str] | None = None):
+        """Run with the CPU-MoE LLAMA_ARG_* vars cleared, then the given overrides."""
+        cpu_moe_keys = ("LLAMA_ARG_N_CPU_MOE", "LLAMA_ARG_CPU_MOE")
+        saved = {key: os.environ.pop(key) for key in cpu_moe_keys if key in os.environ}
+        try:
+            with mock.patch.dict(os.environ, env or {}):
+                yield
+        finally:
+            os.environ.update(saved)
+
+    def _model(self, root: Path, *, moe: bool = False) -> Path:
+        name = "synth-moe.gguf" if moe else "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf"
+        model = root / name
+        if model.exists():
+            return model
+        arch = "qwen35moe" if moe else "qwen35"
+        metadata = {
+            "general.architecture": arch,
+            f"{arch}.block_count": 32,
+            f"{arch}.context_length": 32768,
+            f"{arch}.embedding_length": 4096,
+            f"{arch}.attention.head_count": 32,
+            f"{arch}.attention.head_count_kv": 8,
+        }
+        if moe:
+            # MoE mode needs the header to declare experts; the preflight itself is stubbed.
+            metadata[f"{arch}.expert_count"] = 8
+        _write_synthetic_gguf_with_data(model, metadata, [])
+        return model
+
+    def _run_dry_run(
+        self,
+        root: Path,
+        extra_flags: list[str],
+        *,
+        n_cpu_moe: str | None = "10",
+        moe: bool = False,
+        env: dict[str, str] | None = None,
+        resolve_cpu_moe: tuple[int | None, dict | None] | None = None,
+    ) -> dict:
+        model = self._model(root, moe=moe)
         fake_server = root / "llama-server"
         if not fake_server.exists():
             fake_server.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -476,24 +505,41 @@ class TestCohercerWarmExpertsWrapper(unittest.TestCase):
         if not fake_so.exists():
             fake_so.write_bytes(b"")
 
+        cli = ["serve", "--model", str(model), "--dry-run", "--json"]
+        if n_cpu_moe is not None:
+            cli.extend(["--n-cpu-moe", str(n_cpu_moe)])
+        cli.extend(extra_flags)
+
         out = io.StringIO()
-        with (
-            mock.patch.object(self.coh, "select_serve_toolchain", return_value=(fake_server, fake_so)),
-            mock.patch.object(self.coh, "probe_systemd_run", return_value=True),
-            mock.patch.object(self.coh, "read_mem_available_bytes", return_value=24 * 1024**3),
-            mock.patch.object(self.coh, "read_gpu_memory_info", return_value={"gtt_total_bytes": 16 * 1024**3}),
-            mock.patch("sys.stdout", out),
-        ):
-            rc = self.coh.main([
-                "serve",
-                "--model", str(model),
-                "--n-cpu-moe", "10",
-                "--dry-run",
-                "--json",
-                *extra_flags,
-            ])
+        with self._llama_arg_env(env), contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(self.coh, "select_serve_toolchain", return_value=(fake_server, fake_so))
+            )
+            stack.enter_context(mock.patch.object(self.coh, "probe_systemd_run", return_value=True))
+            stack.enter_context(
+                mock.patch.object(self.coh, "read_mem_available_bytes", return_value=24 * 1024**3)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    self.coh, "read_gpu_memory_info", return_value={"gtt_total_bytes": 16 * 1024**3}
+                )
+            )
+            if resolve_cpu_moe is not None:
+                stack.enter_context(
+                    mock.patch.object(self.coh, "_resolve_serve_cpu_moe", return_value=resolve_cpu_moe)
+                )
+            stack.enter_context(mock.patch("sys.stdout", out))
+            rc = self.coh.main(cli)
         self.assertEqual(rc, 0)
         return json.loads(out.getvalue())
+
+    @staticmethod
+    def _warm_script(plan: dict) -> str | None:
+        argv = plan["argv"]
+        for idx in range(len(argv) - 2):
+            if argv[idx] == "sh" and argv[idx + 1] == "-c" and "warm_ranges.py" in argv[idx + 2]:
+                return argv[idx + 2]
+        return None
 
     def test_warm_experts_off_keeps_wrapper_unchanged_and_on_adds_helper(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -518,6 +564,66 @@ class TestCohercerWarmExpertsWrapper(unittest.TestCase):
         self.assertIn("--wait-health http://127.0.0.1:8080/health", script_on)
         self.assertIn("& exec \"$@\"", script_on)
         self.assertLess(script_on.index("warm_ranges.py"), script_on.index("exec \"$@\""))
+
+    def test_warm_n_follows_extra_arg_n_cpu_moe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plan = self._run_dry_run(
+                root, ["--warm-experts", "--extra-arg=--n-cpu-moe=12"], n_cpu_moe=None
+            )
+        script = self._warm_script(plan)
+        self.assertIsNotNone(script)
+        self.assertIn("--n-cpu-moe 12", script)
+        self.assertIn("--n-cpu-moe=12", plan["argv"])
+
+    def test_warm_n_follows_llama_arg_n_cpu_moe_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plan = self._run_dry_run(
+                root, ["--warm-experts"], n_cpu_moe=None, env={"LLAMA_ARG_N_CPU_MOE": "7"}
+            )
+        script = self._warm_script(plan)
+        self.assertIsNotNone(script)
+        self.assertIn("--n-cpu-moe 7", script)
+
+    def test_cpu_moe_warms_all_model_moe_layers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plan = self._run_dry_run(
+                root,
+                ["--warm-experts", "--extra-arg=--cpu-moe"],
+                n_cpu_moe=None,
+                moe=True,
+                resolve_cpu_moe=(None, None),
+            )
+        script = self._warm_script(plan)
+        self.assertIsNotNone(script)
+        self.assertIn("--n-cpu-moe 32", script)
+
+    def test_preflight_picked_n_is_used_when_nothing_overrides(self) -> None:
+        report = {
+            "applicable": True,
+            "fits": True,
+            "rows": [],
+            "selected_n": 14,
+            "best_effort_n": 14,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plan = self._run_dry_run(
+                root, ["--warm-experts"], n_cpu_moe=None, moe=True, resolve_cpu_moe=(14, report)
+            )
+        script = self._warm_script(plan)
+        self.assertIsNotNone(script)
+        self.assertIn("--n-cpu-moe 14", script)
+
+    def test_zero_n_cpu_moe_skips_the_warm_up(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            off_plan = self._run_dry_run(root, [], n_cpu_moe="0")
+            on_plan = self._run_dry_run(root, ["--warm-experts"], n_cpu_moe="0")
+        self.assertIsNone(self._warm_script(on_plan))
+        self.assertEqual(off_plan["argv"], on_plan["argv"])
 
     def test_stop_sigterms_scope_warm_ranges_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:

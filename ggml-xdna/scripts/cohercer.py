@@ -2211,6 +2211,7 @@ def compute_moe_preflight(
         "ctx": ctx,
         "kv_type": kv_type,
         "block_count": block_count_all,
+        "n_layer": n_layer,
         "trunk_blocks": n_slots,
         "expert_layers": len(experts),
         "weights_bytes": weights,
@@ -3681,6 +3682,21 @@ def _moe_guard_needs(
     )
 
 
+def _warm_moe_block_count(
+    model_path: str | Path,
+    moe_report: dict[str, Any] | None,
+) -> int:
+    """MoE block count for a CPU-MoE-all warm-up, from the preflight report or GGUF header."""
+    if moe_report and moe_report.get("block_count"):
+        return int(moe_report["block_count"])
+    try:
+        meta = read_gguf_model_tensors(model_path)["metadata"]
+    except (CohercerError, OSError):
+        return 0
+    arch = str(meta.get("general.architecture", "llama"))
+    return int(meta.get(f"{arch}.block_count", 0) or 0)
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     repo_root = get_repo_root()
     state_dir = get_state_dir()
@@ -3903,32 +3919,38 @@ def cmd_serve(args: argparse.Namespace) -> int:
     )
     argv_list = list(guarded.argv)
     if getattr(args, "warm_experts", False):
-        warm_script = Path(__file__).resolve().parent / "warm_ranges.py"
-        warm_n = 0
-        # TODO(WP-O1 merge): use effective_n_cpu_moe
-        if n_cpu_moe == CPU_MOE_ALL and moe_report is not None:
-            warm_n = int(moe_report["n_layer"])
-        elif n_cpu_moe is not None:
-            warm_n = int(n_cpu_moe)
-        health_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
-        warm_cmd = [
-            "python3",
-            str(warm_script),
-            str(model_path),
-            "--n-cpu-moe",
-            str(warm_n),
-        ]
-        if preset and preset.get("load_mtp") and moe_report is not None:
-            warm_cmd.extend(["--mtp-layer", str(int(moe_report["n_layer"]))])
-        warm_cmd.extend(["--wait-health", f"http://{health_host}:{int(args.port)}/health"])
-        quoted_warm = " ".join(shlex.quote(part) for part in warm_cmd)
-        for idx in range(len(argv_list) - 2):
-            if argv_list[idx] == "sh" and argv_list[idx + 1] == "-c":
-                script = argv_list[idx + 2]
-                if "&& exec \"$@\"" in script:
-                    prefix = script.split("&& exec \"$@\"", 1)[0].rstrip()
-                    argv_list[idx + 2] = f'{prefix} && {{ {quoted_warm} & exec "$@"; }}'
-                break
+        # Warm exactly what llama-server will keep on the CPU: the final argv passthrough
+        # and LLAMA_ARG_* env override the cohercer-emitted (possibly preflight-picked) N.
+        warm_setting = effective_n_cpu_moe(
+            extra_args=args.extra_arg,
+            env=os.environ,
+            cli_value=n_cpu_moe,
+        )
+        if warm_setting == CPU_MOE_ALL:
+            warm_n = _warm_moe_block_count(model_path, moe_report)
+        else:
+            warm_n = int(warm_setting or 0)
+        if warm_n > 0:
+            warm_script = Path(__file__).resolve().parent / "warm_ranges.py"
+            health_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+            warm_cmd = [
+                "python3",
+                str(warm_script),
+                str(model_path),
+                "--n-cpu-moe",
+                str(warm_n),
+            ]
+            if preset and preset.get("load_mtp") and moe_report is not None:
+                warm_cmd.extend(["--mtp-layer", str(int(moe_report["n_layer"]))])
+            warm_cmd.extend(["--wait-health", f"http://{health_host}:{int(args.port)}/health"])
+            quoted_warm = " ".join(shlex.quote(part) for part in warm_cmd)
+            for idx in range(len(argv_list) - 2):
+                if argv_list[idx] == "sh" and argv_list[idx + 1] == "-c":
+                    script = argv_list[idx + 2]
+                    if "&& exec \"$@\"" in script:
+                        prefix = script.split("&& exec \"$@\"", 1)[0].rstrip()
+                        argv_list[idx + 2] = f'{prefix} && {{ {quoted_warm} & exec "$@"; }}'
+                    break
     plan["argv"] = argv_list
     if not guarded.systemd_used and guarded.fallback_reason:
         notices.append(guarded.fallback_reason)
