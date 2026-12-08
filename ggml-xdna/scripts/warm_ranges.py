@@ -10,10 +10,12 @@ current cgroup's ``memory.high - 256 MiB`` headroom.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import sys
 import time
 from typing import Any
@@ -110,33 +112,74 @@ def resolve_cgroup_dir(
     return cgroup_root / stripped if stripped else cgroup_root
 
 
+def check_cgroup_budget(
+    cgroup_dir: Path | None,
+    chunk_bytes: int,
+    headroom_bytes: int = HEADROOM_BYTES,
+) -> tuple[bool, str | None]:
+    """Check whether ``memory.current + chunk <= min(memory.high, memory.max) - headroom``.
+
+    Fails closed: returns ``(False, "cgroup_unknown")`` if the cgroup or any
+    required memory file cannot be read, and ``(False, "no_scope_limit")`` if
+    both ``memory.high`` and ``memory.max`` are ``"max"``.
+    """
+    if cgroup_dir is None:
+        return False, "cgroup_unknown"
+    try:
+        high_raw = (cgroup_dir / "memory.high").read_text(encoding="utf-8").strip()
+        max_raw = (cgroup_dir / "memory.max").read_text(encoding="utf-8").strip()
+        memory_current = int((cgroup_dir / "memory.current").read_text(encoding="utf-8").strip())
+        finite_limits: list[int] = []
+        if high_raw != "max":
+            finite_limits.append(int(high_raw))
+        if max_raw != "max":
+            finite_limits.append(int(max_raw))
+    except (OSError, ValueError):
+        return False, "cgroup_unknown"
+
+    if not finite_limits:
+        return False, "no_scope_limit"
+
+    limit = min(finite_limits)
+    if (memory_current + chunk_bytes) > (limit - headroom_bytes):
+        return False, "budget_high"
+    return True, None
+
+
 def cgroup_allows_chunk(
     cgroup_dir: Path | None,
     chunk_bytes: int,
     headroom_bytes: int = HEADROOM_BYTES,
 ) -> bool:
-    """Return True if ``memory.current + chunk <= memory.high - headroom`` (or ``max``)."""
-    if cgroup_dir is None:
-        return True
+    """Return True if ``memory.current + chunk <= min(memory.high, memory.max) - headroom``."""
+    allowed, _reason = check_cgroup_budget(cgroup_dir, chunk_bytes, headroom_bytes=headroom_bytes)
+    return allowed
+
+
+def _set_pdeathsig(sig: int = signal.SIGTERM) -> None:
+    """Request ``sig`` when the parent process exits (Linux PR_SET_PDEATHSIG)."""
     try:
-        high_raw = (cgroup_dir / "memory.high").read_text(encoding="utf-8").strip()
-        if high_raw == "max":
-            return True
-        memory_high = int(high_raw)
-        memory_current = int((cgroup_dir / "memory.current").read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return True
-    return (memory_current + chunk_bytes) <= (memory_high - headroom_bytes)
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl = libc.prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+        prctl(1, sig, 0, 0, 0)  # PR_SET_PDEATHSIG == 1
+    except Exception:
+        pass
 
 
 def wait_for_health(
     url: str,
     timeout_s: float = DEFAULT_HEALTH_TIMEOUT_S,
     poll_interval_s: float = HEALTH_POLL_INTERVAL_S,
+    *,
+    parent_pid: int | None = None,
 ) -> bool:
-    """Poll ``url`` until HTTP 200 or ``timeout_s`` expires."""
+    """Poll ``url`` until HTTP 200, ``timeout_s`` expires, or parent exits."""
     deadline = time.monotonic() + timeout_s
     while True:
+        if parent_pid is not None and os.getppid() != parent_pid:
+            return False
         try:
             with urllib.request.urlopen(url, timeout=2.0) as resp:
                 if getattr(resp, "status", 200) == 200:
@@ -156,9 +199,14 @@ def warm_ranges(
     headroom_bytes: int = HEADROOM_BYTES,
     proc_cgroup: Path = Path("/proc/self/cgroup"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
+    parent_pid: int | None = None,
 ) -> tuple[int, str]:
     """Read ``ranges`` in ``chunk_bytes`` ``os.pread`` chunks within cgroup budget."""
     cgroup_dir = resolve_cgroup_dir(proc_cgroup=proc_cgroup, cgroup_root=cgroup_root)
+    allowed, init_reason = check_cgroup_budget(cgroup_dir, 0, headroom_bytes=headroom_bytes)
+    if not allowed and init_reason in ("cgroup_unknown", "no_scope_limit"):
+        return 0, init_reason
+
     bytes_read = 0
     stop_reason = "complete"
 
@@ -172,9 +220,14 @@ def warm_ranges(
             for start, end in spans:
                 pos = start
                 while pos < end:
+                    if parent_pid is not None and os.getppid() != parent_pid:
+                        return bytes_read, "parent_exited"
                     to_read = min(chunk_bytes, end - pos)
-                    if not cgroup_allows_chunk(cgroup_dir, to_read, headroom_bytes=headroom_bytes):
-                        return bytes_read, "budget_high"
+                    chunk_ok, chunk_reason = check_cgroup_budget(
+                        cgroup_dir, to_read, headroom_bytes=headroom_bytes
+                    )
+                    if not chunk_ok:
+                        return bytes_read, chunk_reason or "budget_high"
                     data = os.pread(fd, to_read, pos)
                     if not data:
                         return bytes_read, "eof"
@@ -233,12 +286,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     t0 = time.monotonic()
+    parent_pid: int | None = None
     if args.wait_health:
-        if not wait_for_health(args.wait_health):
+        parent_pid = os.getppid()
+        _set_pdeathsig()
+        if not wait_for_health(args.wait_health, parent_pid=parent_pid):
+            if os.getppid() != parent_pid:
+                _log_result(time.monotonic() - t0, 0, "parent_exited")
+                return 0
             _log_result(time.monotonic() - t0, 0, "health_timeout")
             return 1
 
-    bytes_read, stop_reason = warm_ranges(ranges)
+    bytes_read, stop_reason = warm_ranges(ranges, parent_pid=parent_pid)
     _log_result(time.monotonic() - t0, bytes_read, stop_reason)
     return 0
 

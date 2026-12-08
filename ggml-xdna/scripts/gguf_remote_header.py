@@ -232,7 +232,11 @@ def fetch_remote_gguf_header(
 
     raw_meta = parsed.get("metadata") or {}
     metadata = {k: v for k, v in raw_meta.items() if not str(k).startswith("tokenizer.")}
-    tensors = parsed.get("tensors") or []
+    raw_tensors = parsed.get("tensors") or []
+    tensors = [
+        {k: v for k, v in t.items() if k not in ("offset", "file_offset", "path", "data_offset")}
+        for t in raw_tensors
+    ]
     summary = summarize_header(tensors, remote_file_size_bytes=remote_total)
 
     return {

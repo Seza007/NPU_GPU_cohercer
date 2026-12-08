@@ -3528,6 +3528,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if getattr(args, "warm_experts", False):
         warm_script = Path(__file__).resolve().parent / "warm_ranges.py"
         warm_n = 0
+        # TODO(WP-O1 merge): use effective_n_cpu_moe
         if n_cpu_moe == CPU_MOE_ALL and moe_report is not None:
             warm_n = int(moe_report["n_layer"])
         elif n_cpu_moe is not None:
@@ -3809,6 +3810,73 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find_scope_warm_ranges_pids(
+    server_pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> list[int]:
+    """Return PIDs in ``server_pid``'s cgroup whose cmdline contains ``warm_ranges.py``."""
+    try:
+        cg_lines = (proc_root / str(server_pid) / "cgroup").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+
+    rel_path: str | None = None
+    for line in cg_lines:
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0":
+            rel_path = parts[2].strip()
+            break
+    if not rel_path or rel_path == "/":
+        return []
+
+    cgroup_dir = cgroup_root / rel_path.lstrip("/")
+    try:
+        proc_lines = (cgroup_dir / "cgroup.procs").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+
+    matches: list[int] = []
+    self_pid = os.getpid()
+    for raw in proc_lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            cand = int(raw)
+        except ValueError:
+            continue
+        if cand in (server_pid, self_pid):
+            continue
+        try:
+            cmdline = (proc_root / str(cand) / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"warm_ranges.py" in cmdline:
+            matches.append(cand)
+    return matches
+
+
+def _terminate_scope_warm_ranges(
+    server_pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> list[int]:
+    """SIGTERM any ``warm_ranges.py`` helper in ``server_pid``'s scope cgroup."""
+    killed: list[int] = []
+    for helper_pid in _find_scope_warm_ranges_pids(
+        server_pid, proc_root=proc_root, cgroup_root=cgroup_root
+    ):
+        try:
+            os.kill(helper_pid, signal.SIGTERM)
+            killed.append(helper_pid)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return killed
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     state_dir = get_state_dir()
     pid_file = state_dir / "server.pid"
@@ -3823,11 +3891,17 @@ def cmd_stop(args: argparse.Namespace) -> int:
             _print_stats_summary(stats)
         return 0
 
+    helper_pids = _find_scope_warm_ranges_pids(pid)
     print(f"Stopping llama-server (PID {pid}) with SIGTERM...")
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
+    for helper_pid in helper_pids:
+        try:
+            os.kill(helper_pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
 
     deadline = time.monotonic() + float(args.timeout)
     while time.monotonic() < deadline:
