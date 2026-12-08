@@ -50,6 +50,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "kv_type": "q8_0",
         "alias": "qwen3.8-27b",
         "moe": False,
+        "moe_cache_mib": 0,
+        "moe_cache_cpu_share": None,
     },
     "9b": {
         "name": "9b",
@@ -62,6 +64,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "alias": "qwen3.5-9b",
         "moe": False,
         "xdna": False,
+        "moe_cache_mib": 0,
+        "moe_cache_cpu_share": None,
     },
     "9b-npu": {
         "name": "9b-npu",
@@ -74,6 +78,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "alias": "qwen3.5-9b",
         "moe": False,
         "xdna": True,
+        "moe_cache_mib": 0,
+        "moe_cache_cpu_share": None,
     },
     "inkling": {
         "name": "inkling", "preferred_filename": "Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf",
@@ -93,6 +99,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         # "batch_range", "batch_strict"} (the -C/-Cr/--cpu-strict and -Cb/-Crb forms).
         "threads": "auto", "threads_batch": None, "cpu_affinity": "auto",
         "ubatch": 512, "batch": 2048, "flash_attn": "on", "xdna": True,
+        "moe_cache_mib": 0,
+        "moe_cache_cpu_share": None,
     },
     "qwen4-35b": {
         "name": "qwen4-35b",
@@ -124,6 +132,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "threads_batch": None,
         "cpu_affinity": "auto",
         "alias": "qwen4-35b-a3b",
+        "moe_cache_mib": 0,
+        "moe_cache_cpu_share": None,
     },
 }
 
@@ -239,6 +249,12 @@ _MOE_EXPERT_TENSOR_RE = re.compile(r"^blk\.(\d+)\.ffn_(?:up|down|gate|gate_up)_(
 MOE_COMPUTE_MARGIN_BYTES = _GIB
 # Same value as xdna-memguard DEFAULT_MAX_GTT_BYTES (tools/memguard/src/cli.rs) and §7.2 rule 5.
 GTT_STOP_BYTES = int(10.88 * _GIB)
+# WP-O1: the moe-cache arena is a Vulkan0 allocation, so the preflight adds its
+# size plus this slack to gtt_need (plan §6, K-C1 cells).
+MOE_CACHE_SLACK_BYTES = 64 * _MIB
+MOE_CACHE_FLAGS = ("--moe-cache-mib", "--moe-cache-cpu-share")
+# "<llama-server> --help" flags found per resolved binary path (WP-O1 detection cache).
+_MOE_CACHE_FLAG_SUPPORT_CACHE: dict[str, frozenset[str]] = {}
 MOE_RAM_MARGIN_BYTES = _GIB // 2
 DEFAULT_UMA_BUDGET_BYTES = int(18.25 * _GIB)
 GUARD_MARGIN_BYTES = _GIB
@@ -1104,6 +1120,35 @@ def _fmt_mib(nbytes: int | float | None) -> str:
     return f"{nbytes / _MIB:.1f} MiB"
 
 
+def _fmt_share(value: float | int | str) -> str:
+    """Format a 0..1 cache CPU share for llama-server (``--moe-cache-cpu-share``)."""
+    return f"{float(value):g}"
+
+
+def _extra_has_flag(extra_args: list[str] | None, flag: str) -> bool:
+    """True when passthrough args already carry ``flag`` (``--flag`` or ``--flag=value``)."""
+    for token in extra_args or []:
+        name = token.partition("=")[0]
+        if not name.startswith("--"):
+            continue
+        if name.replace("_", "-") == flag.replace("_", "-"):
+            return True
+    return False
+
+
+def _coerce_moe_cache_cpu_share(value: Any) -> float | None:
+    """Validate ``--moe-cache-cpu-share``: 0.0..1.0 inclusive, or None."""
+    if value is None:
+        return None
+    try:
+        share = float(value)
+    except (TypeError, ValueError) as exc:
+        raise CohercerError(f"--moe-cache-cpu-share expects a number in 0..1, got {value!r}") from exc
+    if not 0.0 <= share <= 1.0:
+        raise CohercerError(f"--moe-cache-cpu-share expects a number in 0..1, got {value!r}")
+    return share
+
+
 # ---------------------------------------------------------------------------
 # Pure-Python GGUF v2/v3 Header-Only Metadata Parser
 # ---------------------------------------------------------------------------
@@ -1557,6 +1602,88 @@ def probe_vulkan_nvfp4_scale(llama_server: str | Path | None) -> tuple[bool, str
     return False, f"no llama.cpp source tree above {llama_server}; assuming a stock Vulkan build"
 
 
+def _moe_cache_flags_from_help(
+    llama_server: str | Path | None,
+    runner: Any = None,
+) -> frozenset[str]:
+    """Return the moe-cache flags ``llama-server --help`` lists (empty when none).
+
+    Runs the binary once per path (no model is loaded) and caches the result. A
+    missing binary, a non-zero exit or unreadable output counts as no support.
+    ``runner`` is injectable for tests: ``runner(argv) -> (rc, stdout, stderr)``.
+    """
+    if llama_server is None:
+        return frozenset()
+    key = str(Path(llama_server).expanduser())
+    cached = _MOE_CACHE_FLAG_SUPPORT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    rc, out, err = (runner or _run_bounded)([key, "--help"])
+    text = (out or "") + "\n" + (err or "")
+    found = frozenset(flag for flag in MOE_CACHE_FLAGS if flag in text) if rc == 0 else frozenset()
+    _MOE_CACHE_FLAG_SUPPORT_CACHE[key] = found
+    return found
+
+
+def detect_moe_cache_flags(
+    llama_server: str | Path | None,
+    runner: Any = None,
+) -> bool:
+    """True when the resolved ``llama-server`` takes both upstream moe-cache flags."""
+    return _moe_cache_flags_from_help(llama_server, runner) >= set(MOE_CACHE_FLAGS)
+
+
+def resolve_moe_cache(
+    preset: dict[str, Any] | None,
+    cli_mib: int | None,
+    cli_share: float | None,
+) -> tuple[int, float | None]:
+    """Resolve ``moe_cache_mib``/``moe_cache_cpu_share`` from CLI overrides and the preset."""
+    preset = preset or {}
+    raw_mib = cli_mib if cli_mib is not None else preset.get("moe_cache_mib", 0)
+    try:
+        moe_cache_mib = int(raw_mib or 0)
+    except (TypeError, ValueError) as exc:
+        raise CohercerError(f"--moe-cache-mib expects an integer, got {raw_mib!r}") from exc
+    if moe_cache_mib < 0:
+        raise CohercerError(f"--moe-cache-mib needs a non-negative integer, got {moe_cache_mib}")
+    share = _coerce_moe_cache_cpu_share(
+        cli_share if cli_share is not None else preset.get("moe_cache_cpu_share")
+    )
+    return moe_cache_mib, share
+
+
+def require_moe_cache_flags(
+    llama_server: str | Path | None,
+    moe_cache_mib: int,
+    *,
+    preset: dict[str, Any] | None = None,
+    cpu_share: float | None = None,
+    detector: Any = None,
+) -> None:
+    """Refuse a cache request when the resolved llama-server lacks the upstream flags.
+
+    The ``--moe-cache-mib`` flag is required whenever a cache is asked for; the
+    ``--moe-cache-cpu-share`` flag only when a share would be emitted.
+    """
+    if moe_cache_mib <= 0:
+        return
+    probe = detector or _moe_cache_flags_from_help
+    found = probe(llama_server)
+    needed = ["--moe-cache-mib"] if cpu_share is None else ["--moe-cache-mib", "--moe-cache-cpu-share"]
+    missing = [flag for flag in needed if flag not in found]
+    if not missing:
+        return
+    tree = (preset or {}).get("llama_tree") or (preset or {}).get("name") or "resolved"
+    name = Path(llama_server).name if llama_server is not None else "llama-server"
+    raise CohercerError(
+        f"--moe-cache-mib {moe_cache_mib} needs {'/'.join(missing)}, but {name} --help does not "
+        f"list it: the {tree} llama.cpp tree lacks the upstream moe-cache "
+        "(the inkling tree has no such flag). Use the qwen4 tree (~/llama.cpp-qwen4) or pass "
+        "--moe-cache-mib 0."
+    )
+
+
 def xdna_backend_active(backend_so: Path | None) -> bool:
     """True when ``serve`` will register ggml-xdna: the plugin exists and is not disabled."""
     return (
@@ -1754,14 +1881,18 @@ def compute_moe_preflight(
     repack_types: frozenset[str] | None = None,
     claim_mul_mat_id: bool = False,
     spec_n_max: int = 0,
+    moe_cache_mib: int = 0,
 ) -> dict[str, Any]:
     """Estimate GTT/RAM needs for every ``--n-cpu-moe`` N and pick the smallest that fits.
 
     Routes placement through ``moe_place.place_tensors`` (Q1) and KV/state
     sizing through ``hybrid_kv.estimate`` (Q2), computing §7.1 ``gtt_need``,
-    ``anon_need``, and ``hot_cpu_file``. Returns ``{"applicable": False}``
+    ``anon_need``, and ``hot_cpu_file``. ``moe_cache_mib`` adds the upstream
+    moe-cache arena plus a fixed slack to GTT need. Returns ``{"applicable": False}``
     without MoE expert tensors.
     """
+    if moe_cache_mib < 0:
+        raise CohercerError(f"--moe-cache-mib needs a non-negative integer, got {moe_cache_mib}")
     tensors = gguf.get("tensors") or []
     all_experts = moe_expert_bytes_by_layer(tensors)
     if not all_experts:
@@ -1833,6 +1964,10 @@ def compute_moe_preflight(
     weights = sum(int(t["nbytes"]) for t in tensors)
     xdna_types = XDNA_WEIGHT_TYPES if xdna else frozenset()
     eff_ngl = (n_slots + 1) if ngl is None else int(ngl)
+    # The cache arena is a Vulkan0 allocation: count its full size plus slack in every row.
+    moe_cache_bytes = 0
+    if moe_cache_mib > 0:
+        moe_cache_bytes = int(moe_cache_mib) * _MIB + MOE_CACHE_SLACK_BYTES
 
     def _row(n: int) -> dict[str, Any]:
         placed = moe_place.place_tensors(
@@ -1855,6 +1990,7 @@ def compute_moe_preflight(
             + placed["vulkan_host"]
             + kv["gpu_bytes"]
             + MOE_COMPUTE_MARGIN_BYTES
+            + moe_cache_bytes
         )
         anon_need = (
             placed["cpu_anon"]
@@ -1884,6 +2020,7 @@ def compute_moe_preflight(
             "lazy_file_bytes": placed["lazy_file"],
             "skipped_mtp_bytes": placed["skipped_mtp"],
             "gtt_need_bytes": gtt,
+            "moe_cache_bytes": moe_cache_bytes,
             "anon_need_bytes": anon_need,
             "ram_need_bytes": anon_need,
             "gtt_short_bytes": gtt_short,
@@ -1932,6 +2069,13 @@ def compute_moe_preflight(
         notes.append(
             "ggml-xdna is loaded: a higher --n-cpu-moe moves supported experts to XDNA_Host (RAM). "
             "That lowers GTT need, not the GTT+RAM total."
+        )
+
+    if moe_cache_bytes:
+        notes.append(
+            f"--moe-cache-mib {int(moe_cache_mib)}: the Vulkan0 expert cache adds "
+            f"{_fmt_mib(moe_cache_bytes)} to GTT need ({moe_cache_mib} MiB + "
+            f"{_fmt_mib(MOE_CACHE_SLACK_BYTES)} slack) in every row."
         )
 
     warnings: list[str] = []
@@ -1988,6 +2132,8 @@ def compute_moe_preflight(
         "notes": notes,
         "compute_margin_bytes": MOE_COMPUTE_MARGIN_BYTES,
         "ram_margin_bytes": MOE_RAM_MARGIN_BYTES,
+        "moe_cache_bytes": moe_cache_bytes,
+        "moe_cache_mib": int(moe_cache_mib),
         "gtt_free_bytes": gtt_free_bytes,
         "mem_available_bytes": mem_available_bytes,
         "rows": rows,
@@ -2118,6 +2264,50 @@ def run_moe_preflight(
     )
 
 
+MOE_PAIR_SEARCH_N: tuple[int, ...] = (10, 14, 18)
+MOE_PAIR_SEARCH_CACHE_MIB: tuple[int, ...] = (0, 400, 960, 1920)
+
+
+def compute_moe_pair_search(
+    gguf: dict[str, Any],
+    ctx: int,
+    kv_type: str,
+    gtt_target_bytes: int,
+    **placement: Any,
+) -> list[dict[str, Any]]:
+    """K-C1 grid: which (N, cache_mib) pairs keep predicted GTT need within the target.
+
+    Returns one dict per feasible pair with ``n_cpu_moe``, ``moe_cache_mib`` and
+    ``gtt_need_bytes``. Each cache size is evaluated by ``compute_moe_preflight``
+    at the same target, so the cache is counted in every row (WP-O1).
+    """
+    feasible: list[dict[str, Any]] = []
+    for cache_mib in MOE_PAIR_SEARCH_CACHE_MIB:
+        report = compute_moe_preflight(
+            gguf,
+            ctx=ctx,
+            kv_type=kv_type,
+            gtt_free_bytes=int(gtt_target_bytes),
+            mem_available_bytes=None,
+            moe_cache_mib=cache_mib,
+            **placement,
+        )
+        if not report.get("applicable"):
+            return []
+        for n in MOE_PAIR_SEARCH_N:
+            if n >= len(report["rows"]):
+                continue
+            row = report["rows"][n]
+            if row["gtt_need_bytes"] <= gtt_target_bytes:
+                feasible.append({
+                    "n_cpu_moe": n,
+                    "moe_cache_mib": cache_mib,
+                    "gtt_need_bytes": row["gtt_need_bytes"],
+                    "moe_cache_bytes": row["moe_cache_bytes"],
+                })
+    return feasible
+
+
 # ---------------------------------------------------------------------------
 # Command / Payload Builders (cleanly unit-testable)
 # ---------------------------------------------------------------------------
@@ -2154,6 +2344,8 @@ def build_serve_command(
     fit: str | None = None,
     allow_mlock: bool = False,
     op_offload: bool | None = None,
+    moe_cache_mib: int = 0,
+    moe_cache_cpu_share: float | None = None,
 ) -> dict[str, Any]:
     """Build exact llama-server argv and GGML_XDNA_* environment for hybrid Vulkan0+XDNA0 serving."""
     sdir = Path(state_dir)
@@ -2198,6 +2390,14 @@ def build_serve_command(
     # A user-supplied CPU-MoE flag in extra_args always wins over the computed value.
     if n_cpu_moe is not None and parse_user_cpu_moe(extra_args) is None:
         argv.extend(["--n-cpu-moe", str(int(n_cpu_moe))])
+    if moe_cache_mib > 0:
+        # A passthrough copy of either flag wins over the cohercer value.
+        if not _extra_has_flag(extra_args, "--moe-cache-mib"):
+            argv.extend(["--moe-cache-mib", str(int(moe_cache_mib))])
+        if moe_cache_cpu_share is not None and not _extra_has_flag(
+            extra_args, "--moe-cache-cpu-share"
+        ):
+            argv.extend(["--moe-cache-cpu-share", _fmt_share(moe_cache_cpu_share)])
     if load_mode is not None:
         argv.extend(["-lm", str(load_mode)])
     if lazy_mode is not None:
@@ -3039,6 +3239,12 @@ def _resolve_serve_cpu_moe(
     launch unless ``--force``; unknown MoE GGUFs warn unless ``--strict-preflight``.
     """
     user_n = _user_cpu_moe_from_args(args.n_cpu_moe, args.extra_arg)
+    moe_cache_mib, moe_cache_share = resolve_moe_cache(
+        preset,
+        getattr(args, "moe_cache_mib", None),
+        getattr(args, "moe_cache_cpu_share", None),
+    )
+    require_moe_cache_flags(llama_server, moe_cache_mib, preset=preset, cpu_share=moe_cache_share)
     extra = list(args.extra_arg)
     try:
         eff_ctx = int(_last_flag_value(extra, ("-c", "--ctx-size"), str(ctx)))
@@ -3101,6 +3307,7 @@ def _resolve_serve_cpu_moe(
                 lazy_mode=lazy_mode,
                 load_mtp=load_mtp,
                 repack=not no_repack,
+                moe_cache_mib=moe_cache_mib,
             )
         except GgufMetadataError as exc:
             # Unreadable header: MoE presets fail closed; other models defer to llama-server.
@@ -3172,11 +3379,13 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     lazy_mode = str(preset.get("lazy_mode", "auto")) if preset else "auto"
     load_mtp = bool(preset.get("load_mtp", False)) if preset else False
     repack = not bool(preset.get("no_repack", False)) if preset else True
-    report = run_moe_preflight(
-        model_path,
-        ctx=ctx,
-        kv_type=kv_type,
-        explicit_n=_user_cpu_moe_from_args(args.n_cpu_moe, []),
+    moe_cache_mib, moe_cache_share = resolve_moe_cache(
+        preset,
+        getattr(args, "moe_cache_mib", None),
+        getattr(args, "moe_cache_cpu_share", None),
+    )
+    require_moe_cache_flags(server, moe_cache_mib, preset=preset, cpu_share=moe_cache_share)
+    placement = dict(
         parallel=args.parallel,
         ngl=args.ngl if args.ngl is not None else (int(preset["ngl"]) if preset else None),
         vulkan_nvfp4_scale=capable,
@@ -3188,12 +3397,25 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         load_mtp=load_mtp,
         repack=repack,
     )
+    report = run_moe_preflight(
+        model_path,
+        ctx=ctx,
+        kv_type=kv_type,
+        explicit_n=_user_cpu_moe_from_args(args.n_cpu_moe, []),
+        moe_cache_mib=moe_cache_mib,
+        **placement,
+    )
     if report["applicable"]:
         report["vulkan_probe"] = reason
         if not xdna:
             report.setdefault("notes", []).append(
                 "ggml-xdna backend is not modeled: --no-xdna, the preset xdna=false key, "
                 "or an unavailable plugin disables XDNA_Host placement."
+            )
+        if getattr(args, "pair_search", False):
+            gguf = read_gguf_model_tensors(model_path)
+            report["pair_search"] = compute_moe_pair_search(
+                gguf, ctx=ctx, kv_type=kv_type, gtt_target_bytes=GTT_STOP_BYTES, **placement
             )
     report["llama_server"] = str(server) if server is not None else None
     report["toolchain_notices"] = list(toolchain_notices)
@@ -3202,6 +3424,17 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     elif report["applicable"]:
         print(format_moe_preflight(report))
         print(f"  probe: {reason}")
+        pairs = report.get("pair_search")
+        if pairs is not None:
+            print(f"  K-C1 grid, feasible (N, --moe-cache-mib) pairs at a {_fmt_gib(GTT_STOP_BYTES)} GTT target:")
+            if pairs:
+                for pair in pairs:
+                    print(
+                        f"    N={pair['n_cpu_moe']:<3} cache={pair['moe_cache_mib']:>4} MiB "
+                        f"GTT need {_fmt_gib(pair['gtt_need_bytes'])}"
+                    )
+            else:
+                print("    none: every K-C1 cell exceeds the GTT target")
         for note in toolchain_notices:
             print(f"  NOTE: {note}")
     else:
@@ -3337,6 +3570,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
     kv_type = args.kv_type if args.kv_type is not None else (str(preset["kv_type"]) if preset else "q8_0")
     profile = args.profile if args.profile is not None else (preset["profile"] if preset else "auto")
     alias = args.alias if args.alias is not None else (str(preset["alias"]) if preset else model_path.stem)
+    moe_cache_mib, moe_cache_cpu_share = resolve_moe_cache(
+        preset,
+        getattr(args, "moe_cache_mib", None),
+        getattr(args, "moe_cache_cpu_share", None),
+    )
 
     ctx_force_above = preset.get("ctx_force_above") if preset else None
     if ctx_force_above is not None and ctx > int(ctx_force_above) and not args.force:
@@ -3400,6 +3638,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
         else:
             raise CohercerError("llama-server binary not found; set LLAMA_CPP_DIR or add llama-server to PATH.")
 
+    # Non-MoE modes skip _resolve_serve_cpu_moe, so refuse an unsupported cache flag here too.
+    require_moe_cache_flags(llama_server, moe_cache_mib, preset=preset, cpu_share=moe_cache_cpu_share)
+
     load_mode_arg = str(preset["load_mode"]) if (preset and preset.get("load_mode") is not None) else None
     lazy_mode_arg = str(preset["lazy_mode"]) if (preset and preset.get("lazy_mode") is not None) else None
     no_repack_arg = bool(preset and preset.get("no_repack"))
@@ -3437,6 +3678,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         fit=fit_arg,
         allow_mlock=bool(args.force and (moe_mode or requires_mmap)),
         op_offload=(preset.get("op_offload") if preset else None),
+        moe_cache_mib=moe_cache_mib,
+        moe_cache_cpu_share=moe_cache_cpu_share,
     )
     if moe_mode or requires_mmap:
         guard_warnings.extend(
@@ -4090,6 +4333,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--assume-vulkan-nvfp4-scale", action="store_true",
         help="Place NVFP4+scale weights as a patched Vulkan build would (skips the source probe).",
     )
+    p_pre.add_argument(
+        "--moe-cache-mib", type=int, default=None,
+        help="Upstream --moe-cache-mib to model (default: preset, else 0).",
+    )
+    p_pre.add_argument(
+        "--moe-cache-cpu-share", type=float, default=None,
+        help="Upstream --moe-cache-cpu-share 0..1 to model (default: preset, else llama.cpp 0.0).",
+    )
+    p_pre.add_argument(
+        "--pair-search", action="store_true",
+        help="List the feasible K-C1 (N, --moe-cache-mib) pairs at the GTT stop line.",
+    )
     p_pre.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_pre.set_defaults(func=cmd_preflight)
 
@@ -4181,6 +4436,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Keep MoE expert weights of the first N layers on CPU (default for MoE models: smallest N that fits).",
+    )
+    p_srv.add_argument(
+        "--moe-cache-mib", type=int, default=None,
+        help="Vulkan0 cache of hot host-resident MoE experts in MiB (llama.cpp --moe-cache-mib; default: preset, else off).",
+    )
+    p_srv.add_argument(
+        "--moe-cache-cpu-share", type=float, default=None,
+        help="Share of moe-cache misses the CPU computes, 0..1 (llama.cpp --moe-cache-cpu-share; default: preset, else 0.0).",
     )
     p_srv.add_argument("--force", action="store_true", default=False, help="Override live MemAvailable and GTT OOM preflight checks.")
     p_srv.add_argument(

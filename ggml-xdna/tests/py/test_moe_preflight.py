@@ -1027,5 +1027,216 @@ class Qwen4PreflightTests(_Base):
                     self.assertIn("argv", json.loads(out_force))
 
 
+class MoeCachePreflightTests(_Base):
+    """WP-O1: the upstream moe-cache arena is counted in GTT need."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.coh._MOE_CACHE_FLAG_SUPPORT_CACHE.clear()
+        self.addCleanup(self.coh._MOE_CACHE_FLAG_SUPPORT_CACHE.clear)
+
+    def _report(self, cache_mib: int, **kw) -> dict:
+        kw.setdefault("no_host", True)
+        return self.coh.compute_moe_preflight(
+            self._gguf(),
+            ctx=1024,
+            kv_type="q8_0",
+            gtt_free_bytes=64 * GIB,
+            mem_available_bytes=64 * GIB,
+            moe_cache_mib=cache_mib,
+            **kw,
+        )
+
+    def test_cache_adds_exact_bytes_to_every_row(self) -> None:
+        base = self._report(0)
+        cached = self._report(960)
+        extra = 960 * MIB + 64 * MIB
+        self.assertEqual(base["moe_cache_bytes"], 0)
+        self.assertEqual(cached["moe_cache_bytes"], extra)
+        self.assertEqual(cached["moe_cache_mib"], 960)
+        for base_row, cached_row in zip(base["rows"], cached["rows"]):
+            self.assertEqual(base_row["moe_cache_bytes"], 0)
+            self.assertEqual(cached_row["moe_cache_bytes"], extra)
+            self.assertEqual(
+                cached_row["gtt_need_bytes"] - base_row["gtt_need_bytes"], extra,
+                "the cache adds exactly mib MiB + 64 MiB slack to GTT need",
+            )
+
+    def test_cache_shifts_the_selected_n(self) -> None:
+        # N=3 needs 1 GiB Vulkan0 + a 1 GiB margin (~2.001 GiB) and fits 2.4 GiB of
+        # free GTT. A 400 MiB cache adds 464 MiB, pushing N=3 over the line.
+        free = int(2.4 * GIB)
+        plain = self.coh.compute_moe_preflight(
+            self._gguf(), 1024, "q8_0", free, 8 * GIB, no_host=True,
+        )
+        cached = self.coh.compute_moe_preflight(
+            self._gguf(), 1024, "q8_0", free, 8 * GIB, no_host=True, moe_cache_mib=400,
+        )
+        self.assertTrue(plain["rows"][3]["fits"])
+        self.assertFalse(cached["rows"][3]["fits"])
+        self.assertEqual(cached["selected_n"], 4)
+
+    def test_negative_cache_is_rejected(self) -> None:
+        with self.assertRaises(self.coh.CohercerError):
+            self._report(-1)
+
+    def test_detect_runs_help_once_per_binary(self) -> None:
+        server = str(self.tmp / "llama-server")
+        calls: list[list[str]] = []
+
+        def runner(argv):
+            calls.append(argv)
+            return 0, "  --moe-cache-mib N\n  --moe-cache-cpu-share F\n", ""
+
+        self.assertTrue(self.coh.detect_moe_cache_flags(server, runner))
+        self.assertTrue(self.coh.detect_moe_cache_flags(server, runner))
+        self.assertEqual(calls, [[server, "--help"]])
+
+    def test_detect_requires_both_flags(self) -> None:
+        server = str(self.tmp / "llama-server")
+        self.assertFalse(
+            self.coh.detect_moe_cache_flags(server, lambda _argv: (0, "  --moe-cache-mib N\n", ""))
+        )
+        self.coh._MOE_CACHE_FLAG_SUPPORT_CACHE.clear()
+        self.assertFalse(self.coh.detect_moe_cache_flags(server, lambda _argv: (1, "", "")))
+        self.assertFalse(self.coh.detect_moe_cache_flags(None, lambda _argv: (0, "", "")))
+
+    def test_require_refuses_a_tree_without_the_flags(self) -> None:
+        preset = self.coh.PRESETS["inkling"]
+        server = Path("/home/test/llama.cpp-inkling/build/bin/llama-server")
+        with mock.patch.object(
+            self.coh, "_moe_cache_flags_from_help", return_value=frozenset()
+        ) as detect:
+            with self.assertRaises(self.coh.CohercerError) as ctx:
+                self.coh.require_moe_cache_flags(server, 960, preset=preset)
+            detect.assert_called_once_with(server)
+        message = str(ctx.exception)
+        self.assertIn("--moe-cache-mib", message)
+        self.assertIn("inkling", message)
+        # A share request needs the second flag too.
+        with mock.patch.object(
+            self.coh, "_moe_cache_flags_from_help", return_value=frozenset({"--moe-cache-mib"})
+        ):
+            with self.assertRaises(self.coh.CohercerError) as ctx_share:
+                self.coh.require_moe_cache_flags(server, 960, preset=preset, cpu_share=0.5)
+            self.assertIn("--moe-cache-cpu-share", str(ctx_share.exception))
+        # mib 0 never probes the binary.
+        with mock.patch.object(
+            self.coh, "_moe_cache_flags_from_help", side_effect=AssertionError("must not probe")
+        ):
+            self.coh.require_moe_cache_flags(server, 0, preset=preset)
+
+    def _big_gguf(self, blocks: int = 20) -> dict:
+        path = _write_gguf(self.tmp / "big-moe.gguf", _moe_metadata(blocks), _moe_tensors(blocks))
+        return self.coh.read_gguf_model_tensors(path)
+
+    def test_pair_search_shape(self) -> None:
+        pairs = self.coh.compute_moe_pair_search(
+            self._big_gguf(), ctx=1024, kv_type="q8_0", gtt_target_bytes=100 * GIB, no_host=True,
+        )
+        self.assertTrue(pairs)
+        for pair in pairs:
+            self.assertEqual(
+                set(pair), {"n_cpu_moe", "moe_cache_mib", "gtt_need_bytes", "moe_cache_bytes"}
+            )
+            self.assertIn(pair["n_cpu_moe"], (10, 14, 18))
+            self.assertIn(pair["moe_cache_mib"], (0, 400, 960, 1920))
+            self.assertLessEqual(pair["gtt_need_bytes"], 100 * GIB)
+        self.assertEqual(
+            {pair["moe_cache_mib"] for pair in pairs}, {0, 400, 960, 1920}
+        )
+        # A tighter target returns a subset of the feasible pairs.
+        tight = self.coh.compute_moe_pair_search(
+            self._big_gguf(), ctx=1024, kv_type="q8_0", gtt_target_bytes=8 * GIB, no_host=True,
+        )
+        self.assertLessEqual(len(tight), len(pairs))
+        tight_keys = {(p["n_cpu_moe"], p["moe_cache_mib"]) for p in tight}
+        for pair in tight:
+            self.assertLessEqual(pair["gtt_need_bytes"], 8 * GIB)
+        self.assertTrue(tight_keys)
+
+    def test_pair_search_dense_model_is_empty(self) -> None:
+        path = _write_gguf(self.tmp / "dense.gguf", _moe_metadata(), [("blk.0.ffn_up.weight", F32, [8])])
+        pairs = self.coh.compute_moe_pair_search(
+            self.coh.read_gguf_model_tensors(path), ctx=1024, kv_type="q8_0", gtt_target_bytes=GIB,
+        )
+        self.assertEqual(pairs, [])
+
+
+class MoeCacheCliTests(_Base):
+    """WP-O1: ``--moe-cache-mib`` on the serve/preflight dry-run paths."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.coh._MOE_CACHE_FLAG_SUPPORT_CACHE.clear()
+        self.addCleanup(self.coh._MOE_CACHE_FLAG_SUPPORT_CACHE.clear)
+
+    def _serve(self, *extra: str) -> tuple[int, dict, str]:
+        model = self._model()
+        with (
+            self._fake_host(64 * GIB, 64 * GIB),
+            mock.patch.object(
+                self.coh, "_moe_cache_flags_from_help", return_value=frozenset(self.coh.MOE_CACHE_FLAGS)
+            ),
+        ):
+            rc, out, err = self._main(
+                ["serve", "--model", str(model), "--ctx", "1024", "--dry-run", "--json",
+                 "--extra-arg=--no-host", *extra]
+            )
+        return rc, json.loads(out) if rc == 0 else {}, err
+
+    def _argv(self, plan: dict) -> list[str]:
+        return plan["argv"]
+
+    def test_serve_argv_carries_cache_flags_only_when_set(self) -> None:
+        rc, plan, err = self._serve()
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("--moe-cache-mib", self._argv(plan))
+        self.assertNotIn("--moe-cache-cpu-share", self._argv(plan))
+        self.assertEqual(plan["moe_preflight"]["moe_cache_bytes"], 0)
+
+        rc, plan, err = self._serve("--moe-cache-mib", "960", "--moe-cache-cpu-share", "0.5")
+        self.assertEqual(rc, 0, err)
+        argv = self._argv(plan)
+        self.assertEqual(argv[argv.index("--moe-cache-mib") + 1], "960")
+        self.assertEqual(argv[argv.index("--moe-cache-cpu-share") + 1], "0.5")
+        self.assertEqual(plan["moe_preflight"]["moe_cache_bytes"], 960 * MIB + 64 * MIB)
+
+    def test_serve_refuses_unsupported_tree(self) -> None:
+        model = self._model()
+        with (
+            self._fake_host(64 * GIB, 64 * GIB),
+            mock.patch.object(self.coh, "_moe_cache_flags_from_help", return_value=frozenset()),
+        ):
+            rc, _, err = self._main(
+                ["serve", "--preset", "inkling", "--model", str(model),
+                 "--ctx", "1024", "--dry-run", "--moe-cache-mib", "960"]
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("--moe-cache-mib", err)
+        self.assertIn("inkling", err)
+
+    def test_preflight_pair_search_json(self) -> None:
+        model = _write_gguf(self.tmp / "big-moe.gguf", _moe_metadata(20), _moe_tensors(20))
+        with self._fake_host(64 * GIB, 64 * GIB):
+            rc, out, err = self._main(
+                ["preflight", "--model", str(model), "--no-host", "--json", "--pair-search"]
+            )
+        self.assertEqual(rc, 0, err)
+        pairs = json.loads(out)["pair_search"]
+        self.assertTrue(pairs)
+        for pair in pairs:
+            self.assertIn(pair["n_cpu_moe"], (10, 14, 18))
+            self.assertIn(pair["moe_cache_mib"], (0, 400, 960, 1920))
+            self.assertLessEqual(pair["gtt_need_bytes"], self.coh.GTT_STOP_BYTES)
+
+    def test_preflight_without_pair_search_has_no_key(self) -> None:
+        model = self._model()
+        with self._fake_host(64 * GIB, 64 * GIB):
+            rc, out, err = self._main(["preflight", "--model", str(model), "--no-host", "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("pair_search", json.loads(out))
+
+
 if __name__ == "__main__":
     unittest.main()
