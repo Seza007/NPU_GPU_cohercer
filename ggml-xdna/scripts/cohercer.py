@@ -19,8 +19,10 @@ Stdlib-only Python 3.10+. No third-party packages required.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime as _dt
+import fcntl
 import importlib.util
 import json
 import math
@@ -311,7 +313,10 @@ SLOT_FILE_PREFIX = "cohercer-"
 SLOT_FILE_SUFFIX = ".bin"
 SLOT_FILE_GLOB = f"{SLOT_FILE_PREFIX}*{SLOT_FILE_SUFFIX}"
 SLOT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SLOT_ALLOWED_FSTYPES: frozenset[str] = frozenset({"ext4", "xfs", "btrfs"})
 SLOT_REFUSED_FSTYPES: frozenset[str] = frozenset({"ntfs3", "ntfs", "fuseblk", "exfat", "vfat"})
+SLOT_PRUNE_MIN_AGE_SECONDS = 60.0
+SLOT_LOCK_FILENAME = ".cohercer-slot.lock"
 ADATA_MOUNT_PREFIX = "/run/media/"
 
 
@@ -552,67 +557,138 @@ def _slot_path_under_adata(path: str | Path) -> bool:
     return text == ADATA_MOUNT_PREFIX.rstrip("/") or text.startswith(ADATA_MOUNT_PREFIX)
 
 
-def check_slot_dir(path: str | Path) -> Path:
-    """Refuse an ntfs-style filesystem or the ADATA mount; return the absolute path.
+def _validate_slot_fstype(fstype: str | None, path: str | Path) -> None:
+    if fstype is None or not fstype.strip():
+        raise CohercerError(
+            f"refusing slot directory {path}: could not determine filesystem type via findmnt "
+            f"(allowed: {', '.join(sorted(SLOT_ALLOWED_FSTYPES))})"
+        )
+    normalized = fstype.strip().lower()
+    if normalized not in SLOT_ALLOWED_FSTYPES:
+        raise CohercerError(
+            f"refusing slot directory {path}: filesystem {fstype!r} is not allowed for KV slots "
+            f"(allowed: {', '.join(sorted(SLOT_ALLOWED_FSTYPES))})"
+        )
 
-    Read-only: the directory is created only after this passes (see
-    :func:`ensure_slot_dir`).
+
+def check_slot_dir(path: str | Path) -> Path:
+    """Validate slot directory path and filesystem without creating it.
+
+    Refuses ``/run/media/`` (including via symlinks) and any filesystem not in
+    :data:`SLOT_ALLOWED_FSTYPES` (failing closed if ``findmnt`` cannot answer).
     """
     raw = os.path.abspath(os.path.expanduser(str(path)))
-    resolved = Path(raw).resolve()
-    for candidate in (Path(raw), resolved):
+    resolved = os.path.realpath(raw)
+    for candidate in (raw, resolved):
         if _slot_path_under_adata(candidate):
             raise CohercerError(
                 f"refusing slot directory {path}: {ADATA_MOUNT_PREFIX} is the ADATA SSD mount, "
-                "which §7.2.8 keeps read-only; use an ext4 path such as ~/.cache/cohercer/slots"
+                "which §7.2.8 keeps read-only; use an ext4/xfs/btrfs path such as ~/.cache/cohercer/slots"
             )
-    fstype = slot_fstype(resolved)
-    if fstype is not None and fstype.lower() in SLOT_REFUSED_FSTYPES:
-        raise CohercerError(
-            f"refusing slot directory {path}: filesystem {fstype!r} cannot hold KV slots "
-            f"(refused: {', '.join(sorted(SLOT_REFUSED_FSTYPES))}); use ext4 under $HOME"
-        )
-    return resolved
+    _validate_slot_fstype(slot_fstype(resolved), path)
+    return Path(resolved)
 
 
-def prune_slot_dir(slot_dir: str | Path, quota_bytes: int) -> list[Path]:
-    """Delete only ``cohercer-*.bin`` slots, oldest mtime first, until under quota.
+def _is_slot_bin_name(name: str) -> bool:
+    return (
+        name.startswith(SLOT_FILE_PREFIX)
+        and name.endswith(SLOT_FILE_SUFFIX)
+        and len(name) >= len(SLOT_FILE_PREFIX) + len(SLOT_FILE_SUFFIX)
+    )
 
-    Other files in the directory are never touched: the slot store may be shared.
+
+@contextlib.contextmanager
+def _slot_dir_lock(slot_dir: Path):
+    """Acquire an exclusive advisory lock on ``slot_dir/.cohercer-slot.lock``."""
+    lock_path = slot_dir / SLOT_LOCK_FILENAME
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def prune_slot_dir(
+    slot_dir: str | Path,
+    quota_bytes: int,
+    *,
+    min_age_seconds: float = SLOT_PRUNE_MIN_AGE_SECONDS,
+) -> list[Path]:
+    """Delete only ``cohercer-*.bin`` regular files, oldest mtime first, until under quota.
+
+    Skips symlinks, non-regular files, subdirectories (never recurses), and files
+    modified within ``min_age_seconds`` (default 60 s).
     """
     directory = Path(slot_dir)
     try:
-        if not stat.S_ISDIR(directory.lstat().st_mode):
+        if not stat.S_ISDIR(os.lstat(directory).st_mode):
             return []
     except OSError:
         return []
-    entries: list[tuple[float, str, int, Path]] = []
-    for path in directory.glob(SLOT_FILE_GLOB):
-        try:
-            file_stat = path.lstat()
-            if stat.S_ISREG(file_stat.st_mode):
-                entries.append((file_stat.st_mtime, path.name, file_stat.st_size, path))
-        except OSError:
-            continue
-    total = sum(entry[2] for entry in entries)
+
     removed: list[Path] = []
-    for _mtime, _name, size, path in sorted(entries):
-        if total <= quota_bytes:
-            break
+    with _slot_dir_lock(directory):
+        entries: list[tuple[float, str, int, Path]] = []
         try:
-            path.unlink()
+            with os.scandir(directory) as it:
+                for entry in it:
+                    if not _is_slot_bin_name(entry.name):
+                        continue
+                    candidate = directory / entry.name
+                    try:
+                        file_stat = os.lstat(candidate)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(file_stat.st_mode):
+                        entries.append((file_stat.st_mtime, entry.name, file_stat.st_size, candidate))
         except OSError:
-            continue
-        total -= size
-        removed.append(path)
+            return []
+
+        total = sum(entry[2] for entry in entries)
+        now = time.time()
+        for mtime, _name, size, path in sorted(entries):
+            if total <= quota_bytes:
+                break
+            if now - mtime < min_age_seconds:
+                continue
+            try:
+                cur_stat = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(cur_stat.st_mode):
+                continue
+            if time.time() - cur_stat.st_mtime < min_age_seconds:
+                continue
+            try:
+                os.unlink(path)
+            except OSError:
+                continue
+            total -= size
+            removed.append(path)
     return removed
 
 
 def ensure_slot_dir(path: str | Path, quota_bytes: int) -> tuple[Path, list[Path]]:
-    """Validate the slot directory, then create it and prune old slots to quota."""
-    slot_dir = check_slot_dir(path)
-    slot_dir.mkdir(parents=True, exist_ok=True)
-    return slot_dir, prune_slot_dir(slot_dir, quota_bytes)
+    """Validate the slot directory, create it (0o700), re-verify realpath, and prune."""
+    pre_checked = check_slot_dir(path)
+    pre_checked.mkdir(parents=True, mode=0o700, exist_ok=True)
+    real_dir = Path(os.path.realpath(pre_checked))
+    try:
+        dir_stat = os.lstat(real_dir)
+    except OSError as exc:
+        raise CohercerError(f"slot directory {real_dir} is inaccessible: {exc}") from exc
+    if not stat.S_ISDIR(dir_stat.st_mode):
+        raise CohercerError(f"refusing slot directory {path}: {real_dir} is not a directory")
+    if _slot_path_under_adata(real_dir):
+        raise CohercerError(
+            f"refusing slot directory {path}: resolved path {real_dir} is under {ADATA_MOUNT_PREFIX}"
+        )
+    _validate_slot_fstype(slot_fstype(real_dir), real_dir)
+    return real_dir, prune_slot_dir(real_dir, quota_bytes)
 
 
 def resolve_slot_dir(
@@ -3609,12 +3685,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if quota_mib < 0:
             raise CohercerError(f"--slot-quota-mib must be non-negative, got {quota_mib}")
         if args.dry_run:
-            # Validate (and refuse ntfs3/ADATA) without creating or pruning anything.
+            # Validate without creating or pruning anything.
             slot_dir = check_slot_dir(resolved_slot_dir)
             notices.append(
                 f"slot persistence: {slot_dir} (quota {quota_mib} MiB; created on launch)"
             )
         else:
+            running_pid, running_meta = _read_server_state(state_dir)
+            if running_pid is not None and _pid_is_alive(running_pid):
+                existing_port = running_meta.get("port") if running_meta else None
+                raise CohercerError(
+                    f"llama-server is already running (PID {running_pid}, port={existing_port}). "
+                    f"Run './cohercer stop' first."
+                )
             slot_dir, pruned = ensure_slot_dir(resolved_slot_dir, quota_mib * _MIB)
             if pruned:
                 notices.append(
@@ -3826,6 +3909,20 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if not load_xdna:
         for key in XDNA_ENV_KEYS:
             child_env.pop(key, None)
+
+    if slot_dir is not None:
+        real_slot = Path(os.path.realpath(slot_dir))
+        try:
+            slot_stat = os.lstat(real_slot)
+        except OSError as exc:
+            raise CohercerError(f"slot directory {slot_dir} is inaccessible before launch: {exc}") from exc
+        if real_slot != slot_dir or not stat.S_ISDIR(slot_stat.st_mode):
+            raise CohercerError(f"slot directory {slot_dir} changed before launch; aborting")
+        if _slot_path_under_adata(real_slot):
+            raise CohercerError(
+                f"refusing slot directory {slot_dir}: resolved path {real_slot} is under {ADATA_MOUNT_PREFIX}"
+            )
+        _validate_slot_fstype(slot_fstype(real_slot), real_slot)
 
     def _write_state(proc_pid: int) -> None:
         pid_file.write_text(f"{proc_pid}\n", encoding="utf-8")
@@ -4056,7 +4153,18 @@ def cmd_slot(args: argparse.Namespace) -> int:
     action = args.slot_action
     host, port = _resolve_server_endpoint(args.host, args.port)
     url, payload = build_slot_request(action, args.name, host=host, port=port)
-    code, body = _http_post_json(url, payload, timeout=float(args.timeout))
+    _pid, meta = _read_server_state(get_state_dir())
+    tracked_slot_dir = meta.get("slot_dir") if isinstance(meta, dict) else None
+    lock_ctx: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
+    if tracked_slot_dir:
+        slot_path = Path(os.path.realpath(tracked_slot_dir))
+        try:
+            if stat.S_ISDIR(os.lstat(slot_path).st_mode):
+                lock_ctx = _slot_dir_lock(slot_path)
+        except OSError:
+            pass
+    with lock_ctx:
+        code, body = _http_post_json(url, payload, timeout=float(args.timeout))
     if code is None:
         raise CohercerError(
             f"cannot reach llama-server at http://{host}:{port} (start it with ./cohercer serve)"

@@ -21,8 +21,10 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -148,11 +150,33 @@ class SlotDirSafetyTests(unittest.TestCase):
             finally:
                 os.chdir(cwd)
 
-    def test_ext4_slot_dir_is_allowed(self) -> None:
+    def test_allowed_filesystems_are_accepted(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cohercer_slot_ok_") as td:
             target = Path(td) / "slots"
-            with mock.patch.object(self.coh, "slot_fstype", return_value="ext4"):
-                self.assertEqual(self.coh.check_slot_dir(target), target.resolve())
+            for fstype in ("ext4", "xfs", "btrfs"):
+                with self.subTest(fstype=fstype):
+                    with mock.patch.object(self.coh, "slot_fstype", return_value=fstype):
+                        self.assertEqual(self.coh.check_slot_dir(target), Path(os.path.realpath(target)))
+
+    def test_unknown_or_unlisted_filesystems_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_slot_fail_closed_") as td:
+            target = Path(td) / "slots"
+            for fstype in (None, "", "   ", "tmpfs", "nfs", "nfs4", "overlay"):
+                with self.subTest(fstype=fstype):
+                    with mock.patch.object(self.coh, "slot_fstype", return_value=fstype):
+                        with self.assertRaises(self.coh.CohercerError):
+                            self.coh.check_slot_dir(target)
+                    self.assertFalse(target.exists(), "refused slot dir must not be created")
+
+    def test_findmnt_failure_timeout_or_empty_refuses_slot_dir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_slot_findmnt_err_") as td:
+            target = Path(td) / "slots"
+            for run_result in ((1, "", "boom"), (None, "", "timed out"), (0, "\n  \n", "")):
+                with self.subTest(run_result=run_result):
+                    with mock.patch.object(self.coh, "_run_bounded", return_value=run_result):
+                        with self.assertRaises(self.coh.CohercerError):
+                            self.coh.ensure_slot_dir(target, 1 * MIB)
+                    self.assertFalse(target.exists())
 
     def test_ensure_slot_dir_creates_only_after_check_passes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cohercer_slot_ensure_") as td:
@@ -165,9 +189,39 @@ class SlotDirSafetyTests(unittest.TestCase):
             allowed = Path(td) / "allowed" / "nested"
             with mock.patch.object(self.coh, "slot_fstype", return_value="ext4"):
                 created, pruned = self.coh.ensure_slot_dir(allowed, 1 * MIB)
-            self.assertEqual(created, allowed.resolve())
+            self.assertEqual(created, Path(os.path.realpath(allowed)))
             self.assertTrue(allowed.is_dir())
+            self.assertEqual(stat.S_IMODE(os.lstat(created).st_mode), 0o700)
             self.assertEqual(pruned, [])
+
+    def test_ensure_slot_dir_rechecks_realpath_and_fstype_after_mkdir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_slot_recheck_") as td:
+            root = Path(td)
+            real_base = root / "real"
+            real_base.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(real_base, target_is_directory=True)
+            target = alias / "slots"
+
+            # fstype flips to disallowed after mkdir
+            with mock.patch.object(self.coh, "slot_fstype", side_effect=["ext4", "tmpfs"]):
+                with self.assertRaises(self.coh.CohercerError):
+                    self.coh.ensure_slot_dir(target, 1 * MIB)
+
+            # Returns realpath (not symlink alias) when both checks pass
+            with mock.patch.object(self.coh, "slot_fstype", return_value="xfs"):
+                created, _ = self.coh.ensure_slot_dir(target, 1 * MIB)
+            self.assertEqual(created, Path(os.path.realpath(real_base / "slots")))
+
+            # realpath under /run/media/ after mkdir is refused
+            with mock.patch.object(self.coh, "slot_fstype", return_value="ext4"):
+                with mock.patch.object(
+                    self.coh.os.path,
+                    "realpath",
+                    side_effect=[str(target), "/run/media/user/ADATA/slots"],
+                ):
+                    with self.assertRaises(self.coh.CohercerError):
+                        self.coh.ensure_slot_dir(target, 1 * MIB)
 
 
 class SlotQuotaTests(unittest.TestCase):
@@ -238,6 +292,22 @@ class SlotQuotaTests(unittest.TestCase):
     def test_prune_missing_dir_is_a_no_op(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cohercer_slot_quota_missing_") as td:
             self.assertEqual(self.coh.prune_slot_dir(Path(td) / "absent", 1 * MIB), [])
+
+    def test_quota_skips_recently_modified_files_and_never_recurses(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_slot_recent_") as td:
+            root = Path(td)
+            now = time.time()
+            old = self._file(root / "cohercer-old.bin", 3 * MIB, now - 300)
+            fresh = self._file(root / "cohercer-fresh.bin", 3 * MIB, now - 10)
+            nested_dir = root / "nested"
+            nested_dir.mkdir()
+            nested_file = self._file(nested_dir / "cohercer-nested.bin", 3 * MIB, 1_000_000)
+
+            removed = self.coh.prune_slot_dir(root, 1 * MIB)
+            self.assertEqual([p.name for p in removed], [old.name])
+            self.assertFalse(old.exists())
+            self.assertTrue(fresh.exists(), "file modified in last 60s must not be pruned")
+            self.assertTrue(nested_file.exists(), "prune must never recurse into subdirectories")
 
 
 class SlotArgvAndServeTests(unittest.TestCase):
@@ -527,6 +597,74 @@ class SlotSaveRestoreTests(unittest.TestCase):
                 rc = self.coh.main(["slot", "save", "agent"])
         self.assertEqual(rc, 1)
         self.assertIn("cannot reach llama-server", err.getvalue())
+
+    def test_cmd_serve_refuses_before_pruning_when_server_is_running(self) -> None:
+        preset = self.coh.PRESETS["qwen4-35b"]
+        report = {
+            "applicable": True,
+            "fits": True,
+            "selected_n": 10,
+            "best_effort_n": 10,
+            "rows": [{"gtt_need_bytes": 0, "anon_need_bytes": 0, "hot_cpu_file_bytes": 0}],
+        }
+        with tempfile.TemporaryDirectory(prefix="cohercer_slot_running_") as td:
+            root = Path(td)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            (state_dir / "server.pid").write_text("999999\n", encoding="utf-8")
+            (state_dir / "server.json").write_text(json.dumps({"port": 8080}), encoding="utf-8")
+            slot_dir = root / "slots"
+            slot_dir.mkdir()
+            old = slot_dir / "cohercer-old.bin"
+            old.write_bytes(b"\0" * (2 * MIB))
+            os.utime(old, (1_000_000, 1_000_000))
+
+            err = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"COHERCER_STATE_DIR": str(state_dir)}),
+                mock.patch.object(
+                    self.coh, "resolve_model_and_preset",
+                    return_value=(Path("/models/fake.gguf"), preset),
+                ),
+                mock.patch.object(
+                    self.coh, "select_serve_toolchain",
+                    return_value=(Path("/opt/llama-qwen4/llama-server"), Path("/repo/libggml-xdna.so")),
+                ),
+                mock.patch.object(self.coh, "_resolve_serve_cpu_moe", return_value=(10, report)),
+                mock.patch.object(self.coh, "read_mem_available_bytes", return_value=20 * GIB),
+                mock.patch.object(self.coh, "probe_systemd_run", return_value=False),
+                mock.patch.object(self.coh, "derive_physical_core_affinity", return_value=None),
+                mock.patch.object(self.coh, "_pid_is_alive", return_value=True),
+                mock.patch.object(self.coh, "slot_fstype", return_value="ext4"),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = self.coh.main(
+                    ["serve", "--preset", "qwen4-35b", "--slot-dir", str(slot_dir), "--slot-quota-mib", "0"]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("already running", err.getvalue())
+            self.assertTrue(old.exists(), "must not prune slot_dir while server is running")
+
+    def test_cmd_slot_acquires_slot_dir_lock_when_tracked(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_slot_lock_") as td:
+            root = Path(td)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            slot_dir = root / "slots"
+            slot_dir.mkdir()
+            (state_dir / "server.json").write_text(
+                json.dumps({"host": "127.0.0.1", "port": 8080, "slot_dir": str(slot_dir)}),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.dict(os.environ, {"COHERCER_STATE_DIR": str(state_dir)}),
+                mock.patch.object(self.coh, "_http_post_json", return_value=(200, {"id_slot": 0})),
+                mock.patch.object(self.coh, "_slot_dir_lock", wraps=self.coh._slot_dir_lock) as lock_spy,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = self.coh.main(["slot", "save", "agent"])
+            self.assertEqual(rc, 0)
+            lock_spy.assert_called_once_with(Path(os.path.realpath(slot_dir)))
 
 
 if __name__ == "__main__":
