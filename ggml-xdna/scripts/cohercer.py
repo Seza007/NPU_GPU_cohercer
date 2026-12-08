@@ -10,6 +10,7 @@ Subcommands:
   harness     Configure open-source CLI/coding agent harnesses (e.g. OpenCode).
   status      Inspect running server health, memory pressure, and NPU telemetry.
   stop        Gracefully stop a running server so ggml-xdna flushes stats.json.
+  slot        Save or restore a llama-server KV slot (requires serve --slot-dir).
   chat        OpenAI-compatible /v1/chat/completions client (single-shot or REPL).
 
 Stdlib-only Python 3.10+. No third-party packages required.
@@ -19,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
+import contextlib
 import dataclasses
 import datetime as _dt
+import fcntl
 import importlib.util
 import json
 import math
@@ -31,6 +34,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -54,6 +58,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "moe": False,
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
+        # WP-O5: KV slot persistence stays off until K-S1 passes.
+        "slot_dir": None,
     },
     "9b": {
         "name": "9b",
@@ -68,6 +74,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "xdna": False,
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
+        "slot_dir": None,
     },
     "9b-npu": {
         "name": "9b-npu",
@@ -82,6 +89,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "xdna": True,
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
+        "slot_dir": None,
     },
     "inkling": {
         "name": "inkling", "preferred_filename": "Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf",
@@ -103,6 +111,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "ubatch": 512, "batch": 2048, "flash_attn": "on", "xdna": True,
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
+        "slot_dir": None,
     },
     "qwen4-35b": {
         "name": "qwen4-35b",
@@ -136,6 +145,13 @@ PRESETS: dict[str, dict[str, Any]] = {
         "alias": "qwen4-35b-a3b",
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
+        "slot_dir": None,
+        # WP-O5: qwen4exp keeps recurrent (GDN) state in 30 of its 40 layers, so
+        # slot restore needs context checkpoints. Pinned to llama.cpp's upstream
+        # default of 32 (-ctxcp/--ctx-checkpoints in ~/llama.cpp-qwen4
+        # common/arg.cpp:1689; n_ctx_checkpoints = 32 in common/common.h:662).
+        # Emitted only while slot persistence is enabled.
+        "ctx_checkpoints": 32,
     },
 }
 
@@ -305,6 +321,21 @@ INKLING_TUNING_FLAGS: tuple[tuple[str, str], ...] = (
     ("cpu_strict_batch", "--cpu-strict-batch"),
     ("flash_attn", "--flash-attn"),
 )
+
+# WP-O5 (T3 KV persistence): llama-server --slot-save-path + /slots/0?action=save|restore.
+# Slot files are writes, so they must land on a POSIX filesystem: §7.2.8 forbids
+# writing to the ADATA SSD, which is ntfs3 under /run/media.
+SLOT_DIR_DEFAULT = "~/.cache/cohercer/slots"
+SLOT_QUOTA_MIB_DEFAULT = 4096
+SLOT_FILE_PREFIX = "cohercer-"
+SLOT_FILE_SUFFIX = ".bin"
+SLOT_FILE_GLOB = f"{SLOT_FILE_PREFIX}*{SLOT_FILE_SUFFIX}"
+SLOT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SLOT_ALLOWED_FSTYPES: frozenset[str] = frozenset({"ext4", "xfs", "btrfs"})
+SLOT_REFUSED_FSTYPES: frozenset[str] = frozenset({"ntfs3", "ntfs", "fuseblk", "exfat", "vfat"})
+SLOT_PRUNE_MIN_AGE_SECONDS = 60.0
+SLOT_LOCK_FILENAME = ".cohercer-slot.lock"
+ADATA_MOUNT_PREFIX = "/run/media/"
 
 
 class CohercerError(RuntimeError):
@@ -509,6 +540,210 @@ def get_cache_dir() -> Path:
     if env_cache:
         return Path(env_cache).expanduser()
     return Path.home() / ".cache" / "ggml-xdna"
+
+
+# ---------------------------------------------------------------------------
+# KV slot persistence helpers (WP-O5)
+# ---------------------------------------------------------------------------
+def default_slot_dir() -> Path:
+    """Default cohercer KV slot directory (``--slot-dir`` with no path)."""
+    return Path(SLOT_DIR_DEFAULT).expanduser()
+
+
+def slot_fstype(path: str | Path) -> str | None:
+    """Filesystem type backing ``path`` via ``findmnt -n -o FSTYPE -T`` (mockable).
+
+    ``findmnt -T`` needs an existing path, so probe the nearest existing ancestor:
+    the slot directory is checked before it is created. Returns ``None`` when
+    findmnt cannot answer.
+    """
+    probe = Path(path).expanduser()
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    code, out, _err = _run_bounded(["findmnt", "-n", "-o", "FSTYPE", "-T", str(probe)])
+    if code != 0:
+        return None
+    for line in out.splitlines():
+        text = line.strip()
+        if text:
+            return text
+    return None
+
+
+def _slot_path_under_adata(path: str | Path) -> bool:
+    text = os.path.abspath(os.path.expanduser(str(path)))
+    return text == ADATA_MOUNT_PREFIX.rstrip("/") or text.startswith(ADATA_MOUNT_PREFIX)
+
+
+def _validate_slot_fstype(fstype: str | None, path: str | Path) -> None:
+    if fstype is None or not fstype.strip():
+        raise CohercerError(
+            f"refusing slot directory {path}: could not determine filesystem type via findmnt "
+            f"(allowed: {', '.join(sorted(SLOT_ALLOWED_FSTYPES))})"
+        )
+    normalized = fstype.strip().lower()
+    if normalized not in SLOT_ALLOWED_FSTYPES:
+        raise CohercerError(
+            f"refusing slot directory {path}: filesystem {fstype!r} is not allowed for KV slots "
+            f"(allowed: {', '.join(sorted(SLOT_ALLOWED_FSTYPES))})"
+        )
+
+
+def check_slot_dir(path: str | Path) -> Path:
+    """Validate slot directory path and filesystem without creating it.
+
+    Refuses ``/run/media/`` (including via symlinks) and any filesystem not in
+    :data:`SLOT_ALLOWED_FSTYPES` (failing closed if ``findmnt`` cannot answer).
+    """
+    raw = os.path.abspath(os.path.expanduser(str(path)))
+    resolved = os.path.realpath(raw)
+    for candidate in (raw, resolved):
+        if _slot_path_under_adata(candidate):
+            raise CohercerError(
+                f"refusing slot directory {path}: {ADATA_MOUNT_PREFIX} is the ADATA SSD mount, "
+                "which §7.2.8 keeps read-only; use an ext4/xfs/btrfs path such as ~/.cache/cohercer/slots"
+            )
+    _validate_slot_fstype(slot_fstype(resolved), path)
+    return Path(resolved)
+
+
+def _is_slot_bin_name(name: str) -> bool:
+    return (
+        name.startswith(SLOT_FILE_PREFIX)
+        and name.endswith(SLOT_FILE_SUFFIX)
+        and len(name) >= len(SLOT_FILE_PREFIX) + len(SLOT_FILE_SUFFIX)
+    )
+
+
+@contextlib.contextmanager
+def _slot_dir_lock(slot_dir: Path):
+    """Acquire an exclusive advisory lock on ``slot_dir/.cohercer-slot.lock``."""
+    lock_path = slot_dir / SLOT_LOCK_FILENAME
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def prune_slot_dir(
+    slot_dir: str | Path,
+    quota_bytes: int,
+    *,
+    min_age_seconds: float = SLOT_PRUNE_MIN_AGE_SECONDS,
+) -> list[Path]:
+    """Delete only ``cohercer-*.bin`` regular files, oldest mtime first, until under quota.
+
+    Skips symlinks, non-regular files, subdirectories (never recurses), and files
+    modified within ``min_age_seconds`` (default 60 s).
+    """
+    directory = Path(slot_dir)
+    try:
+        if not stat.S_ISDIR(os.lstat(directory).st_mode):
+            return []
+    except OSError:
+        return []
+
+    removed: list[Path] = []
+    with _slot_dir_lock(directory):
+        entries: list[tuple[float, str, int, Path]] = []
+        try:
+            with os.scandir(directory) as it:
+                for entry in it:
+                    if not _is_slot_bin_name(entry.name):
+                        continue
+                    candidate = directory / entry.name
+                    try:
+                        file_stat = os.lstat(candidate)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(file_stat.st_mode):
+                        entries.append((file_stat.st_mtime, entry.name, file_stat.st_size, candidate))
+        except OSError:
+            return []
+
+        total = sum(entry[2] for entry in entries)
+        now = time.time()
+        for mtime, _name, size, path in sorted(entries):
+            if total <= quota_bytes:
+                break
+            if now - mtime < min_age_seconds:
+                continue
+            try:
+                cur_stat = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(cur_stat.st_mode):
+                continue
+            if time.time() - cur_stat.st_mtime < min_age_seconds:
+                continue
+            try:
+                os.unlink(path)
+            except OSError:
+                continue
+            total -= size
+            removed.append(path)
+    return removed
+
+
+def ensure_slot_dir(path: str | Path, quota_bytes: int) -> tuple[Path, list[Path]]:
+    """Validate the slot directory, create it (0o700), re-verify realpath, and prune."""
+    pre_checked = check_slot_dir(path)
+    pre_checked.mkdir(parents=True, mode=0o700, exist_ok=True)
+    real_dir = Path(os.path.realpath(pre_checked))
+    try:
+        dir_stat = os.lstat(real_dir)
+    except OSError as exc:
+        raise CohercerError(f"slot directory {real_dir} is inaccessible: {exc}") from exc
+    if not stat.S_ISDIR(dir_stat.st_mode):
+        raise CohercerError(f"refusing slot directory {path}: {real_dir} is not a directory")
+    if _slot_path_under_adata(real_dir):
+        raise CohercerError(
+            f"refusing slot directory {path}: resolved path {real_dir} is under {ADATA_MOUNT_PREFIX}"
+        )
+    _validate_slot_fstype(slot_fstype(real_dir), real_dir)
+    return real_dir, prune_slot_dir(real_dir, quota_bytes)
+
+
+def resolve_slot_dir(
+    cli_value: str | Path | None,
+    preset: dict[str, Any] | None,
+) -> Path | None:
+    """Resolve ``--slot-dir`` (bare flag means the default) or a preset key.
+
+    ``None`` keeps KV slot persistence off, which is the default until K-S1 passes.
+    """
+    value = cli_value if cli_value is not None else (preset.get("slot_dir") if preset else None)
+    if value is None:
+        return None
+    text = str(value).strip()
+    return Path(text).expanduser() if text else default_slot_dir()
+
+
+def validate_slot_name(name: str) -> str:
+    """Reject names that could escape the slot store or confuse the quota glob."""
+    if not SLOT_NAME_RE.fullmatch(name):
+        raise CohercerError(
+            f"invalid slot name {name!r}: use 1-64 characters from [A-Za-z0-9_-]"
+        )
+    return name
+
+
+def build_slot_request(
+    action: str,
+    name: str,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+) -> tuple[str, dict[str, str]]:
+    """Build the ``/slots/0?action=save|restore`` URL and JSON body for a slot."""
+    if action not in ("save", "restore"):
+        raise CohercerError(f"unknown slot action {action!r}; use save or restore")
+    filename = f"{SLOT_FILE_PREFIX}{validate_slot_name(name)}{SLOT_FILE_SUFFIX}"
+    return f"http://{host}:{int(port)}/slots/0?action={action}", {"filename": filename}
 
 
 def is_moe_model_mode(preset: dict[str, Any] | None, model_path: str | Path | None = None) -> bool:
@@ -2485,6 +2720,8 @@ def build_serve_command(
     op_offload: bool | None = None,
     moe_cache_mib: int = 0,
     moe_cache_cpu_share: float | None = None,
+    slot_save_path: str | Path | None = None,
+    ctx_checkpoints: int | None = None,
 ) -> dict[str, Any]:
     """Build exact llama-server argv and GGML_XDNA_* environment for hybrid Vulkan0+XDNA0 serving."""
     sdir = Path(state_dir)
@@ -2552,6 +2789,12 @@ def build_serve_command(
         argv.extend(["--reasoning", reasoning])
     if reasoning_format:
         argv.extend(["--reasoning-format", reasoning_format])
+    # WP-O5: KV slot persistence is opt-in (--slot-dir); both flags stay absent
+    # when it is off so stock launches are byte-identical.
+    if slot_save_path is not None:
+        argv.extend(["--slot-save-path", str(slot_save_path)])
+    if ctx_checkpoints is not None:
+        argv.extend(["--ctx-checkpoints", str(int(ctx_checkpoints))])
     if extra_args:
         for item in extra_args:
             if item == "--mlock" and not allow_mlock:
@@ -3261,6 +3504,33 @@ def _http_get_json(url: str, timeout: float = 2.0) -> tuple[int | None, Any]:
         return None, None
 
 
+def _http_post_json(url: str, payload: dict[str, Any], timeout: float = 30.0) -> tuple[int | None, Any]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            try:
+                return resp.status, json.loads(body)
+            except json.JSONDecodeError:
+                return resp.status, body
+    except urllib.error.HTTPError as err:
+        code = err.code
+        try:
+            body = err.read().decode("utf-8", errors="replace")
+        except (OSError, ValueError):
+            body = None
+        err.close()
+        return code, body
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return None, None
+
+
 def _tail_file(path: Path, lines: int = 30) -> str:
     if not path.is_file():
         return ""
@@ -3675,9 +3945,10 @@ def _moe_guard_needs(
     else:
         idx = int(moe_report.get("best_effort_n", 0))
     row = rows[idx]
+    anon_need = row["anon_need_bytes"] if "anon_need_bytes" in row else row["ram_need_bytes"]
     return (
         int(row["gtt_need_bytes"]),
-        int(row.get("anon_need_bytes", row["ram_need_bytes"])),
+        int(anon_need),
         int(row.get("hot_cpu_file_bytes", row.get("file_backed_bytes", 0))),
     )
 
@@ -3806,6 +4077,35 @@ def cmd_serve(args: argparse.Namespace) -> int:
     no_repack_arg = bool(preset and preset.get("no_repack"))
     fit_arg = str(preset["fit"]) if (preset and preset.get("fit") is not None) else ("off" if moe_mode else None)
 
+    # WP-O5: KV slot persistence is off unless --slot-dir (or a preset slot_dir) is set.
+    slot_dir: Path | None = None
+    slot_ctx_checkpoints: int | None = None
+    resolved_slot_dir = resolve_slot_dir(getattr(args, "slot_dir", None), preset)
+    if resolved_slot_dir is not None:
+        quota_mib = int(getattr(args, "slot_quota_mib", SLOT_QUOTA_MIB_DEFAULT))
+        if quota_mib < 0:
+            raise CohercerError(f"--slot-quota-mib must be non-negative, got {quota_mib}")
+        if args.dry_run:
+            # Validate without creating or pruning anything.
+            slot_dir = check_slot_dir(resolved_slot_dir)
+            notices.append(
+                f"slot persistence: {slot_dir} (quota {quota_mib} MiB; created on launch)"
+            )
+        else:
+            running_pid, running_meta = _read_server_state(state_dir)
+            if running_pid is not None and _pid_is_alive(running_pid):
+                existing_port = running_meta.get("port") if running_meta else None
+                raise CohercerError(
+                    f"llama-server is already running (PID {running_pid}, port={existing_port}). "
+                    f"Run './cohercer stop' first."
+                )
+            slot_dir, pruned = ensure_slot_dir(resolved_slot_dir, quota_mib * _MIB)
+            if pruned:
+                notices.append(
+                    f"slot quota: removed {len(pruned)} old slot file(s) from {slot_dir}"
+                )
+        slot_ctx_checkpoints = preset.get("ctx_checkpoints") if preset else None
+
     plan = build_serve_command(
         llama_server=llama_server,
         model_path=model_path,
@@ -3840,6 +4140,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         op_offload=(preset.get("op_offload") if preset else None),
         moe_cache_mib=moe_cache_mib,
         moe_cache_cpu_share=moe_cache_cpu_share,
+        slot_save_path=slot_dir,
+        ctx_checkpoints=slot_ctx_checkpoints,
     )
     if moe_mode or requires_mmap:
         guard_warnings.extend(
@@ -3972,6 +4274,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "alias": alias,
             "env": plan["env"],
             "argv": plan["argv"],
+            "slot": {
+                "dir": str(slot_dir) if slot_dir is not None else None,
+                "quota_mib": int(getattr(args, "slot_quota_mib", SLOT_QUOTA_MIB_DEFAULT)),
+                "ctx_checkpoints": slot_ctx_checkpoints,
+            },
             "guard": {
                 "systemd_used": guarded.systemd_used,
                 "calibrate": guard_calibrate,
@@ -4040,6 +4347,20 @@ def cmd_serve(args: argparse.Namespace) -> int:
         for key in XDNA_ENV_KEYS:
             child_env.pop(key, None)
 
+    if slot_dir is not None:
+        real_slot = Path(os.path.realpath(slot_dir))
+        try:
+            slot_stat = os.lstat(real_slot)
+        except OSError as exc:
+            raise CohercerError(f"slot directory {slot_dir} is inaccessible before launch: {exc}") from exc
+        if real_slot != slot_dir or not stat.S_ISDIR(slot_stat.st_mode):
+            raise CohercerError(f"slot directory {slot_dir} changed before launch; aborting")
+        if _slot_path_under_adata(real_slot):
+            raise CohercerError(
+                f"refusing slot directory {slot_dir}: resolved path {real_slot} is under {ADATA_MOUNT_PREFIX}"
+            )
+        _validate_slot_fstype(slot_fstype(real_slot), real_slot)
+
     def _write_state(proc_pid: int) -> None:
         pid_file.write_text(f"{proc_pid}\n", encoding="utf-8")
         meta_payload = {
@@ -4055,6 +4376,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "ngl": ngl,
             "kv_type": kv_type,
             "stats_out": str(stats_file),
+            "slot_dir": str(slot_dir) if slot_dir is not None else None,
             "log_file": str(log_file) if args.daemon else None,
             "cmd": plan["argv"],
             "started_at": _dt.datetime.now(tz=_dt.timezone.utc).isoformat(),
@@ -4323,6 +4645,55 @@ def cmd_stop(args: argparse.Namespace) -> int:
         _print_stats_summary(stats)
     else:
         print(f"No stats file written at {stats_path}.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: slot (WP-O5 KV slot save/restore)
+# ---------------------------------------------------------------------------
+def _resolve_server_endpoint(host_arg: str | None, port_arg: int | None) -> tuple[str, int]:
+    """Host/port resolution shared with ``status``: CLI, then tracked state, then defaults."""
+    _pid, meta = _read_server_state(get_state_dir())
+    host = host_arg or (meta.get("host") if meta else None) or "127.0.0.1"
+    port = port_arg or (meta.get("port") if meta else None) or 8080
+    return str(host), int(port)
+
+
+def cmd_slot(args: argparse.Namespace) -> int:
+    action = args.slot_action
+    host, port = _resolve_server_endpoint(args.host, args.port)
+    url, payload = build_slot_request(action, args.name, host=host, port=port)
+    _pid, meta = _read_server_state(get_state_dir())
+    tracked_slot_dir = meta.get("slot_dir") if isinstance(meta, dict) else None
+    lock_ctx: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
+    if tracked_slot_dir:
+        slot_path = Path(os.path.realpath(tracked_slot_dir))
+        try:
+            if stat.S_ISDIR(os.lstat(slot_path).st_mode):
+                lock_ctx = _slot_dir_lock(slot_path)
+        except OSError:
+            pass
+    with lock_ctx:
+        code, body = _http_post_json(url, payload, timeout=float(args.timeout))
+    if code is None:
+        raise CohercerError(
+            f"cannot reach llama-server at http://{host}:{port} (start it with ./cohercer serve)"
+        )
+    if code != 200:
+        detail = body if isinstance(body, str) else json.dumps(body)
+        raise CohercerError(f"slot {action} failed (HTTP {code}): {detail}")
+    result = {
+        "schema": "cohercer/slot/v1",
+        "action": action,
+        "name": payload["filename"],
+        "url": url,
+        "http": code,
+        "response": body,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"slot {action} ok (HTTP {code}): {payload['filename']} -> {url}")
     return 0
 
 
@@ -4712,6 +5083,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--moe-cache-cpu-share", type=float, default=None,
         help="Share of moe-cache misses the CPU computes, 0..1 (llama.cpp --moe-cache-cpu-share; default: preset, else 0.0).",
     )
+    p_srv.add_argument(
+        "--slot-dir",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="Enable KV slot persistence in PATH (llama-server --slot-save-path; "
+        "default: ~/.cache/cohercer/slots/ when given without a value). Off unless set.",
+    )
+    p_srv.add_argument(
+        "--slot-quota-mib",
+        type=int,
+        default=SLOT_QUOTA_MIB_DEFAULT,
+        metavar="MIB",
+        help=f"Prune cohercer-*.bin slot files to this total before launch (default: {SLOT_QUOTA_MIB_DEFAULT}).",
+    )
     p_srv.add_argument("--force", action="store_true", default=False, help="Override live MemAvailable and GTT OOM preflight checks.")
     p_srv.add_argument(
         "--strict-preflight", action="store_true",
@@ -4784,6 +5171,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--no-think", action="store_true", help="Set chat_template_kwargs.enable_thinking=false.")
     p_chat.add_argument("--json", action="store_true", help="Emit raw JSON response in single-shot mode.")
     p_chat.set_defaults(func=cmd_chat)
+
+    p_slot = sub.add_parser(
+        "slot",
+        help="Save or restore a llama-server KV slot (WP-O5; requires serve --slot-dir).",
+    )
+    slot_sub = p_slot.add_subparsers(dest="slot_action", required=True)
+    for action in ("save", "restore"):
+        p_action = slot_sub.add_parser(
+            action,
+            help=f"POST /slots/0?action={action} with cohercer-<name>.bin.",
+        )
+        p_action.add_argument(
+            "name", help="Slot name: 1-64 characters from [A-Za-z0-9_-] (stored as cohercer-<name>.bin)."
+        )
+        p_action.add_argument("--host", default=None, help="Server host (default: tracked state or 127.0.0.1).")
+        p_action.add_argument("--port", type=int, default=None, help="Server port (default: tracked state or 8080).")
+        p_action.add_argument("--timeout", type=float, default=60.0, help="HTTP timeout in seconds (default: 60).")
+        p_action.add_argument("--json", action="store_true", help="Emit JSON output.")
+        p_action.set_defaults(func=cmd_slot)
 
     return parser
 
