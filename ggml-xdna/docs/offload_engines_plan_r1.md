@@ -533,3 +533,13 @@ Merges `offload_engines_debate.md` `### [SKEPTIC] FINAL` and its corrections add
 2. Wave 1 after D-O0 (ADATA SSD attached) and ~1.2 GiB more MemAvailable: K-S1, then K-C1, then K-W1.
 
 FINAL MERGED
+
+## 10. Wave 0 results (2026-12-08)
+
+- **WP-O1 moe-cache wiring: merged.** `cohercer` exposes `--moe-cache-mib`, `--moe-cache-cpu-share`, and `--pair-search`; passthrough and GTT accounting include the 64 MiB staging ring. K-C1 uses `llama-server` or `llama-cli`, since `llama-bench` lacks the flags. Cache stats print once at graceful shutdown; `LLAMA_MOE_CACHE_TRACE` records per-lookup data. Batches above 32 tokens bypass the cache, so prefill/perplexity are cache-free. For MTP `blk.40`, use `--n-cpu-moe 41`; merged `gate_up` changes per-expert sizing, and decode stats are in the `ubatch <= 8` bucket.
+- **WP-O3 warm-experts: merged** (`--warm-experts`, `warm_ranges.py`).
+- **WP-O5 slot persistence: pending merge** (`t3/add-kv-slot-persistence`). Review found llama.cpp slot save covers Qwen4 attention, recurrent, and indexer state; K-S1 is feasible.
+- **K-V1: killed.** File-backed Vulkan host import was refused with `VK_ERROR_INVALID_EXTERNAL_HANDLE`; anonymous import charged 100% to GTT. D-O2 is closed.
+- **K-N1 / T8 / T19:** NVMe sequential read measured **1.86 GB/s**. T8 remains dead; T19 has an estimated **~4.7×** raw load-time gain over USB, gated by D-O3.
+- **WP-O9 / WP-O14:** `iq2_s`, `iq3_s`, `iq3_xxs`, and `iq4_xs` decode kernels are AVX2-only. Defer WP-O14 until after K-C1.
+- **Run gates:** `MemAvailable` was **18.36 GiB**; the memory gate is likely met. The ADATA SSD remains unplugged, so model runs remain queued behind the SSD gate.
