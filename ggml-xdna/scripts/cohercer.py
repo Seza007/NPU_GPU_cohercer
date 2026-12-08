@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import signal
 import struct
@@ -1229,6 +1230,13 @@ def parse_gguf_metadata(path: str | Path, with_tensors: bool = False) -> dict[st
                 metadata[key] = val
 
         tensors = _read_gguf_tensor_infos(fh, n_tensors, p) if with_tensors else None
+        data_offset: int | None = None
+        if tensors is not None:
+            alignment = int(metadata.get("general.alignment", 32) or 32)
+            data_offset = (fh.tell() + alignment - 1) // alignment * alignment
+            for t in tensors:
+                t["file_offset"] = data_offset + int(t["offset"])
+                t["path"] = str(p)
 
     result: dict[str, Any] = {
         "path": str(p),
@@ -1239,6 +1247,7 @@ def parse_gguf_metadata(path: str | Path, with_tensors: bool = False) -> dict[st
         "metadata": metadata,
     }
     if tensors is not None:
+        result["data_offset"] = data_offset
         result["tensors"] = tensors
     return result
 
@@ -1265,7 +1274,7 @@ def _read_gguf_tensor_infos(fh: Any, n_tensors: int, path: Path) -> list[dict[st
         if n_dims > 4:
             raise GgufMetadataError(f"{path}: tensor {name!r} has implausible n_dims={n_dims}")
         dims = list(struct.unpack(f"<{n_dims}Q", _read_exact(fh, 8 * n_dims)))
-        type_id, _offset = struct.unpack("<IQ", _read_exact(fh, 12))
+        type_id, offset = struct.unpack("<IQ", _read_exact(fh, 12))
         nbytes = ggml_tensor_nbytes(type_id, dims)
         tensors.append({
             "name": name,
@@ -1273,6 +1282,7 @@ def _read_gguf_tensor_infos(fh: Any, n_tensors: int, path: Path) -> list[dict[st
             "type_id": type_id,
             "type": GGML_TYPE_LAYOUT[type_id][0],
             "nbytes": nbytes,
+            "offset": offset,
         })
     return tensors
 
@@ -3891,7 +3901,35 @@ def cmd_serve(args: argparse.Namespace) -> int:
         limits,
         use_systemd=probe_systemd_run(),
     )
-    plan["argv"] = list(guarded.argv)
+    argv_list = list(guarded.argv)
+    if getattr(args, "warm_experts", False):
+        warm_script = Path(__file__).resolve().parent / "warm_ranges.py"
+        warm_n = 0
+        # TODO(WP-O1 merge): use effective_n_cpu_moe
+        if n_cpu_moe == CPU_MOE_ALL and moe_report is not None:
+            warm_n = int(moe_report["n_layer"])
+        elif n_cpu_moe is not None:
+            warm_n = int(n_cpu_moe)
+        health_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+        warm_cmd = [
+            "python3",
+            str(warm_script),
+            str(model_path),
+            "--n-cpu-moe",
+            str(warm_n),
+        ]
+        if preset and preset.get("load_mtp") and moe_report is not None:
+            warm_cmd.extend(["--mtp-layer", str(int(moe_report["n_layer"]))])
+        warm_cmd.extend(["--wait-health", f"http://{health_host}:{int(args.port)}/health"])
+        quoted_warm = " ".join(shlex.quote(part) for part in warm_cmd)
+        for idx in range(len(argv_list) - 2):
+            if argv_list[idx] == "sh" and argv_list[idx + 1] == "-c":
+                script = argv_list[idx + 2]
+                if "&& exec \"$@\"" in script:
+                    prefix = script.split("&& exec \"$@\"", 1)[0].rstrip()
+                    argv_list[idx + 2] = f'{prefix} && {{ {quoted_warm} & exec "$@"; }}'
+                break
+    plan["argv"] = argv_list
     if not guarded.systemd_used and guarded.fallback_reason:
         notices.append(guarded.fallback_reason)
 
@@ -4149,6 +4187,73 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find_scope_warm_ranges_pids(
+    server_pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> list[int]:
+    """Return PIDs in ``server_pid``'s cgroup whose cmdline contains ``warm_ranges.py``."""
+    try:
+        cg_lines = (proc_root / str(server_pid) / "cgroup").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+
+    rel_path: str | None = None
+    for line in cg_lines:
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0":
+            rel_path = parts[2].strip()
+            break
+    if not rel_path or rel_path == "/":
+        return []
+
+    cgroup_dir = cgroup_root / rel_path.lstrip("/")
+    try:
+        proc_lines = (cgroup_dir / "cgroup.procs").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+
+    matches: list[int] = []
+    self_pid = os.getpid()
+    for raw in proc_lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            cand = int(raw)
+        except ValueError:
+            continue
+        if cand in (server_pid, self_pid):
+            continue
+        try:
+            cmdline = (proc_root / str(cand) / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"warm_ranges.py" in cmdline:
+            matches.append(cand)
+    return matches
+
+
+def _terminate_scope_warm_ranges(
+    server_pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> list[int]:
+    """SIGTERM any ``warm_ranges.py`` helper in ``server_pid``'s scope cgroup."""
+    killed: list[int] = []
+    for helper_pid in _find_scope_warm_ranges_pids(
+        server_pid, proc_root=proc_root, cgroup_root=cgroup_root
+    ):
+        try:
+            os.kill(helper_pid, signal.SIGTERM)
+            killed.append(helper_pid)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return killed
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     state_dir = get_state_dir()
     pid_file = state_dir / "server.pid"
@@ -4163,11 +4268,17 @@ def cmd_stop(args: argparse.Namespace) -> int:
             _print_stats_summary(stats)
         return 0
 
+    helper_pids = _find_scope_warm_ranges_pids(pid)
     print(f"Stopping llama-server (PID {pid}) with SIGTERM...")
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
+    for helper_pid in helper_pids:
+        try:
+            os.kill(helper_pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
 
     deadline = time.monotonic() + float(args.timeout)
     while time.monotonic() < deadline:
@@ -4599,6 +4710,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument(
         "--guard-strict", action="store_true", default=False,
         help="Launch guard: turn dense mode §7.1 gate misses into refusals (unless --force).",
+    )
+    p_srv.add_argument(
+        "--warm-experts", action="store_true", default=False,
+        help="Warm CPU MoE expert byte ranges into page cache inside the server scope after /health.",
     )
     p_srv.add_argument("--dry-run", action="store_true", help="Print resolved env and command without launching.")
     p_srv.add_argument("--json", action="store_true", help="Emit JSON output (for --dry-run / --daemon).")

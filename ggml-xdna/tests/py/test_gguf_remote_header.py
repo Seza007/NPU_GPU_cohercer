@@ -336,6 +336,27 @@ class TestQwen4HeaderFixtures(unittest.TestCase):
         )
         self.assertEqual(s["remote_file_size_bytes"], 27919995168)
 
+    def test_tensor_json_schema_unchanged(self):
+        mod = _load_remote_header()
+        body = _build_synthetic_gguf(
+            {"general.architecture": "qwen4exp"},
+            [("output.weight", F32, [4, 8])],
+        )
+        fake = _FakeHttpResponse(
+            body,
+            status=206,
+            headers={"Content-Range": f"bytes 0-{len(body) - 1}/{len(body)}"},
+        )
+        with mock.patch("urllib.request.urlopen", return_value=fake):
+            payload = mod.fetch_remote_gguf_header("https://example.invalid/model.gguf", max_bytes=4096)
+
+        self.assertNotIn("data_offset", payload)
+        self.assertEqual(len(payload["tensors"]), 1)
+        self.assertEqual(
+            set(payload["tensors"][0].keys()),
+            {"name", "dims", "type_id", "type", "nbytes"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
