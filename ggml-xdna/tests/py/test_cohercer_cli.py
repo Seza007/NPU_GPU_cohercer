@@ -1410,5 +1410,92 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
             self.assertEqual(self.coh._find_preset_gguf(preset, [mdir]), iq2)
 
 
+class CohercerMoeCacheCliTests(unittest.TestCase):
+    """WP-O1: ``--moe-cache-mib`` / ``--moe-cache-cpu-share`` wiring."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.coh = _load_cohercer()
+
+    def test_presets_default_the_cache_off(self) -> None:
+        for name, preset in self.coh.PRESETS.items():
+            self.assertEqual(preset["moe_cache_mib"], 0, name)
+            self.assertIsNone(preset["moe_cache_cpu_share"], name)
+
+    def _argv(self, **kw) -> list[str]:
+        return self.coh.build_serve_command(
+            "llama-server", "m.gguf", "b.so", Path("/tmp/state"), 99, 1024, **kw
+        )["argv"]
+
+    def test_argv_carries_cache_flags_only_when_set(self) -> None:
+        self.assertNotIn("--moe-cache-mib", self._argv())
+        self.assertNotIn("--moe-cache-cpu-share", self._argv())
+        # A share without a size emits nothing: the cache is off at mib 0.
+        self.assertNotIn("--moe-cache-cpu-share", self._argv(moe_cache_cpu_share=0.5))
+
+        argv = self._argv(moe_cache_mib=960)
+        self.assertEqual(argv[argv.index("--moe-cache-mib") + 1], "960")
+        self.assertNotIn("--moe-cache-cpu-share", argv)
+
+        argv = self._argv(moe_cache_mib=960, moe_cache_cpu_share=0.5)
+        self.assertTrue(_has_pair(argv, "--moe-cache-mib", "960"))
+        self.assertTrue(_has_pair(argv, "--moe-cache-cpu-share", "0.5"))
+        self.assertTrue(_has_pair(self._argv(moe_cache_mib=400, moe_cache_cpu_share=1), "--moe-cache-cpu-share", "1"))
+        self.assertTrue(_has_pair(self._argv(moe_cache_mib=400, moe_cache_cpu_share=0), "--moe-cache-cpu-share", "0"))
+
+    def test_passthrough_cache_flag_wins(self) -> None:
+        argv = self._argv(moe_cache_mib=960, extra_args=["--moe-cache-mib", "1200"])
+        self.assertEqual(argv.count("--moe-cache-mib"), 1)
+        self.assertEqual(argv[argv.index("--moe-cache-mib") + 1], "1200")
+
+    def test_cli_overrides_preset(self) -> None:
+        preset = dict(self.coh.PRESETS["qwen4-35b"], moe_cache_mib=400, moe_cache_cpu_share=0.25)
+        self.assertEqual(self.coh.resolve_moe_cache(preset, None, None), (400, 0.25))
+        self.assertEqual(self.coh.resolve_moe_cache(preset, 960, 0.5), (960, 0.5))
+        self.assertEqual(self.coh.resolve_moe_cache(preset, 960, None), (960, 0.25))
+        # A preset override of the share also wins over the preset default.
+        self.assertEqual(self.coh.resolve_moe_cache(preset, None, 1.0), (400, 1.0))
+        self.assertEqual(self.coh.resolve_moe_cache(None, None, None, env={}), (0, None))
+        # Passthrough 0 overrides preset and env; env overrides inactive preset (0).
+        self.assertEqual(
+            self.coh.resolve_moe_cache(preset, None, None, extra_args=["--moe-cache-mib=0"], env={}),
+            (0, 0.25),
+        )
+        self.assertEqual(
+            self.coh.resolve_moe_cache(
+                None, None, None,
+                env={"LLAMA_ARG_MOE_CACHE_MIB": "1920", "LLAMA_ARG_MOE_CACHE_CPU_SHARE": "0.75"},
+            ),
+            (1920, 0.75),
+        )
+        self.assertEqual(
+            self.coh.resolve_moe_cache(
+                None, 960, 0.25,
+                extra_args=["--moe-cache-mib", "1200", "--moe-cache-cpu-share=0.5"],
+                env={"LLAMA_ARG_MOE_CACHE_MIB": "400", "LLAMA_ARG_MOE_CACHE_CPU_SHARE": "0.1"},
+            ),
+            (1200, 0.5),
+        )
+
+    def test_invalid_cpu_share_is_rejected(self) -> None:
+        for bad in (-0.1, 1.5, 2, "x"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(self.coh.CohercerError):
+                    self.coh.resolve_moe_cache(None, 960, bad)
+        self.assertEqual(self.coh._coerce_moe_cache_cpu_share(None), None)
+        self.assertEqual(self.coh._coerce_moe_cache_cpu_share("0.5"), 0.5)
+
+    def test_negative_mib_is_rejected(self) -> None:
+        with self.assertRaises(self.coh.CohercerError):
+            self.coh.resolve_moe_cache(None, -960, None)
+
+    def test_parser_accepts_the_cache_flags(self) -> None:
+        parser = self.coh.build_parser()
+        for sub in ("serve", "preflight"):
+            args = parser.parse_args([sub, "--moe-cache-mib", "960", "--moe-cache-cpu-share", "0.5"])
+            self.assertEqual((args.moe_cache_mib, args.moe_cache_cpu_share), (960, 0.5), sub)
+        self.assertTrue(parser.parse_args(["preflight", "--pair-search"]).pair_search)
+
+
 if __name__ == "__main__":
     unittest.main()
