@@ -9,6 +9,7 @@ set(LLAMA_CPP_DIR "$ENV{HOME}/llama.cpp" CACHE PATH "Path to llama.cpp source tr
 set(LLAMA_BUILD_BIN_DIR "${LLAMA_CPP_DIR}/build/bin" CACHE PATH "Path to llama.cpp build/bin libraries")
 option(GGML_XDNA_ENABLE_XRT "Enable XRT / amdxdna NPU support" ON)
 option(GGML_XDNA_ALLOW_ABI_DRIFT "Allow building against a llama.cpp commit outside GGML_XDNA_ALLOWED_LLAMA_COMMITS" OFF)
+option(GGML_XDNA_BUILD_VK_PROBE "Build standalone Vulkan host-pointer K-V1 probe" OFF)
 set(GGML_XDNA_V2_SANITIZE "off" CACHE STRING "Sanitizer for v2 tests (off, address, thread)")
 set_property(CACHE GGML_XDNA_V2_SANITIZE PROPERTY STRINGS "off" "address" "thread")
 
@@ -226,6 +227,14 @@ target_link_libraries(xdna-probe PRIVATE
 set_target_properties(xdna-probe PROPERTIES
     BUILD_RPATH "/usr/lib"
 )
+
+# Optional K-V1 Vulkan host-pointer import probe (default OFF)
+if(GGML_XDNA_BUILD_VK_PROBE)
+    find_package(Vulkan REQUIRED)
+    add_executable(vk-hostptr-probe tools/vk-hostptr-probe.c)
+    target_link_libraries(vk-hostptr-probe PRIVATE Vulkan::Vulkan)
+    target_compile_options(vk-hostptr-probe PRIVATE -O2 -Wall -Wextra)
+endif()
 
 # Target 3: Conditional auto-tuner tool (M5)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/xdna-autotune.cpp")
