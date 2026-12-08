@@ -881,7 +881,9 @@ class V3PresetAndRoutingTests(unittest.TestCase):
             # --preset auto also lands on the fast path, not the hybrid demo.
             self.assertEqual(self.coh.select_auto_preset(14 * GIB, [mdir]), "9b")
 
-    def _dry_run(self, preset_key: str, model_path: Path | None = None) -> dict:
+    def _dry_run(
+        self, preset_key: str, model_path: Path | None = None, serve_args: list[str] | None = None
+    ) -> dict:
         preset = self.coh.PRESETS[preset_key]
         out, err = io.StringIO(), io.StringIO()
         with (
@@ -898,7 +900,9 @@ class V3PresetAndRoutingTests(unittest.TestCase):
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
-            rc = self.coh.main(["serve", "--preset", preset_key, "--dry-run", "--json"])
+            rc = self.coh.main(
+                ["serve", "--preset", preset_key, "--dry-run", "--json", *(serve_args or [])]
+            )
         self.assertEqual(rc, 0, err.getvalue())
         return json.loads(out.getvalue())
 
@@ -915,6 +919,88 @@ class V3PresetAndRoutingTests(unittest.TestCase):
         self.assertEqual(hybrid["env"]["GGML_XDNA_MODE"], "accel")
         self.assertEqual(hybrid["env"]["GGML_XDNA_PROFILE"], "qwen35-9b")
         self.assertIn("GGML_BACKEND_PATH", hybrid["env"])
+
+    def test_27b_no_xdna_drops_backend_env_and_keeps_ngl(self) -> None:
+        # Test queue #13: 27b NPU hybrid vs Vulkan+CPU at the same -ngl. With
+        # --no-xdna no GGML_XDNA_* env is set, so llama-server runs stock and
+        # layers not offloaded to Vulkan stay on CPU.
+        hybrid = self._dry_run("27b")
+        plain = self._dry_run("27b", serve_args=["--no-xdna"])
+
+        self.assertTrue(_has_pair(hybrid["argv"], "-ngl", "36"))
+        self.assertEqual(
+            set(hybrid["env"]),
+            {
+                "GGML_BACKEND_PATH", "GGML_XDNA_MODE", "GGML_XDNA_PROFILE",
+                "GGML_XDNA_FAST_MATH", "GGML_XDNA_STATS", "GGML_XDNA_STATS_OUT",
+                "GGML_XDNA_LOG_LEVEL",
+            },
+        )
+        self.assertEqual(hybrid["env"]["GGML_XDNA_MODE"], "accel")
+        self.assertEqual(hybrid["env"]["GGML_XDNA_PROFILE"], "qwen38-27b")
+        self.assertNotIn("xdna", hybrid)
+
+        self.assertEqual(plain["env"], {})
+        for key in self.coh.XDNA_ENV_KEYS:
+            self.assertNotIn(key, plain["env"])
+        # Same ngl and device, no XDNA device selection; only env differs.
+        self.assertTrue(_has_pair(plain["argv"], "-ngl", "36"))
+        self.assertTrue(_has_pair(plain["argv"], "-dev", "Vulkan0"))
+        self.assertNotIn("XDNA0", plain["argv"])
+        self.assertEqual(plain["ngl"], hybrid["ngl"])
+        self.assertEqual(plain["argv"], hybrid["argv"])
+        self.assertNotIn("xdna", plain)
+
+    def test_27b_no_xdna_honors_cli_ngl(self) -> None:
+        plain = self._dry_run("27b", serve_args=["--no-xdna", "--ngl", "20"])
+        self.assertTrue(_has_pair(plain["argv"], "-ngl", "20"))
+        self.assertEqual(plain["env"], {})
+
+    def test_9b_npu_no_xdna_drops_backend_env_and_keeps_ngl(self) -> None:
+        plain = self._dry_run("9b-npu", serve_args=["--no-xdna"])
+        self.assertEqual(plain["env"], {})
+        for key in self.coh.XDNA_ENV_KEYS:
+            self.assertNotIn(key, plain["env"])
+        self.assertTrue(_has_pair(plain["argv"], "-ngl", "16"))
+        self.assertTrue(_has_pair(plain["argv"], "-dev", "Vulkan0"))
+
+    def test_no_xdna_is_still_refused_for_the_plain_vulkan_preset(self) -> None:
+        # 9b never loads ggml-xdna, so --no-xdna stays a no-op error there.
+        parser = self.coh.build_parser()
+        with self.assertRaises(self.coh.CohercerError):
+            self.coh.resolve_serve_tuning(
+                parser.parse_args(["serve", "--preset", "9b", "--no-xdna"]),
+                self.coh.PRESETS["9b"],
+            )
+
+    def test_27b_build_without_xdna_omits_env_but_keeps_vulkan_device(self) -> None:
+        # Mirrors the inkling arm: --no-xdna drops every GGML_XDNA_* env var
+        # while -dev Vulkan0 and the preset -ngl are untouched.
+        preset = self.coh.PRESETS["27b"]
+        tuning = self.coh.resolve_serve_tuning(
+            self.coh.build_parser().parse_args(["serve", "--preset", "27b", "--no-xdna"]),
+            preset,
+        )
+        self.assertFalse(tuning["xdna"])
+        plan = self.coh.build_serve_command(
+            llama_server="llama-server",
+            model_path="m.gguf",
+            backend_so="b.so",
+            state_dir="/state",
+            ngl=int(preset["ngl"]),
+            ctx=int(preset["ctx"]),
+            kv_type=str(preset["kv_type"]),
+            profile=str(preset["profile"]),
+            ubatch=tuning["ubatch"],
+            batch=tuning["batch"],
+            flash_attn=tuning["flash_attn"],
+            xdna=tuning["xdna"],
+        )
+        self.assertFalse(plan["xdna"])
+        self.assertEqual(plan["env"], {})
+        self.assertTrue(_has_pair(plan["argv"], "-dev", "Vulkan0"))
+        self.assertTrue(_has_pair(plan["argv"], "-ngl", "36"))
+        self.assertFalse(any("XDNA" in part for part in plan["argv"]))
 
     def test_dense_offload_check_warns_only_when_layers_fit_in_gtt(self) -> None:
         metadata: list[tuple[str, object]] = [
