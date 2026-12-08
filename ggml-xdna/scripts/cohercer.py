@@ -939,18 +939,28 @@ def resolve_serve_tuning(
     previous command: the tuning flags are rejected, while ``--ubatch``/``--batch``
     stay the general serve flags they always were. Their preset ``xdna`` key is
     still honored (``9b`` is the plain-Vulkan fast path).
+
+    ``--no-xdna`` is accepted wherever ggml-xdna would otherwise load (any
+    preset without ``xdna: false``), so a preset can be A/B'd against a stock
+    Vulkan+CPU run at the same ``-ngl``. It only drops the backend env; ``-ngl``
+    and ``-dev`` are untouched, so layers not offloaded to Vulkan stay on CPU.
     """
     supports_tuning = bool(preset and preset.get("moe", False))
+    preset_xdna = preset.get("xdna", True) is not False if preset else True
+    no_xdna = bool(getattr(args, "no_xdna", False))
     if not supports_tuning:
         requested = _inkling_tuning_requested(args)
         if getattr(args, "xdna", None) is not None:
             requested.append("--xdna")
-        if getattr(args, "no_xdna", False):
+        # Only a preset that would otherwise load ggml-xdna opts out of it;
+        # ``9b`` (xdna=false) and preset-less runs keep their old refusal.
+        if no_xdna and not (preset and preset_xdna):
             requested.append("--no-xdna")
         if requested:
             raise CohercerError(
-                f"{', '.join(requested)} is only supported with --preset inkling or qwen4-35b "
-                "(preset CPU threads, affinity, flash-attention, and backend loading)."
+                f"{', '.join(requested)} is not supported for this preset: CPU threads, affinity, "
+                "flash-attention, and backend loading are inkling/qwen4-35b only, and --no-xdna "
+                "needs a preset that loads ggml-xdna."
             )
         return {
             "threads": None,
@@ -959,7 +969,7 @@ def resolve_serve_tuning(
             "ubatch": int(args.ubatch) if getattr(args, "ubatch", None) is not None else 512,
             "batch": int(args.batch) if getattr(args, "batch", None) is not None else 2048,
             "flash_attn": "on",
-            "xdna": preset.get("xdna", True) is not False if preset else True,
+            "xdna": preset_xdna and not no_xdna,
         }
 
     preset = preset or {}
@@ -1051,8 +1061,7 @@ def resolve_serve_tuning(
     if flash_attn not in ("on", "off", "auto"):
         raise CohercerError(f"--flash-attn expects on, off, or auto, got {flash_attn!r}")
 
-    preset_xdna = preset.get("xdna", True) is not False
-    if getattr(args, "no_xdna", False):
+    if no_xdna:
         xdna = False
     elif getattr(args, "xdna", None) is not None:
         xdna = bool(args.xdna)
@@ -5060,11 +5069,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv_xdna = p_srv.add_mutually_exclusive_group()
     p_srv_xdna.add_argument(
         "--xdna", action="store_true", default=None,
-        help="Inkling only: force loading ggml-xdna even when the preset disables it.",
+        help="MoE presets (inkling, qwen4-35b) only: force loading ggml-xdna even when the preset disables it.",
     )
     p_srv_xdna.add_argument(
         "--no-xdna", action="store_true", default=False,
-        help="Inkling only: do not set GGML_BACKEND_PATH/GGML_XDNA_* (stock llama-server).",
+        help="Do not set GGML_BACKEND_PATH/GGML_XDNA_* (stock llama-server); allowed for presets that load "
+        "ggml-xdna (27b, 9b-npu, inkling). -ngl stays the same, so layers off Vulkan run on CPU.",
     )
     p_srv.add_argument("--no-webui", action="store_true", help="Disable llama-server Web UI.")
     p_srv.add_argument("--daemon", action="store_true", help="Run in background and wait for /health readiness.")
