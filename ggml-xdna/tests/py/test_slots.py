@@ -126,6 +126,28 @@ class SlotDirSafetyTests(unittest.TestCase):
                         self.coh.check_slot_dir(path)
                 self.assertIn("/run/media", str(ctx.exception))
 
+    def test_adata_symlink_relative_and_home_paths_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_slot_alias_") as td:
+            root = Path(td)
+            alias = root / "media-alias"
+            alias.symlink_to("/run/media/eternal_whisker/ADATA SC610", target_is_directory=True)
+            paths = [alias / "slots", Path("media-alias/slots"), Path("~/media-alias/slots")]
+            cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with mock.patch.dict(os.environ, {"HOME": td}):
+                    for path in paths:
+                        with self.subTest(path=str(path)):
+                            with mock.patch.object(
+                                self.coh, "slot_fstype",
+                                side_effect=AssertionError("resolved ADATA path must be refused first"),
+                            ):
+                                with self.assertRaises(self.coh.CohercerError) as ctx:
+                                    self.coh.check_slot_dir(path)
+                            self.assertIn("/run/media", str(ctx.exception))
+            finally:
+                os.chdir(cwd)
+
     def test_ext4_slot_dir_is_allowed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cohercer_slot_ok_") as td:
             target = Path(td) / "slots"
@@ -180,6 +202,23 @@ class SlotQuotaTests(unittest.TestCase):
             for path in others:
                 self.assertTrue(path.exists(), f"{path} was touched")
             self.assertTrue((root / "cohercer-dir.bin").is_dir())
+
+    def test_quota_never_follows_or_deletes_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_slot_symlinks_") as td:
+            root = Path(td)
+            external = root / "outside.bin"
+            external.write_bytes(b"external data")
+            slot_link = root / "cohercer-linked.bin"
+            slot_link.symlink_to(external)
+            dir_link = root / "cohercer-dir-link.bin"
+            dir_link.symlink_to(root, target_is_directory=True)
+            self._file(root / "cohercer-real.bin", 2 * MIB, 1_000_000)
+
+            removed = self.coh.prune_slot_dir(root, 0)
+            self.assertEqual([path.name for path in removed], ["cohercer-real.bin"])
+            self.assertTrue(slot_link.is_symlink())
+            self.assertTrue(dir_link.is_symlink())
+            self.assertEqual(external.read_bytes(), b"external data")
 
     def test_quota_is_a_no_op_under_the_limit(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cohercer_slot_quota_ok_") as td:
@@ -386,7 +425,9 @@ class SlotSaveRestoreTests(unittest.TestCase):
     def test_slot_name_validation(self) -> None:
         for good in ("a", "agent-prefix_1", "A" * 64):
             self.assertEqual(self.coh.validate_slot_name(good), good)
-        for bad in ("", "has space", "../escape", "a/b", "x" * 65, "dot.name", "semi;colon"):
+        for bad in (
+            "", "has space", "../escape", "a/b", "x" * 65, "dot.name", "semi;colon", "name\n"
+        ):
             with self.subTest(name=bad):
                 with self.assertRaises(self.coh.CohercerError):
                     self.coh.validate_slot_name(bad)

@@ -30,6 +30,7 @@ import platform
 import re
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -580,14 +581,17 @@ def prune_slot_dir(slot_dir: str | Path, quota_bytes: int) -> list[Path]:
     Other files in the directory are never touched: the slot store may be shared.
     """
     directory = Path(slot_dir)
-    if not directory.is_dir():
+    try:
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            return []
+    except OSError:
         return []
     entries: list[tuple[float, str, int, Path]] = []
     for path in directory.glob(SLOT_FILE_GLOB):
         try:
-            if path.is_file():
-                stat = path.stat()
-                entries.append((stat.st_mtime, path.name, stat.st_size, path))
+            file_stat = path.lstat()
+            if stat.S_ISREG(file_stat.st_mode):
+                entries.append((file_stat.st_mtime, path.name, file_stat.st_size, path))
         except OSError:
             continue
     total = sum(entry[2] for entry in entries)
@@ -628,7 +632,7 @@ def resolve_slot_dir(
 
 def validate_slot_name(name: str) -> str:
     """Reject names that could escape the slot store or confuse the quota glob."""
-    if not SLOT_NAME_RE.match(name):
+    if not SLOT_NAME_RE.fullmatch(name):
         raise CohercerError(
             f"invalid slot name {name!r}: use 1-64 characters from [A-Za-z0-9_-]"
         )
@@ -3489,9 +3493,10 @@ def _moe_guard_needs(
     else:
         idx = int(moe_report.get("best_effort_n", 0))
     row = rows[idx]
+    anon_need = row["anon_need_bytes"] if "anon_need_bytes" in row else row["ram_need_bytes"]
     return (
         int(row["gtt_need_bytes"]),
-        int(row.get("anon_need_bytes", row["ram_need_bytes"])),
+        int(anon_need),
         int(row.get("hot_cpu_file_bytes", row.get("file_backed_bytes", 0))),
     )
 
