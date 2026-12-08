@@ -18,6 +18,7 @@ Stdlib-only Python 3.10+. No third-party packages required.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import dataclasses
 import datetime as _dt
 import importlib.util
@@ -1633,23 +1634,109 @@ def detect_moe_cache_flags(
     return _moe_cache_flags_from_help(llama_server, runner) >= set(MOE_CACHE_FLAGS)
 
 
+def effective_server_setting(
+    flag_names: tuple[str, ...] | list[str],
+    env_names: tuple[str, ...] | list[str],
+    extra_args: list[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    cli_value: Any = None,
+    preset_value: Any = None,
+    *,
+    has_value: bool = True,
+) -> dict[str, Any]:
+    """Compute the effective llama-server setting using upstream common/arg.cpp precedence.
+
+    In upstream common/arg.cpp:
+    - Env vars (LLAMA_ARG_*) are read first (lines 808-831; void flags check is_truthy at 813).
+    - CLI argv is parsed left-to-right afterwards (lines 840-905), normalizing '_' to '-'
+      for '--' flags (lines 847-849), overwriting earlier occurrences so the last argv
+      value wins (line 857) and overriding any LLAMA_ARG_* env var (lines 863-865).
+
+    Therefore: ``extra_args`` (last matching flag at the tail of argv) > ``cli_value``
+    (cohercer CLI flag emitted to argv) > ``preset_value`` (preset value emitted to argv)
+    > ``env`` (LLAMA_ARG_*).
+    """
+    norm_flags = {f.replace("_", "-") if f.startswith("--") else f for f in flag_names}
+    tokens = list(extra_args or ())
+    extra_found = False
+    extra_val: Any = None
+    for idx, token in enumerate(tokens):
+        flag, eq, inline = token.partition("=")
+        norm = flag.replace("_", "-") if flag.startswith("--") else flag
+        if norm not in norm_flags:
+            continue
+        extra_found = True
+        if not has_value:
+            extra_val = True
+        elif eq:
+            extra_val = inline
+        elif idx + 1 < len(tokens):
+            extra_val = tokens[idx + 1]
+        else:
+            raise CohercerError(f"{flag} requires a value")
+
+    if extra_found:
+        return {"value": extra_val, "source": "extra_arg"}
+    if cli_value is not None:
+        return {"value": cli_value, "source": "cli"}
+    if preset_value is not None:
+        return {"value": preset_value, "source": "preset"}
+
+    env_map = env or {}
+    for env_name in env_names:
+        raw = env_map.get(env_name)
+        if raw is None:
+            continue
+        stripped = str(raw).strip()
+        if not stripped:
+            continue
+        if not has_value:
+            if stripped.lower() in _TRUTHY_ENV:
+                return {"value": True, "source": "env"}
+            continue
+        return {"value": stripped, "source": "env"}
+
+    return {"value": None, "source": "default"}
+
+
 def resolve_moe_cache(
     preset: dict[str, Any] | None,
     cli_mib: int | None,
     cli_share: float | None,
+    *,
+    extra_args: list[str] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[int, float | None]:
-    """Resolve ``moe_cache_mib``/``moe_cache_cpu_share`` from CLI overrides and the preset."""
+    """Resolve ``moe_cache_mib``/``moe_cache_cpu_share`` with upstream argv > env precedence."""
     preset = preset or {}
-    raw_mib = cli_mib if cli_mib is not None else preset.get("moe_cache_mib", 0)
+    env_map = os.environ if env is None else env
+    preset_mib = preset.get("moe_cache_mib")
+    mib_setting = effective_server_setting(
+        ("--moe-cache-mib",),
+        ("LLAMA_ARG_MOE_CACHE_MIB",),
+        extra_args=extra_args,
+        env=env_map,
+        cli_value=cli_mib,
+        # Preset moe_cache_mib=0 is not emitted to argv, so it must not mask LLAMA_ARG_MOE_CACHE_MIB.
+        preset_value=preset_mib if preset_mib else None,
+    )
+    raw_mib = mib_setting["value"]
     try:
-        moe_cache_mib = int(raw_mib or 0)
+        moe_cache_mib = int(raw_mib) if raw_mib is not None else 0
     except (TypeError, ValueError) as exc:
         raise CohercerError(f"--moe-cache-mib expects an integer, got {raw_mib!r}") from exc
     if moe_cache_mib < 0:
         raise CohercerError(f"--moe-cache-mib needs a non-negative integer, got {moe_cache_mib}")
-    share = _coerce_moe_cache_cpu_share(
-        cli_share if cli_share is not None else preset.get("moe_cache_cpu_share")
+
+    share_setting = effective_server_setting(
+        ("--moe-cache-cpu-share",),
+        ("LLAMA_ARG_MOE_CACHE_CPU_SHARE",),
+        extra_args=extra_args,
+        env=env_map,
+        cli_value=cli_share,
+        preset_value=preset.get("moe_cache_cpu_share"),
     )
+    share = _coerce_moe_cache_cpu_share(share_setting["value"])
     return moe_cache_mib, share
 
 
@@ -2228,6 +2315,47 @@ def parse_user_cpu_moe(extra_args: list[str] | None, env: dict[str, str] | None 
     if CPU_MOE_ALL in values:
         return CPU_MOE_ALL
     return max(values) if values else None
+
+
+def effective_n_cpu_moe(
+    extra_args: list[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    cli_value: int | None = None,
+    preset_value: int | None = None,
+) -> int | None:
+    """Resolve effective ``--n-cpu-moe`` / ``--cpu-moe`` using ``effective_server_setting``.
+
+    Returns ``CPU_MOE_ALL`` when ``--cpu-moe`` / ``-cmoe`` (or truthy
+    ``LLAMA_ARG_CPU_MOE``) is active, otherwise the effective ``--n-cpu-moe``
+    integer, or ``None`` when unset.
+    """
+    cpu_moe = effective_server_setting(
+        ("-cmoe", "--cpu-moe"),
+        ("LLAMA_ARG_CPU_MOE",),
+        extra_args=extra_args,
+        env=env,
+        has_value=False,
+    )
+    n_cpu_moe = effective_server_setting(
+        ("-ncmoe", "--n-cpu-moe"),
+        ("LLAMA_ARG_N_CPU_MOE",),
+        extra_args=extra_args,
+        env=env,
+        cli_value=cli_value,
+        preset_value=preset_value,
+    )
+    parsed_n: int | None = None
+    if n_cpu_moe["value"] is not None:
+        raw = n_cpu_moe["value"]
+        try:
+            parsed_n = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise CohercerError(f"--n-cpu-moe needs a non-negative integer, got {raw!r}") from exc
+        if parsed_n < 0:
+            raise CohercerError(f"--n-cpu-moe needs a non-negative integer, got {raw!r}")
+    if cpu_moe["value"]:
+        return CPU_MOE_ALL
+    return parsed_n
 
 
 def run_moe_preflight(
@@ -3243,6 +3371,8 @@ def _resolve_serve_cpu_moe(
         preset,
         getattr(args, "moe_cache_mib", None),
         getattr(args, "moe_cache_cpu_share", None),
+        extra_args=args.extra_arg,
+        env=os.environ,
     )
     require_moe_cache_flags(llama_server, moe_cache_mib, preset=preset, cpu_share=moe_cache_share)
     extra = list(args.extra_arg)
@@ -3383,6 +3513,8 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         preset,
         getattr(args, "moe_cache_mib", None),
         getattr(args, "moe_cache_cpu_share", None),
+        extra_args=getattr(args, "extra_arg", None),
+        env=os.environ,
     )
     require_moe_cache_flags(server, moe_cache_mib, preset=preset, cpu_share=moe_cache_share)
     placement = dict(
@@ -3574,6 +3706,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         preset,
         getattr(args, "moe_cache_mib", None),
         getattr(args, "moe_cache_cpu_share", None),
+        extra_args=args.extra_arg,
+        env=os.environ,
     )
 
     ctx_force_above = preset.get("ctx_force_above") if preset else None

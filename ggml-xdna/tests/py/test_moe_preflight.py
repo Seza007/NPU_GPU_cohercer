@@ -1237,6 +1237,168 @@ class MoeCacheCliTests(_Base):
         self.assertEqual(rc, 0, err)
         self.assertNotIn("pair_search", json.loads(out))
 
+    def test_passthrough_cache_equals_and_split_counted_in_gtt_need(self) -> None:
+        expected_extra = 1920 * MIB + 64 * MIB
+        rc_base, base, err = self._serve()
+        self.assertEqual(rc_base, 0, err)
+        base_gtt = base["guard"]["gtt_need_bytes"]
+
+        for extra in (
+            ("--extra-arg=--moe-cache-mib=1920",),
+            ("--extra-arg=--moe-cache-mib", "--extra-arg=1920"),
+            ("--", "--moe-cache-mib", "1920"),
+        ):
+            with self.subTest(extra=extra):
+                rc, plan, err = self._serve(*extra)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(plan["moe_preflight"]["moe_cache_bytes"], expected_extra)
+                self.assertEqual(plan["guard"]["gtt_need_bytes"], base_gtt + expected_extra)
+
+    def test_passthrough_cache_counted_with_explicit_n_and_calibrate(self) -> None:
+        expected_extra = 1920 * MIB + 64 * MIB
+        _, base_exp, _ = self._serve("--n-cpu-moe", "3")
+        rc, plan_exp, err = self._serve("--n-cpu-moe", "3", "--extra-arg=--moe-cache-mib=1920")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(plan_exp["moe_preflight"]["moe_cache_bytes"], expected_extra)
+        self.assertEqual(
+            plan_exp["guard"]["gtt_need_bytes"],
+            base_exp["guard"]["gtt_need_bytes"] + expected_extra,
+        )
+
+        _, base_cal, _ = self._serve("--guard-calibrate")
+        rc, plan_cal, err = self._serve("--guard-calibrate", "--extra-arg=--moe-cache-mib=1920")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(plan_cal["moe_preflight"]["moe_cache_bytes"], expected_extra)
+        self.assertEqual(
+            plan_cal["guard"]["gtt_need_bytes"],
+            base_cal["guard"]["gtt_need_bytes"] + expected_extra,
+        )
+
+    def test_env_cache_mib_counted_and_argv_overrides_env(self) -> None:
+        with mock.patch.dict(os.environ, {"LLAMA_ARG_MOE_CACHE_MIB": "1920"}):
+            rc, plan, err = self._serve()
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(plan["moe_preflight"]["moe_cache_bytes"], 1920 * MIB + 64 * MIB)
+
+            rc, plan_cli, err = self._serve("--moe-cache-mib", "400")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(plan_cli["moe_preflight"]["moe_cache_bytes"], 400 * MIB + 64 * MIB)
+
+            rc, plan_extra, err = self._serve("--extra-arg=--moe-cache-mib=400")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(plan_extra["moe_preflight"]["moe_cache_bytes"], 400 * MIB + 64 * MIB)
+
+            rc, plan_zero, err = self._serve("--extra-arg=--moe-cache-mib=0")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(plan_zero["moe_preflight"]["moe_cache_bytes"], 0)
+
+    def test_passthrough_zero_overrides_preset_and_disables_refusal(self) -> None:
+        model = self._model()
+        preset_with_cache = dict(self.coh.PRESETS["inkling"], moe_cache_mib=960)
+        with (
+            self._fake_host(64 * GIB, 64 * GIB),
+            mock.patch.dict(self.coh.PRESETS, {"inkling": preset_with_cache}),
+            mock.patch.object(self.coh, "_moe_cache_flags_from_help", return_value=frozenset()),
+        ):
+            rc, out, err = self._main(
+                ["serve", "--preset", "inkling", "--model", str(model),
+                 "--ctx", "1024", "--dry-run", "--json", "--extra-arg=--moe-cache-mib=0"]
+            )
+        self.assertEqual(rc, 0, err)
+        plan = json.loads(out)
+        self.assertEqual(plan["moe_preflight"]["moe_cache_bytes"], 0)
+
+    def test_inkling_refuses_passthrough_only_cache(self) -> None:
+        model = self._model()
+        for extra in (
+            ("--extra-arg=--moe-cache-mib=960",),
+            ("--extra-arg=--moe-cache-mib", "--extra-arg=960"),
+            ("--", "--moe-cache-mib", "960"),
+        ):
+            with self.subTest(extra=extra):
+                with (
+                    self._fake_host(64 * GIB, 64 * GIB),
+                    mock.patch.object(self.coh, "_moe_cache_flags_from_help", return_value=frozenset()),
+                ):
+                    rc, _, err = self._main(
+                        ["serve", "--preset", "inkling", "--model", str(model),
+                         "--ctx", "1024", "--dry-run", *extra]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertIn("--moe-cache-mib", err)
+                self.assertIn("inkling", err)
+
+        with (
+            self._fake_host(64 * GIB, 64 * GIB),
+            mock.patch.dict(os.environ, {"LLAMA_ARG_MOE_CACHE_MIB": "960"}),
+            mock.patch.object(self.coh, "_moe_cache_flags_from_help", return_value=frozenset()),
+        ):
+            rc, _, err = self._main(
+                ["serve", "--preset", "inkling", "--model", str(model), "--ctx", "1024", "--dry-run"]
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("--moe-cache-mib", err)
+
+
+class EffectiveResolverTests(_Base):
+    """Tests for ``effective_server_setting`` and ``effective_n_cpu_moe``."""
+
+    def test_effective_server_setting_precedence(self) -> None:
+        eff = self.coh.effective_server_setting
+        # extra_args last wins over cli, preset, and env; supports =V, split, and _ -> -.
+        res = eff(
+            ("--moe-cache-mib",), ("LLAMA_ARG_MOE_CACHE_MIB",),
+            extra_args=["--moe-cache-mib=400", "--moe_cache_mib", "1920"],
+            env={"LLAMA_ARG_MOE_CACHE_MIB": "960"},
+            cli_value=800,
+            preset_value=200,
+        )
+        self.assertEqual(res, {"value": "1920", "source": "extra_arg"})
+
+        res = eff(
+            ("--moe-cache-mib",), ("LLAMA_ARG_MOE_CACHE_MIB",),
+            extra_args=[],
+            env={"LLAMA_ARG_MOE_CACHE_MIB": "960"},
+            cli_value=800,
+            preset_value=200,
+        )
+        self.assertEqual(res, {"value": 800, "source": "cli"})
+
+        res = eff(
+            ("--moe-cache-mib",), ("LLAMA_ARG_MOE_CACHE_MIB",),
+            extra_args=[],
+            env={"LLAMA_ARG_MOE_CACHE_MIB": "960"},
+            cli_value=None,
+            preset_value=200,
+        )
+        self.assertEqual(res, {"value": 200, "source": "preset"})
+
+        res = eff(
+            ("--moe-cache-mib",), ("LLAMA_ARG_MOE_CACHE_MIB",),
+            extra_args=[],
+            env={"LLAMA_ARG_MOE_CACHE_MIB": "960"},
+            cli_value=None,
+            preset_value=None,
+        )
+        self.assertEqual(res, {"value": "960", "source": "env"})
+
+    def test_effective_n_cpu_moe_cases(self) -> None:
+        eff = self.coh.effective_n_cpu_moe
+        self.assertIsNone(eff([], {}))
+        self.assertEqual(eff(["--n-cpu-moe=5"], {}), 5)
+        self.assertEqual(eff(["-ncmoe", "2", "--n_cpu_moe=6"], {}), 6)
+        self.assertEqual(eff(["--n-cpu-moe", "3"], {"LLAMA_ARG_N_CPU_MOE": "7"}), 3)
+        self.assertEqual(eff([], {"LLAMA_ARG_N_CPU_MOE": "7"}, cli_value=4), 4)
+        self.assertEqual(eff([], {"LLAMA_ARG_N_CPU_MOE": "7"}, preset_value=2), 2)
+        self.assertEqual(eff([], {"LLAMA_ARG_N_CPU_MOE": "7"}), 7)
+        self.assertEqual(eff(["--cpu-moe"], {}), self.coh.CPU_MOE_ALL)
+        self.assertEqual(eff(["-cmoe"], {}), self.coh.CPU_MOE_ALL)
+        self.assertEqual(eff([], {"LLAMA_ARG_CPU_MOE": "1"}), self.coh.CPU_MOE_ALL)
+        self.assertIsNone(eff([], {"LLAMA_ARG_CPU_MOE": "0"}))
+        for bad in (["--n-cpu-moe"], ["--n-cpu-moe", "x"], ["--n-cpu-moe", "-1"]):
+            with self.assertRaises(self.coh.CohercerError):
+                eff(bad, {})
+
 
 if __name__ == "__main__":
     unittest.main()

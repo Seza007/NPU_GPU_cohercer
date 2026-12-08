@@ -1455,7 +1455,27 @@ class CohercerMoeCacheCliTests(unittest.TestCase):
         self.assertEqual(self.coh.resolve_moe_cache(preset, 960, None), (960, 0.25))
         # A preset override of the share also wins over the preset default.
         self.assertEqual(self.coh.resolve_moe_cache(preset, None, 1.0), (400, 1.0))
-        self.assertEqual(self.coh.resolve_moe_cache(None, None, None), (0, None))
+        self.assertEqual(self.coh.resolve_moe_cache(None, None, None, env={}), (0, None))
+        # Passthrough 0 overrides preset and env; env overrides inactive preset (0).
+        self.assertEqual(
+            self.coh.resolve_moe_cache(preset, None, None, extra_args=["--moe-cache-mib=0"], env={}),
+            (0, 0.25),
+        )
+        self.assertEqual(
+            self.coh.resolve_moe_cache(
+                None, None, None,
+                env={"LLAMA_ARG_MOE_CACHE_MIB": "1920", "LLAMA_ARG_MOE_CACHE_CPU_SHARE": "0.75"},
+            ),
+            (1920, 0.75),
+        )
+        self.assertEqual(
+            self.coh.resolve_moe_cache(
+                None, 960, 0.25,
+                extra_args=["--moe-cache-mib", "1200", "--moe-cache-cpu-share=0.5"],
+                env={"LLAMA_ARG_MOE_CACHE_MIB": "400", "LLAMA_ARG_MOE_CACHE_CPU_SHARE": "0.1"},
+            ),
+            (1200, 0.5),
+        )
 
     def test_invalid_cpu_share_is_rejected(self) -> None:
         for bad in (-0.1, 1.5, 2, "x"):
