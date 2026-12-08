@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Warm CPU MoE expert GGUF byte ranges into page cache within cgroup limits.
+
+Stdlib-only Python 3.10+. Uses ``cohercer.read_gguf_model_tensors`` to compute
+exact tensor byte extents, merges adjacent ranges, and reads them in 8 MiB
+``os.pread`` chunks from an ``O_RDONLY`` descriptor while respecting the
+current cgroup's ``memory.high - 256 MiB`` headroom.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import cohercer  # noqa: E402
+
+CHUNK_BYTES = 8 * 1024 * 1024
+HEADROOM_BYTES = 256 * 1024 * 1024
+DEFAULT_HEALTH_TIMEOUT_S = 600.0
+HEALTH_POLL_INTERVAL_S = 0.25
+
+_EXPERT_WEIGHT_RE = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
+
+
+def compute_expert_ranges(
+    gguf_path: str | Path,
+    n_cpu_moe: int,
+    mtp_layer: int | None = None,
+) -> list[dict[str, Any]]:
+    """Compute merged ``[start, end)`` byte ranges for CPU MoE expert tensors."""
+    if n_cpu_moe < 0:
+        raise ValueError(f"n_cpu_moe must be >= 0, got {n_cpu_moe}")
+    if mtp_layer is not None and mtp_layer < 0:
+        raise ValueError(f"mtp_layer must be >= 0, got {mtp_layer}")
+
+    parsed = cohercer.read_gguf_model_tensors(gguf_path)
+    default_path = str(parsed.get("path", gguf_path))
+    data_offset = int(parsed.get("data_offset", 0))
+
+    raw_by_path: dict[str, list[tuple[int, int]]] = {}
+    for tensor in parsed.get("tensors", []):
+        name = str(tensor["name"])
+        match = _EXPERT_WEIGHT_RE.match(name)
+        if not match:
+            continue
+        blk_idx = int(match.group(1))
+        if blk_idx >= n_cpu_moe and (mtp_layer is None or blk_idx != mtp_layer):
+            continue
+        nbytes = int(tensor["nbytes"])
+        if nbytes <= 0:
+            continue
+        start = int(tensor.get("file_offset", data_offset + int(tensor.get("offset", 0))))
+        t_path = str(tensor.get("path", default_path))
+        raw_by_path.setdefault(t_path, []).append((start, start + nbytes))
+
+    merged: list[dict[str, Any]] = []
+    for path_key in sorted(raw_by_path):
+        spans = sorted(raw_by_path[path_key])
+        cur_start, cur_end = spans[0]
+        for start, end in spans[1:]:
+            if start <= cur_end:
+                cur_end = max(cur_end, end)
+            else:
+                merged.append({
+                    "path": path_key,
+                    "start": cur_start,
+                    "end": cur_end,
+                    "bytes": cur_end - cur_start,
+                })
+                cur_start, cur_end = start, end
+        merged.append({
+            "path": path_key,
+            "start": cur_start,
+            "end": cur_end,
+            "bytes": cur_end - cur_start,
+        })
+    return merged
+
+
+def resolve_cgroup_dir(
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Path | None:
+    """Resolve the current process's cgroup v2 directory, or ``None`` if unavailable."""
+    try:
+        lines = proc_cgroup.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    rel_path: str | None = None
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0":
+            rel_path = parts[2].strip()
+            break
+    if rel_path is None:
+        return None
+    stripped = rel_path.lstrip("/")
+    return cgroup_root / stripped if stripped else cgroup_root
+
+
+def cgroup_allows_chunk(
+    cgroup_dir: Path | None,
+    chunk_bytes: int,
+    headroom_bytes: int = HEADROOM_BYTES,
+) -> bool:
+    """Return True if ``memory.current + chunk <= memory.high - headroom`` (or ``max``)."""
+    if cgroup_dir is None:
+        return True
+    try:
+        high_raw = (cgroup_dir / "memory.high").read_text(encoding="utf-8").strip()
+        if high_raw == "max":
+            return True
+        memory_high = int(high_raw)
+        memory_current = int((cgroup_dir / "memory.current").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return True
+    return (memory_current + chunk_bytes) <= (memory_high - headroom_bytes)
+
+
+def wait_for_health(
+    url: str,
+    timeout_s: float = DEFAULT_HEALTH_TIMEOUT_S,
+    poll_interval_s: float = HEALTH_POLL_INTERVAL_S,
+) -> bool:
+    """Poll ``url`` until HTTP 200 or ``timeout_s`` expires."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=2.0) as resp:
+                if getattr(resp, "status", 200) == 200:
+                    return True
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError):
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_interval_s, remaining))
+
+
+def warm_ranges(
+    ranges: list[dict[str, Any]],
+    *,
+    chunk_bytes: int = CHUNK_BYTES,
+    headroom_bytes: int = HEADROOM_BYTES,
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> tuple[int, str]:
+    """Read ``ranges`` in ``chunk_bytes`` ``os.pread`` chunks within cgroup budget."""
+    cgroup_dir = resolve_cgroup_dir(proc_cgroup=proc_cgroup, cgroup_root=cgroup_root)
+    bytes_read = 0
+    stop_reason = "complete"
+
+    by_path: dict[str, list[tuple[int, int]]] = {}
+    for item in ranges:
+        by_path.setdefault(str(item["path"]), []).append((int(item["start"]), int(item["end"])))
+
+    for path_str, spans in by_path.items():
+        fd = os.open(path_str, os.O_RDONLY)
+        try:
+            for start, end in spans:
+                pos = start
+                while pos < end:
+                    to_read = min(chunk_bytes, end - pos)
+                    if not cgroup_allows_chunk(cgroup_dir, to_read, headroom_bytes=headroom_bytes):
+                        return bytes_read, "budget_high"
+                    data = os.pread(fd, to_read, pos)
+                    if not data:
+                        return bytes_read, "eof"
+                    bytes_read += len(data)
+                    pos += len(data)
+        finally:
+            os.close(fd)
+
+    return bytes_read, stop_reason
+
+
+def _log_result(seconds: float, bytes_read: int, stop_reason: str) -> None:
+    payload = {
+        "seconds": round(seconds, 4),
+        "bytes_read": bytes_read,
+        "stop_reason": stop_reason,
+    }
+    print(json.dumps(payload), file=sys.stderr)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser for ``warm_ranges.py``."""
+    parser = argparse.ArgumentParser(
+        description="Warm CPU MoE expert GGUF byte ranges into page cache within cgroup limits.",
+    )
+    parser.add_argument("gguf", help="Path to the GGUF model file.")
+    parser.add_argument("--n-cpu-moe", type=int, required=True, help="Number of CPU MoE layers (blk.0..N-1).")
+    parser.add_argument("--mtp-layer", type=int, default=None, help="Optional MTP block index to also warm.")
+    parser.add_argument("--dry-run", action="store_true", help="Print merged byte ranges JSON and exit.")
+    parser.add_argument(
+        "--wait-health",
+        default=None,
+        metavar="URL",
+        help="Poll health endpoint URL up to 600s before reading.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint."""
+    args = build_parser().parse_args(argv)
+    ranges = compute_expert_ranges(args.gguf, args.n_cpu_moe, mtp_layer=args.mtp_layer)
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "gguf": str(args.gguf),
+                    "n_cpu_moe": args.n_cpu_moe,
+                    "mtp_layer": args.mtp_layer,
+                    "total_bytes": sum(r["bytes"] for r in ranges),
+                    "ranges": ranges,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    t0 = time.monotonic()
+    if args.wait_health:
+        if not wait_for_health(args.wait_health):
+            _log_result(time.monotonic() - t0, 0, "health_timeout")
+            return 1
+
+    bytes_read, stop_reason = warm_ranges(ranges)
+    _log_result(time.monotonic() - t0, bytes_read, stop_reason)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
