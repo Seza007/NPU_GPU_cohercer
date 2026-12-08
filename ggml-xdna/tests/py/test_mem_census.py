@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 PY_DIR = Path(__file__).resolve().parent
@@ -52,7 +53,7 @@ FIXTURES_DIR = PY_DIR / "fixtures" / "census"
 KIB = 1024
 MIB = 1024 ** 2
 GIB = 1024 ** 3
-RSS_LIMIT_MIB = 40
+PRIVATE_LIMIT_MIB = 40
 
 
 def _load_module(name: str, path: Path):
@@ -78,11 +79,11 @@ def _mem_census():
 def _run_tool_isolated(*args: str) -> tuple[int, str, str, int]:
     """Run ``scripts/mem_census.py`` in a fresh ``python3 -I`` interpreter.
 
-    Returns ``(returncode, stdout, stderr, peak_rss_bytes)``.  The peak RSS is
-    this child's own ``ru_maxrss`` from ``os.wait4`` -- not the unittest runner's
-    (whose memory reflects everything the suite imported) and not
-    ``RUSAGE_CHILDREN`` (a global maximum across every child ever reaped, which
-    would attribute other tests' subprocesses to this tool).
+    Returns ``(returncode, stdout, stderr, peak_private_bytes)``. The final
+    value is the largest observed ``Private_Clean + Private_Dirty`` from this
+    child's ``smaps_rollup``. RSS and ``ru_maxrss`` include resident shared
+    Python/runtime pages, so their per-process attribution can vary with page
+    residency even though those bytes are not uniquely owned by this tool.
     """
     with tempfile.TemporaryDirectory() as tmp:
         out_path = Path(tmp) / "stdout.txt"
@@ -94,8 +95,25 @@ def _run_tool_isolated(*args: str) -> tuple[int, str, str, int]:
                 stdout=out,
                 stderr=err,
             )
+            peak_private_bytes = 0
             try:
-                _, status, usage = os.wait4(proc.pid, 0)
+                while True:
+                    try:
+                        rollup = Path(f"/proc/{proc.pid}/smaps_rollup").read_text(
+                            encoding="ascii"
+                        )
+                    except (FileNotFoundError, ProcessLookupError):
+                        rollup = ""
+                    private_kib = 0
+                    for line in rollup.splitlines():
+                        if line.startswith(("Private_Clean:", "Private_Dirty:")):
+                            private_kib += int(line.split()[1])
+                    peak_private_bytes = max(peak_private_bytes, private_kib * KIB)
+
+                    waited, status, _usage = os.wait4(proc.pid, os.WNOHANG)
+                    if waited:
+                        break
+                    time.sleep(0.001)
             except BaseException:
                 proc.kill()
                 proc.wait()
@@ -105,7 +123,7 @@ def _run_tool_isolated(*args: str) -> tuple[int, str, str, int]:
             proc.returncode,
             out_path.read_text(encoding="utf-8", errors="replace"),
             err_path.read_text(encoding="utf-8", errors="replace"),
-            usage.ru_maxrss * KIB,
+            peak_private_bytes,
         )
 
 
@@ -171,9 +189,9 @@ class TestScriptHygiene(unittest.TestCase):
             os.access(MEM_CENSUS_SCRIPT, os.X_OK), "mem_census.py is not executable"
         )
 
-    def test_tool_rss_under_40_mib(self):
-        # Sample a small fixed target, not the unittest runner: the runner's smaps grows
-        # with every test loaded, which made the tool's own peak vary with suite size.
+    def test_tool_private_memory_under_40_mib(self):
+        # Measure the tool's private pages, not RSS pages shared with Python and
+        # runtime libraries. The plan's 40 MiB acceptance threshold is retained.
         target = subprocess.Popen(["sleep", "30"])
         try:
             rc, _stdout, stderr, peak_bytes = _run_tool_isolated(
@@ -183,10 +201,12 @@ class TestScriptHygiene(unittest.TestCase):
             target.kill()
             target.wait()
         self.assertEqual(rc, 0, stderr)
+        self.assertGreater(peak_bytes, 0, "could not sample tool private memory")
         self.assertLessEqual(
             peak_bytes,
-            RSS_LIMIT_MIB * MIB,
-            f"peak RSS {peak_bytes / MIB:.1f} MiB exceeds {RSS_LIMIT_MIB} MiB",
+            PRIVATE_LIMIT_MIB * MIB,
+            f"peak private memory {peak_bytes / MIB:.1f} MiB exceeds "
+            f"{PRIVATE_LIMIT_MIB} MiB",
         )
 
 
