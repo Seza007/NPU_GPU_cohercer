@@ -543,3 +543,20 @@ FINAL MERGED
 - **K-N1 / T8 / T19:** NVMe sequential read measured **1.86 GB/s**. T8 remains dead; T19 has an estimated **~4.7×** raw load-time gain over USB, gated by D-O3.
 - **WP-O9 / WP-O14:** `iq2_s`, `iq3_s`, `iq3_xxs`, and `iq4_xs` decode kernels are AVX2-only. Defer WP-O14 until after K-C1.
 - **Run gates:** `MemAvailable` was **18.36 GiB**; the memory gate is likely met. The ADATA SSD remains unplugged, so model runs remain queued behind the SSD gate.
+
+## 11. Wave 1 model results (2026-12-12)
+
+Raw logs are in the ignored `docs/results/2026-12-12/`; committed, self-contained row records are linked from `docs/test_queue.md`. Verdicts below use the queue's thresholds and audited client/server/memguard/census artifacts.
+
+| Test | Result | Ranking / decision change |
+|---|---|---|
+| K-S1 slot persistence | PASS: restored output matches fresh1 (41 tokens); restore + turn prompt 2.158 s, slot 384.56 MiB. Fresh2 stopped at EOS after 22 tokens with a different prompt layout, so it is not an equal control. | T3 KV persistence stays promoted for repeated prompts; retain output-equality caveat. |
+| K-G1 / K-C1 moe-cache | K-G1 server decode gap -1.16%, below 3%. Cache cells were -16.0% and -7.9%; trace hit rates 81.27% and 77.22%. | T1 stays off; stop full cache sweep. Destructor stats line unavailable; only binary trace metrics support hit/upload counts. |
+| K-W1 warm-up | First tg reached 99.9% steady-state, but warm-up took 19.74 s (>12 s), stopped at `budget_high`, and scope memory reached 6.41 GiB vs MemoryHigh 5.34 GiB. | T4 stays disabled pending warm_ranges budget/accounting fix and rerun. No kernel high event is consistent with no reclaim event, not evidence that the threshold was met. |
+| E-slope / E1′ / E-pin | E-slope 1.15 ms/layer, CI [0.63,1.67]: L6/NPU option survives that test. E1′ warm delta 0.462 ms/layer crosses 0.33 kill threshold. E-pin drop 1.09% warm, below 3%. | E-slope preserves the option; E1′ kills NPU replacement on split overhead; E-pin does not independently kill it. |
+| MTP baseline | MTP 0.988x own server baseline at N=12, ctx 4096; matched llama-bench was recorded but cold, so server-vs-bench gap unresolved. | Reject 1.17x claim and do not advance MTP sweep. |
+| WP-E4 + E6 | Perf logger aborted at upstream `ctx->compute_ctx.expired()` assert. Sustained runs were capped at 20 W; N=16 associated higher CPU clock with GPU sclk 24% lower and slower tg. | Report-only; power sharing is plausible, not established causality. |
+| WP-L3 | ub1024 pp2048 +12.6%; tg unmeasured. ub2048 killed at 10.92 GiB GTT; preflight missed ubatch scratch. | ub1024 is a candidate only after tg check. Fix per-ubatch GTT preflight before considering 2048. |
+| 27b A/B | Partial: only one NPU-labelled rep; bundles ignored (`unknown transaction opcode 4`), `npu_t1_dispatches=0`; abrupt unclean stop. | No NPU performance conclusion; resolve bundle compatibility and incident risk before rerun. |
+
+Overall, the ranking elevates T3 KV persistence as demonstrated; T1 moe-cache is rejected for this workload; T4 warm-up is held for a correctness/budget fix; MTP is rejected at the tested configuration. L6 remains alive under E-slope, while NPU replacement fails E1′ pending any distinct placement benefit. The 27b comparison is blocked and contributes no ranking evidence.
