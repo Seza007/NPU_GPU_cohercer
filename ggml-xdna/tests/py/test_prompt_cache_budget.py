@@ -291,6 +291,10 @@ class PromptCacheResolutionTests(unittest.TestCase):
             (tree / "common" / "arg.cpp").write_text(
                 '{"-cram", "--cache-ram"}, "N",\n', encoding="utf-8"
             )
+            # Source has the flag but the built binary/libs do not: stale build.
+            self.assertFalse(self.coh.detect_cache_ram_flag(server))
+            self.coh._CACHE_RAM_FLAG_SUPPORT_CACHE.clear()
+            (tree / "build" / "bin" / "libllama-common.so").write_bytes(b"ELF {--cache-ram} stub")
             self.assertTrue(self.coh.detect_cache_ram_flag(server))
             self.coh._CACHE_RAM_FLAG_SUPPORT_CACHE.clear()
             (tree / "common" / "arg.cpp").write_text('{"-c", "--ctx-size"}, "N",\n', encoding="utf-8")
@@ -494,6 +498,21 @@ class AnonymousNeedTests(unittest.TestCase):
         self.assertEqual(report["ctx_checkpoint_bytes"], 0)
         self.assertEqual(report["ctx_checkpoint_each_bytes"], 0)
 
+    def test_moe_checkpoint_budget_scales_with_parallel_slots(self) -> None:
+        gguf = self.coh.read_gguf_model_tensors(
+            _write_gguf(self.tmp / "p.gguf", _moe_metadata(4), _moe_tensors(4))
+        )
+        reports = {}
+        with mock.patch.object(self.coh, "estimate_ctx_checkpoint_bytes", return_value=10 * MIB):
+            for slots in (1, 3):
+                reports[slots] = self.coh.compute_moe_preflight(
+                    gguf, 4096, "q8_0", 64 * GIB, 64 * GIB, no_host=True,
+                    ctx_checkpoints=4, parallel=slots,
+                )
+        self.assertEqual(reports[1]["ctx_checkpoint_bytes"], 4 * 10 * MIB)
+        self.assertEqual(reports[3]["ctx_checkpoint_bytes"], 3 * 4 * 10 * MIB)
+        self.assertEqual(reports[3]["ctx_checkpoints"], 4)  # per-slot count
+
     def test_dense_guard_need_grows_by_cache_ram(self) -> None:
         model = _write_gguf(self.tmp / "d.gguf", _plain_metadata(8), [])
         gtt_base, anon_base = self.coh._dense_guard_needs(
@@ -526,6 +545,8 @@ class ServePlanCacheFieldsTests(unittest.TestCase):
         (tree / "build" / "bin").mkdir(parents=True)
         self.server = tree / "build" / "bin" / "llama-server"
         self.server.write_text("", encoding="utf-8")
+        # Shared builds keep the option table in libllama-common beside the exe.
+        (tree / "build" / "bin" / "libllama-common.so").write_bytes(b"ELF {--cache-ram} stub")
         (tree / "common" / "arg.cpp").write_text(
             '{"-cram", "--cache-ram"}, "N",\n', encoding="utf-8"
         )
@@ -553,6 +574,16 @@ class ServePlanCacheFieldsTests(unittest.TestCase):
                 "--dry-run", "--json", *extra,
             ])
         return rc, (json.loads(out.getvalue()) if rc == 0 else {}), err.getvalue()
+
+    def test_plan_checkpoint_bytes_scale_with_parallel(self) -> None:
+        rc1, one, err1 = self._plan()
+        rc2, two, err2 = self._plan("--parallel", "2")
+        self.assertEqual((rc1, rc2), (0, 0), err1 + err2)
+        self.assertGreater(one["ctx_checkpoint_bytes"], 0)
+        self.assertEqual(two["ctx_checkpoint_bytes"], 2 * one["ctx_checkpoint_bytes"])
+        rc3, three, err3 = self._plan("--extra-arg=-np", "--extra-arg=3")
+        if rc3 == 0:
+            self.assertEqual(three["ctx_checkpoint_bytes"], 3 * one["ctx_checkpoint_bytes"])
 
     def test_plan_reports_cache_and_checkpoint_bytes(self) -> None:
         rc, plan, err = self._plan()

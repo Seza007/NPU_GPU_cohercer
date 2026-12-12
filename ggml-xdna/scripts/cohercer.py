@@ -2183,6 +2183,19 @@ def detect_moe_cache_flags(
     return _moe_cache_flags_from_help(llama_server, runner) >= set(MOE_CACHE_FLAGS)
 
 
+def _server_build_contains(llama_server: str | Path, needle: bytes) -> bool:
+    """True when the built llama-server or its option-parsing libraries carry ``needle``.
+
+    Shared builds keep the option table in libllama-common / libllama-server-impl
+    beside the executable, so the executable alone does not contain flag spellings.
+    """
+    exe = Path(llama_server)
+    candidates = [exe]
+    for pattern in ("libllama-common.so*", "libllama-server-impl.so*", "libcommon.so*"):
+        candidates.extend(sorted(exe.parent.glob(pattern)))
+    return any(path.is_file() and _file_contains(path, needle) for path in candidates)
+
+
 def _file_contains(path: str | Path, needle: bytes, chunk: int = 1 << 20) -> bool:
     """True when ``needle`` appears in the file; chunked so large binaries stay cheap."""
     overlap = max(len(needle) - 1, 0)
@@ -2243,8 +2256,10 @@ def detect_cache_ram_flag(
             else:
                 supported = "-cram" in text and "--cache-ram" in text
             break
-        if not source_found:
-            supported = _file_contains(key, b"--cache-ram")
+        # The source tree can be newer than the selected binary (stale build);
+        # the executable must carry the flag spelling too.
+        if supported or not source_found:
+            supported = _server_build_contains(key, b"--cache-ram")
     _CACHE_RAM_FLAG_SUPPORT_CACHE[key] = supported
     return supported
 
@@ -3038,7 +3053,8 @@ def compute_moe_preflight(
         checkpoint_each_bytes = estimate_ctx_checkpoint_bytes(
             gguf, kv_type, swa_full=swa_full, spec_n_max=spec_n_max
         )
-        ctx_checkpoint_bytes = checkpoint_each_bytes * int(ctx_checkpoints)
+        # --ctx-checkpoints is a per-slot maximum (server-context.cpp).
+        ctx_checkpoint_bytes = checkpoint_each_bytes * int(ctx_checkpoints) * max(int(parallel), 1)
     host_cache_bytes = prompt_cache_bytes + ctx_checkpoint_bytes
 
     # WP-L1a: llama.cpp serves MTP from a *second* context that holds only the
@@ -3240,8 +3256,8 @@ def compute_moe_preflight(
             )
         if ctx_checkpoint_bytes:
             parts.append(
-                f"{int(ctx_checkpoints)} context checkpoints x {_fmt_mib(checkpoint_each_bytes)} "
-                f"({_fmt_gib(ctx_checkpoint_bytes)})"
+                f"{int(ctx_checkpoints)} context checkpoints/slot x {max(int(parallel), 1)} slot(s) "
+                f"x {_fmt_mib(checkpoint_each_bytes)} ({_fmt_gib(ctx_checkpoint_bytes)})"
             )
         notes.append(
             "host prompt cache/context checkpoints: " + " + ".join(parts)
@@ -5243,8 +5259,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     ctx_checkpoints = resolve_ctx_checkpoints(
         preset, extra_args=args.extra_arg, env=os.environ
     )
+    try:
+        serve_parallel = max(
+            int(_last_flag_value(args.extra_arg or [], ("-np", "--parallel"), str(args.parallel))), 1
+        )
+    except ValueError as exc:
+        raise CohercerError(f"Invalid --parallel value: {exc}") from exc
+    # --ctx-checkpoints is a per-slot maximum, so the total scales with slots.
     checkpoint_each_bytes, ctx_checkpoint_bytes = ctx_checkpoint_budget(
-        model_path, kv_type, ctx_checkpoints, swa_full=_extra_has_flag(args.extra_arg, "--swa-full")
+        model_path, kv_type, ctx_checkpoints * serve_parallel,
+        swa_full=_extra_has_flag(args.extra_arg, "--swa-full"),
     )
     cache_ram_bytes = cache_ram_plan.bytes
     if cache_ram_plan.mib is not None:
@@ -5255,7 +5279,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         )
     if ctx_checkpoint_bytes:
         notices.append(
-            f"context checkpoints: up to {ctx_checkpoints} per slot x "
+            f"context checkpoints: up to {ctx_checkpoints} per slot x {serve_parallel} slot(s) x "
             f"{_fmt_mib(checkpoint_each_bytes)} = {_fmt_gib(ctx_checkpoint_bytes)} of anonymous "
             "RAM for the whole run (llama-server --ctx-checkpoints)."
         )
