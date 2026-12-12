@@ -1083,6 +1083,22 @@ class V3PresetAndRoutingTests(unittest.TestCase):
             plan = self.coh.build_serve_command(**common, no_host=True)
         self.assertNotIn("--no-host", plan["argv"])
 
+    def test_false_llama_arg_no_host_does_not_count_as_set(self) -> None:
+        # llama.cpp only honours a void-flag env var for on/enabled/true/1, so
+        # LLAMA_ARG_NO_HOST=0 leaves Vulkan_Host on and the CLI flag is still needed.
+        for value in ("0", "false", "off", "disabled", "TRUE", " 1"):
+            with self.subTest(value=value):
+                with mock.patch.dict(os.environ, {"LLAMA_ARG_NO_HOST": value}):
+                    plan = self._dry_run("27b", serve_args=["--no-xdna"])
+                self.assertEqual(plan["argv"].count("--no-host"), 1)
+                self.assertTrue(plan["no_host"])
+                self.assertFalse(plan["vulkan_host"])
+        with mock.patch.dict(os.environ, {"LLAMA_ARG_NO_HOST": "0"}):
+            plan = self._dry_run("27b", serve_args=["--no-xdna", "--allow-vulkan-host"])
+        self.assertNotIn("--no-host", plan["argv"])
+        self.assertFalse(plan["no_host"])
+        self.assertTrue(plan["vulkan_host"])
+
     def test_9b_npu_no_xdna_drops_backend_env_and_keeps_ngl(self) -> None:
         plain = self._dry_run("9b-npu", serve_args=["--no-xdna"])
         self.assertEqual(plain["env"], {})

@@ -1427,6 +1427,16 @@ def _fmt_share(value: float | int | str) -> str:
     return f"{float(value):g}"
 
 
+def _llama_env_truthy(value: "str | None") -> bool:
+    """Match llama.cpp common_arg_utils::is_truthy for a flag env var.
+
+    A void flag such as LLAMA_ARG_NO_HOST only takes effect for exactly
+    ``on``/``enabled``/``true``/``1`` (case-sensitive, no trimming); ``0``,
+    ``false`` and anything else leave it off.
+    """
+    return value in ("on", "enabled", "true", "1")
+
+
 def _extra_has_flag(extra_args: list[str] | None, flag: str) -> bool:
     """True when passthrough args already carry ``flag`` (``--flag`` or ``--flag=value``)."""
     for token in extra_args or []:
@@ -3423,7 +3433,7 @@ def build_serve_command(
     if (
         no_host
         and not _extra_has_flag(extra_args, "--no-host")
-        and not str(env_source.get("LLAMA_ARG_NO_HOST", "")).strip()
+        and not _llama_env_truthy(env_source.get("LLAMA_ARG_NO_HOST"))
     ):
         argv.append("--no-host")
     if op_offload is False:
@@ -4363,7 +4373,7 @@ def _resolve_serve_cpu_moe(
     # WP-L1a: --mtp loads the MTP block and keeps its experts on the host.  A
     # passthrough --spec-type draft-mtp also loads it (upstream appends types).
     load_mtp = bool(preset and preset.get("load_mtp")) or mtp_plan.load_mtp
-    no_host = "--no-host" in extra or bool(os.environ.get("LLAMA_ARG_NO_HOST", "").strip())
+    no_host = "--no-host" in extra or _llama_env_truthy(os.environ.get("LLAMA_ARG_NO_HOST"))
     if args.assume_vulkan_nvfp4_scale:
         capable, reason = True, "--assume-vulkan-nvfp4-scale"
     else:
@@ -4806,8 +4816,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         )
     llama_server, backend_so = select_serve_toolchain(preset, repo_root, notices=notices)
     moe_mode = is_moe_model_mode(preset, model_path)
-    user_no_host = _extra_has_flag(args.extra_arg, "--no-host") or bool(
-        os.environ.get("LLAMA_ARG_NO_HOST", "").strip()
+    user_no_host = _extra_has_flag(args.extra_arg, "--no-host") or _llama_env_truthy(
+        os.environ.get("LLAMA_ARG_NO_HOST")
     )
     # Dense presets without ggml-xdna have no XDNA_Host (RAM) for the CPU-list
     # layers, so stock Vulkan would park them in Vulkan_Host, a pinned GTT
