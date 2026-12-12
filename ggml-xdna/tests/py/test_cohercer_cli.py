@@ -214,6 +214,79 @@ class CohercerGgufAndBudgetTests(unittest.TestCase):
         self.assertEqual(model["n_recurrent_layers"], 0)
         self.assertEqual(model["fixed_state_total_bytes"], 0)
 
+    def test_dense_vulkan_host_counts_cpu_layers_in_gtt(self) -> None:
+        metadata: list[tuple[str, object]] = [
+            ("general.architecture", "qwen35"),
+            ("general.name", "Synthetic-27B"),
+            ("qwen35.context_length", 262144),
+            ("qwen35.block_count", 64),
+            ("qwen35.embedding_length", 5120),
+            ("qwen35.attention.head_count", 24),
+            ("qwen35.attention.head_count_kv", 4),
+            ("qwen35.attention.key_length", 256),
+            ("qwen35.attention.value_length", 256),
+            ("qwen35.full_attention_interval", 4),
+        ]
+        file_size = int(15.66 * GIB)
+        with tempfile.TemporaryDirectory(prefix="cohercer_vkhost_") as td:
+            path = Path(td) / "synthetic-27b.gguf"
+            path.write_bytes(_build_gguf_v3_bytes(metadata, n_tensors=1))
+            os.truncate(path, file_size)
+            parsed = self.coh.parse_gguf_metadata(path)
+            budget_args = dict(
+                ngl=36,
+                kv_types=("q8_0",),
+                tiers=(16384,),
+                file_size_bytes=file_size,
+                gtt_total_bytes=16 * GIB,
+                mem_total_bytes=32 * GIB,
+                mem_available_bytes=20 * GIB,
+            )
+            ram = self.coh.compute_ctx_budget(parsed, **budget_args)
+            pinned = self.coh.compute_ctx_budget(
+                parsed, vulkan_host=True, **budget_args
+            )
+
+            ram_row = ram["evaluations"]["q8_0"]["tiers"][0]
+            pinned_row = pinned["evaluations"]["q8_0"]["tiers"][0]
+            cpu_weights = file_size - ram["offload"]["gpu_weights_bytes"]
+            self.assertFalse(ram["offload"]["vulkan_host"])
+            self.assertTrue(pinned["offload"]["vulkan_host"])
+            self.assertEqual(pinned["offload"]["cpu_weights_bytes"], cpu_weights)
+            self.assertEqual(pinned_row["gtt_weights_bytes"] - ram_row["gtt_weights_bytes"], cpu_weights)
+            self.assertEqual(pinned_row["gpu_gtt_bytes"] - ram_row["gpu_gtt_bytes"], cpu_weights)
+            # Total physical memory is unchanged; only the GTT share moves.
+            self.assertEqual(pinned_row["uma_total_bytes"], ram_row["uma_total_bytes"])
+
+            gtt_ram, anon_ram = self.coh._dense_guard_needs(
+                path, ngl=36, ctx=16384, kv_type="q8_0", mem_avail=20 * GIB
+            )
+            gtt_pin, anon_pin = self.coh._dense_guard_needs(
+                path, ngl=36, ctx=16384, kv_type="q8_0", mem_avail=20 * GIB,
+                vulkan_host=True,
+            )
+            self.assertEqual(gtt_pin - gtt_ram, cpu_weights)
+            self.assertGreater(anon_ram, anon_pin)
+
+            # Live preflight: Vulkan_Host overflows the 11.38 GiB GTT pool at
+            # ngl 36, while the --no-host (anonymous RAM) placement fits.
+            with self.assertRaises(self.coh.CohercerError) as ctx_gtt:
+                self.coh.check_serve_memory_preflight(
+                    path, ngl=36, ctx=16384, kv_type="q8_0",
+                    mem_available_bytes=20 * GIB,
+                    gtt_total_bytes=int(11.38 * GIB),
+                    vulkan_host=True,
+                )
+            self.assertIn("GTT", str(ctx_gtt.exception))
+            self.assertIn("--no-host", str(ctx_gtt.exception))
+            ok = self.coh.check_serve_memory_preflight(
+                path, ngl=36, ctx=16384, kv_type="q8_0",
+                mem_available_bytes=20 * GIB,
+                gtt_total_bytes=int(11.38 * GIB),
+            )
+            self.assertTrue(ok["ok"])
+            self.assertFalse(ok["vulkan_host"])
+
     def test_ctx_budget_cli_json_subcommand(self) -> None:
         metadata: list[tuple[str, object]] = [
             ("general.architecture", "llama"),
@@ -944,18 +1017,87 @@ class V3PresetAndRoutingTests(unittest.TestCase):
         self.assertEqual(plain["env"], {})
         for key in self.coh.XDNA_ENV_KEYS:
             self.assertNotIn(key, plain["env"])
-        # Same ngl and device, no XDNA device selection; only env differs.
+        # Same ngl and device, no XDNA device selection; env differs and the
+        # no-xdna run appends --no-host so CPU layers stay out of Vulkan_Host.
         self.assertTrue(_has_pair(plain["argv"], "-ngl", "36"))
         self.assertTrue(_has_pair(plain["argv"], "-dev", "Vulkan0"))
         self.assertNotIn("XDNA0", plain["argv"])
         self.assertEqual(plain["ngl"], hybrid["ngl"])
-        self.assertEqual(plain["argv"], hybrid["argv"])
+        self.assertEqual(plain["argv"].count("--no-host"), 1)
+        self.assertEqual([a for a in plain["argv"] if a != "--no-host"], hybrid["argv"])
+        self.assertTrue(plain["no_host"])
+        self.assertFalse(hybrid["no_host"])
         self.assertNotIn("xdna", plain)
 
     def test_27b_no_xdna_honors_cli_ngl(self) -> None:
         plain = self._dry_run("27b", serve_args=["--no-xdna", "--ngl", "20"])
         self.assertTrue(_has_pair(plain["argv"], "-ngl", "20"))
+        self.assertEqual(plain["argv"].count("--no-host"), 1)
         self.assertEqual(plain["env"], {})
+
+    def test_dense_no_xdna_appends_no_host_by_default(self) -> None:
+        # 27b --no-xdna and 9b (preset xdna=false) run stock Vulkan with no
+        # XDNA_Host, so CPU layers must stay out of the pinned Vulkan_Host GTT.
+        for preset_key, serve_args in (("27b", ["--no-xdna"]), ("9b", [])):
+            with self.subTest(preset=preset_key):
+                plan = self._dry_run(preset_key, serve_args=serve_args)
+                self.assertEqual(plan["argv"].count("--no-host"), 1)
+                self.assertTrue(plan["no_host"])
+                self.assertFalse(plan["vulkan_host"])
+
+        # ggml-xdna on: XDNA_Host takes the CPU layers, argv is unchanged.
+        hybrid = self._dry_run("27b")
+        self.assertNotIn("--no-host", hybrid["argv"])
+        self.assertFalse(hybrid["no_host"])
+        self.assertFalse(hybrid["vulkan_host"])
+
+    def test_allow_vulkan_host_opts_out_of_the_auto_flag(self) -> None:
+        plan = self._dry_run("27b", serve_args=["--no-xdna", "--allow-vulkan-host"])
+        self.assertNotIn("--no-host", plan["argv"])
+        self.assertFalse(plan["no_host"])
+        self.assertTrue(plan["vulkan_host"])
+
+    def test_no_host_is_not_duplicated(self) -> None:
+        passthrough = self._dry_run("27b", serve_args=["--no-xdna", "--extra-arg=--no-host"])
+        self.assertEqual(passthrough["argv"].count("--no-host"), 1)
+        self.assertTrue(passthrough["no_host"])
+
+        with mock.patch.dict(os.environ, {"LLAMA_ARG_NO_HOST": "1"}):
+            env_plan = self._dry_run("27b", serve_args=["--no-xdna"])
+        self.assertNotIn("--no-host", env_plan["argv"])
+        self.assertTrue(env_plan["no_host"])
+
+        common = dict(
+            llama_server="llama-server",
+            model_path="m.gguf",
+            backend_so="b.so",
+            state_dir="/state",
+            ngl=36,
+            ctx=16384,
+        )
+        plan = self.coh.build_serve_command(**common, no_host=True)
+        self.assertEqual(plan["argv"].count("--no-host"), 1)
+        plan = self.coh.build_serve_command(**common, no_host=True, extra_args=["--no-host"])
+        self.assertEqual(plan["argv"].count("--no-host"), 1)
+        with mock.patch.dict(os.environ, {"LLAMA_ARG_NO_HOST": "1"}):
+            plan = self.coh.build_serve_command(**common, no_host=True)
+        self.assertNotIn("--no-host", plan["argv"])
+
+    def test_false_llama_arg_no_host_does_not_count_as_set(self) -> None:
+        # llama.cpp only honours a void-flag env var for on/enabled/true/1, so
+        # LLAMA_ARG_NO_HOST=0 leaves Vulkan_Host on and the CLI flag is still needed.
+        for value in ("0", "false", "off", "disabled", "TRUE", " 1"):
+            with self.subTest(value=value):
+                with mock.patch.dict(os.environ, {"LLAMA_ARG_NO_HOST": value}):
+                    plan = self._dry_run("27b", serve_args=["--no-xdna"])
+                self.assertEqual(plan["argv"].count("--no-host"), 1)
+                self.assertTrue(plan["no_host"])
+                self.assertFalse(plan["vulkan_host"])
+        with mock.patch.dict(os.environ, {"LLAMA_ARG_NO_HOST": "0"}):
+            plan = self._dry_run("27b", serve_args=["--no-xdna", "--allow-vulkan-host"])
+        self.assertNotIn("--no-host", plan["argv"])
+        self.assertFalse(plan["no_host"])
+        self.assertTrue(plan["vulkan_host"])
 
     def test_9b_npu_no_xdna_drops_backend_env_and_keeps_ngl(self) -> None:
         plain = self._dry_run("9b-npu", serve_args=["--no-xdna"])

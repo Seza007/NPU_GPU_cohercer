@@ -1427,6 +1427,16 @@ def _fmt_share(value: float | int | str) -> str:
     return f"{float(value):g}"
 
 
+def _llama_env_truthy(value: "str | None") -> bool:
+    """Match llama.cpp common_arg_utils::is_truthy for a flag env var.
+
+    A void flag such as LLAMA_ARG_NO_HOST only takes effect for exactly
+    ``on``/``enabled``/``true``/``1`` (case-sensitive, no trimming); ``0``,
+    ``false`` and anything else leave it off.
+    """
+    return value in ("on", "enabled", "true", "1")
+
+
 def _extra_has_flag(extra_args: list[str] | None, flag: str) -> bool:
     """True when passthrough args already carry ``flag`` (``--flag`` or ``--flag=value``)."""
     for token in extra_args or []:
@@ -1629,8 +1639,14 @@ def compute_ctx_budget(
     file_size_bytes: int | None = None,
     tiers: tuple[int, ...] = DEFAULT_CTX_TIERS,
     mem_available_bytes: int | None = None,
+    vulkan_host: bool = False,
 ) -> dict[str, Any]:
-    """Compute exact hybrid DeltaNet+GQA vs dense KV/state memory budgets across context tiers."""
+    """Compute exact hybrid DeltaNet+GQA vs dense KV/state memory budgets across context tiers.
+
+    ``vulkan_host`` models llama.cpp's default stock-Vulkan host buffer: without
+    ``--no-host`` the weights of CPU-listed layers land in ``Vulkan_Host``, a
+    pinned GTT buffer, so they count toward GTT instead of anonymous RAM.
+    """
     if "metadata" in gguf_meta and isinstance(gguf_meta["metadata"], dict):
         meta = gguf_meta["metadata"]
         fsize = int(file_size_bytes if file_size_bytes is not None else gguf_meta.get("file_size_bytes", 0))
@@ -1684,6 +1700,8 @@ def compute_ctx_budget(
 
     eff_ngl = block_count if ngl is None else max(0, min(int(ngl), block_count + 1))
     gpu_weights_bytes = int(round(fsize * (eff_ngl / (block_count + 1)))) if block_count >= 0 else 0
+    cpu_weights_bytes = max(fsize - gpu_weights_bytes, 0)
+    gtt_weights_bytes = fsize if vulkan_host else gpu_weights_bytes
     gpu_layer_frac = (min(eff_ngl, block_count) / block_count) if block_count > 0 else 0.0
     overhead_bytes = 900 * _MIB
 
@@ -1708,7 +1726,7 @@ def compute_ctx_budget(
         for ctx in active_tiers:
             kv_total_bytes = int(round(ctx * kv_bytes_per_token))
             gpu_kv_state_bytes = int(round((kv_total_bytes + fixed_state_bytes) * gpu_layer_frac))
-            gpu_gtt_bytes = gpu_weights_bytes + gpu_kv_state_bytes + overhead_bytes
+            gpu_gtt_bytes = gtt_weights_bytes + gpu_kv_state_bytes + overhead_bytes
             uma_total_bytes = fsize + kv_total_bytes + fixed_state_bytes + overhead_bytes
 
             gtt_oom = gtt_limit is not None and gpu_gtt_bytes > gtt_limit
@@ -1736,6 +1754,7 @@ def compute_ctx_budget(
             rows.append({
                 "ctx": ctx,
                 "kv_total_bytes": kv_total_bytes,
+                "gtt_weights_bytes": gtt_weights_bytes,
                 "gpu_gtt_bytes": gpu_gtt_bytes,
                 "uma_total_bytes": uma_total_bytes,
                 "gtt_headroom_bytes": gtt_headroom,
@@ -1792,6 +1811,9 @@ def compute_ctx_budget(
         "offload": {
             "ngl": eff_ngl,
             "gpu_weights_bytes": gpu_weights_bytes,
+            "cpu_weights_bytes": cpu_weights_bytes,
+            "gtt_weights_bytes": gtt_weights_bytes,
+            "vulkan_host": bool(vulkan_host),
             "gpu_layer_fraction": round(gpu_layer_frac, 4),
             "overhead_bytes": overhead_bytes,
         },
@@ -1815,8 +1837,14 @@ def check_serve_memory_preflight(
     mem_available_bytes: int | None = None,
     gtt_total_bytes: int | None = None,
     swap_free_bytes: int | None = None,
+    vulkan_host: bool = False,
 ) -> dict[str, Any]:
-    """Verify live MemAvailable and GTT headroom before launching llama-server."""
+    """Verify live MemAvailable and GTT headroom before launching llama-server.
+
+    ``vulkan_host`` counts the weights of CPU-listed layers as GTT for a stock
+    Vulkan launch without ``--no-host`` (they land in the pinned Vulkan_Host
+    buffer). Without it they are anonymous RAM, as with ``--no-host``.
+    """
     if mem_available_bytes is None:
         meminfo = read_proc_meminfo()
         mem_available_bytes = meminfo.get("MemAvailable")
@@ -1833,6 +1861,7 @@ def check_serve_memory_preflight(
         gtt_total_bytes=gtt_total_bytes,
         tiers=(ctx,),
         mem_available_bytes=mem_available_bytes,
+        vulkan_host=vulkan_host,
     )
     tiers = budget["evaluations"][kv_type]["tiers"]
     if not tiers:
@@ -1844,10 +1873,15 @@ def check_serve_memory_preflight(
 
     gtt_limit = (host_gtt_total - 512 * _MIB) if host_gtt_total is not None else None
     if gtt_limit is not None and gpu_gtt_bytes > gtt_limit:
+        host_hint = (
+            " The CPU-side layers are counted in GTT because Vulkan_Host holds them; "
+            "pass --no-host to llama-server (or drop --allow-vulkan-host) to keep them in RAM."
+            if vulkan_host else ""
+        )
         raise CohercerError(
             f"Preflight GTT check failed: estimated GPU GTT {_fmt_gib(gpu_gtt_bytes)} exceeds "
-            f"usable GTT limit {_fmt_gib(gtt_limit)} (total {_fmt_gib(host_gtt_total)} - 512 MiB guard). "
-            f"Lower --ngl, lower --ctx, switch KV cache (-ctk/-ctv q4_0), or pass --force to override."
+            f"usable GTT limit {_fmt_gib(gtt_limit)} (total {_fmt_gib(host_gtt_total)} - 512 MiB guard)."
+            f"{host_hint} Lower --ngl, lower --ctx, switch KV cache (-ctk/-ctv q4_0), or pass --force to override."
         )
 
     uma_safe_limit = (mem_available_bytes - 768 * _MIB) if mem_available_bytes is not None else None
@@ -1873,6 +1907,7 @@ def check_serve_memory_preflight(
         "ctx": ctx,
         "kv_type": kv_type,
         "gpu_gtt_bytes": gpu_gtt_bytes,
+        "vulkan_host": bool(vulkan_host),
         "gtt_total_bytes": host_gtt_total,
         "gtt_limit_bytes": gtt_limit,
         "uma_total_bytes": uma_total_bytes,
@@ -3293,6 +3328,7 @@ def build_serve_command(
     load_mode: str | None = None,
     lazy_mode: str | None = None,
     no_repack: bool = False,
+    no_host: bool = False,
     fit: str | None = None,
     allow_mlock: bool = False,
     op_offload: bool | None = None,
@@ -3391,6 +3427,15 @@ def build_serve_command(
         argv.extend(["-lzm", str(lazy_mode)])
     if no_repack:
         argv.append("-nr")
+    # Keep CPU-list weights in anonymous RAM: a passthrough copy (CLI or
+    # LLAMA_ARG_NO_HOST) already reaches llama-server, so never duplicate it.
+    env_source = env if env is not None else os.environ
+    if (
+        no_host
+        and not _extra_has_flag(extra_args, "--no-host")
+        and not _llama_env_truthy(env_source.get("LLAMA_ARG_NO_HOST"))
+    ):
+        argv.append("--no-host")
     if op_offload is False:
         argv.append("--no-op-offload")
     eff_fit = fit if fit is not None else ("off" if moe else None)
@@ -4328,7 +4373,7 @@ def _resolve_serve_cpu_moe(
     # WP-L1a: --mtp loads the MTP block and keeps its experts on the host.  A
     # passthrough --spec-type draft-mtp also loads it (upstream appends types).
     load_mtp = bool(preset and preset.get("load_mtp")) or mtp_plan.load_mtp
-    no_host = "--no-host" in extra or bool(os.environ.get("LLAMA_ARG_NO_HOST", "").strip())
+    no_host = "--no-host" in extra or _llama_env_truthy(os.environ.get("LLAMA_ARG_NO_HOST"))
     if args.assume_vulkan_nvfp4_scale:
         capable, reason = True, "--assume-vulkan-nvfp4-scale"
     else:
@@ -4553,8 +4598,14 @@ def _dense_guard_needs(
     ctx: int,
     kv_type: str,
     mem_avail: int | None,
+    *,
+    vulkan_host: bool = False,
 ) -> tuple[int, int]:
-    """Return (gtt_need_bytes, anon_need_bytes) for dense modes via ctx_budget."""
+    """Return (gtt_need_bytes, anon_need_bytes) for dense modes via ctx_budget.
+
+    ``vulkan_host`` charges the CPU-side layer weights to GTT (Vulkan_Host);
+    otherwise they are anonymous RAM (``--no-host``).
+    """
     if not model_path.is_file():
         return 0, 0
     try:
@@ -4567,6 +4618,7 @@ def _dense_guard_needs(
         kv_types=(kv_type,),
         tiers=(ctx,),
         mem_available_bytes=mem_avail,
+        vulkan_host=vulkan_host,
     )
     tiers = budget["evaluations"][kv_type]["tiers"]
     if not tiers:
@@ -4764,6 +4816,27 @@ def cmd_serve(args: argparse.Namespace) -> int:
         )
     llama_server, backend_so = select_serve_toolchain(preset, repo_root, notices=notices)
     moe_mode = is_moe_model_mode(preset, model_path)
+    user_no_host = _extra_has_flag(args.extra_arg, "--no-host") or _llama_env_truthy(
+        os.environ.get("LLAMA_ARG_NO_HOST")
+    )
+    # Dense presets without ggml-xdna have no XDNA_Host (RAM) for the CPU-list
+    # layers, so stock Vulkan would park them in Vulkan_Host, a pinned GTT
+    # buffer. Default to llama-server --no-host (anonymous RAM) instead.
+    auto_no_host = (
+        bool(preset and not preset.get("moe") and not load_xdna)
+        and not bool(getattr(args, "allow_vulkan_host", False))
+    )
+    no_host = user_no_host or auto_no_host
+    # With ggml-xdna the CPU-list weights go to XDNA_Host (RAM), which the dense
+    # estimate already counts as anonymous memory; Vulkan_Host only applies off
+    # the XDNA path.
+    dense_vulkan_host = not moe_mode and not no_host and not load_xdna
+    if auto_no_host:
+        notices.append(
+            "dense preset without ggml-xdna: appending llama-server --no-host so CPU-resident "
+            "layers use anonymous RAM instead of the pinned Vulkan_Host GTT buffer "
+            "(pass --allow-vulkan-host to keep the old placement)."
+        )
     cpu_moe_layers_spec = _cpu_moe_layers_from_args(args, preset)
     if cpu_moe_layers_spec is not None:
         parse_cpu_moe_layers(cpu_moe_layers_spec)
@@ -4819,6 +4892,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             ngl=ngl,
             ctx=ctx,
             kv_type=kv_type,
+            vulkan_host=dense_vulkan_host,
         )
 
     if load_xdna and not backend_so.is_file() and not args.dry_run:
@@ -4900,6 +4974,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         load_mode=load_mode_arg,
         lazy_mode=lazy_mode_arg,
         no_repack=no_repack_arg,
+        no_host=no_host,
         fit=fit_arg,
         allow_mlock=bool(args.force and (moe_mode or requires_mmap)),
         op_offload=(preset.get("op_offload") if preset else None),
@@ -4932,7 +5007,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if moe_mode:
         gtt_need, anon_need, hot_cpu_file = _moe_guard_needs(moe_report, n_cpu_moe)
     else:
-        gtt_need, anon_need = _dense_guard_needs(model_path, ngl=ngl, ctx=ctx, kv_type=kv_type, mem_avail=mem_avail)
+        gtt_need, anon_need = _dense_guard_needs(
+            model_path, ngl=ngl, ctx=ctx, kv_type=kv_type, mem_avail=mem_avail,
+            vulkan_host=dense_vulkan_host,
+        )
         hot_cpu_file = 0
 
     if guard_calibrate:
@@ -5049,6 +5127,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "host": args.host,
             "port": args.port,
             "alias": alias,
+            "no_host": bool(no_host),
+            "vulkan_host": bool(dense_vulkan_host),
             "env": plan["env"],
             "argv": plan["argv"],
             "slot": {
@@ -5868,6 +5948,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-xdna", action="store_true", default=False,
         help="Do not set GGML_BACKEND_PATH/GGML_XDNA_* (stock llama-server); allowed for presets that load "
         "ggml-xdna (27b, 9b-npu, inkling). -ngl stays the same, so layers off Vulkan run on CPU.",
+    )
+    p_srv.add_argument(
+        "--allow-vulkan-host", action="store_true", default=False,
+        help="Dense presets without ggml-xdna: do not append llama-server --no-host; keep CPU-resident "
+        "layers in the pinned Vulkan_Host GTT buffer (the preflight then counts them in GTT need).",
     )
     p_srv.add_argument("--no-webui", action="store_true", help="Disable llama-server Web UI.")
     p_srv.add_argument("--daemon", action="store_true", help="Run in background and wait for /health readiness.")
