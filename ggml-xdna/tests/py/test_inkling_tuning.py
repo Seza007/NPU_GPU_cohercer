@@ -130,6 +130,7 @@ class InklingTuningBase(unittest.TestCase):
             mock.patch.object(self.coh, "_resolve_serve_cpu_moe", return_value=(None, None)),
             mock.patch.object(self.coh, "read_mem_available_bytes", return_value=mem_available_bytes),
             mock.patch.object(self.coh, "probe_systemd_run", return_value=systemd_available),
+            mock.patch.object(self.coh, "probe_systemd_inhibit", return_value=False),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):

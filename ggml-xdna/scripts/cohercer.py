@@ -19,7 +19,7 @@ Stdlib-only Python 3.10+. No third-party packages required.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import contextlib
 import datetime as _dt
 import fcntl
@@ -1418,6 +1418,26 @@ def read_mem_available_bytes(path: str | Path | None = None) -> int | None:
 def probe_systemd_run() -> bool:
     """Return True when ``systemd-run --user --scope`` is available (injectable for tests)."""
     return bool(_load_sibling_module("launch_guard").systemd_run_available())
+
+
+INHIBIT_WHAT = "sleep:idle:handle-lid-switch"
+
+
+def probe_systemd_inhibit() -> bool:
+    """Return True when ``systemd-inhibit`` is on PATH (pure PATH lookup, no subprocess)."""
+    return shutil.which("systemd-inhibit") is not None
+
+
+def build_inhibit_argv(argv: list[str], why: str) -> list[str]:
+    """Prefix ``argv`` with a blocking systemd-inhibit sleep/idle/lid-switch lock."""
+    return [
+        "systemd-inhibit",
+        f"--what={INHIBIT_WHAT}",
+        "--mode=block",
+        "--who=cohercer",
+        f"--why={why}",
+        *argv,
+    ]
 
 
 def find_amdgpu_drm_device(drm_root: str | Path = "/sys/class/drm") -> Path | None:
@@ -4513,6 +4533,47 @@ def cmd_install(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # Subcommand: serve / status / stop
 # ---------------------------------------------------------------------------
+def _launched_child_pid(pid: int, proc_root: Path = Path("/proc")) -> int | None:
+    """Return the first direct child of ``pid`` from /proc, or ``None``."""
+    try:
+        text = (proc_root / str(pid) / "task" / str(pid) / "children").read_text(
+            encoding="utf-8"
+        )
+    except OSError:
+        return None
+    for token in text.split():
+        if token.isdigit():
+            return int(token)
+    return None
+
+
+def resolve_inhibited_pid(
+    pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+    timeout: float = 5.0,
+    poll: Callable[[], int | None] | None = None,
+) -> int:
+    """Return the llama-server PID behind a ``systemd-inhibit`` parent.
+
+    systemd-inhibit forks the wrapped command and waits, so the Popen PID is the
+    inhibitor, not llama-server. The direct child survives ``exec`` through
+    systemd-run/the oom wrapper and is what ``stop``/``status`` must track. Falls
+    back to ``pid`` when the child never appears (for example the inhibitor
+    failed before forking); the caller's premature-exit handling then applies.
+    """
+    deadline = time.monotonic() + max(timeout, 0.0)
+    while True:
+        child = _launched_child_pid(pid, proc_root)
+        if child is not None:
+            return child
+        if poll is not None and poll() is not None:
+            return pid
+        if time.monotonic() >= deadline:
+            return pid
+        time.sleep(0.02)
+
+
 def _pid_is_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -5605,6 +5666,23 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if not guarded.systemd_used and guarded.fallback_reason:
         notices.append(guarded.fallback_reason)
 
+    # Hold a blocking sleep/idle/lid-switch inhibitor for the whole run. The
+    # 2026-12-12 27b freeze followed a suspend-then-hibernate resume by 38 s, and
+    # this wrapper stays outside systemd-run so the lock covers the whole scope.
+    no_inhibit = bool(getattr(args, "no_inhibit", False))
+    inhibit_available = probe_systemd_inhibit()
+    inhibit = inhibit_available and not no_inhibit
+    if inhibit:
+        plan["argv"] = build_inhibit_argv(
+            plan["argv"], f"llama-server {preset['name'] if preset else alias}"
+        )
+    elif not no_inhibit:
+        notices.append(
+            "systemd-inhibit is unavailable: launching without a blocking "
+            "sleep/idle/lid-switch inhibitor"
+        )
+    plan["inhibit"] = inhibit
+
     if args.dry_run:
         if moe_report is not None:
             # The MoE report sized the checkpoints from the same header it read;
@@ -5629,6 +5707,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "alias": alias,
             "no_host": bool(no_host),
             "vulkan_host": bool(dense_vulkan_host),
+            "inhibit": bool(inhibit),
             "env": plan["env"],
             "argv": plan["argv"],
             "cache_ram_mib": cache_ram_plan.mib,
@@ -5687,6 +5766,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 print(f"  {k}={v}")
             for notice in notices:
                 print(f"  note: {notice}")
+            print(
+                f"  sleep-inhibit: {'systemd-inhibit (sleep/idle/lid-switch blocked)' if inhibit else 'off'}"
+            )
             print(f"  CMD: {' '.join(plan['argv'])}")
         return 0
 
@@ -5767,7 +5849,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
         finally:
             log_fh.close()
 
-        _write_state(proc.pid)
+        state_pid = (
+            resolve_inhibited_pid(proc.pid, poll=proc.poll)
+            if plan.get("inhibit")
+            else proc.pid
+        )
+        _write_state(state_pid)
         health_url = f"http://{args.host}:{args.port}/health"
         deadline = time.monotonic() + float(args.startup_timeout)
         ready = False
@@ -5786,9 +5873,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
         if not ready:
             try:
-                proc.terminate()
+                os.kill(state_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
                 proc.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
+                try:
+                    os.kill(state_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 proc.kill()
             pid_file.unlink(missing_ok=True)
             tail = _tail_file(log_file)
@@ -5800,14 +5894,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps({
                 "status": "running",
-                "pid": proc.pid,
+                "pid": state_pid,
                 "webui_url": base_url,
                 "api_url": f"{base_url}/v1",
                 "log_file": str(log_file),
                 "stats_out": str(stats_file),
             }, indent=2))
         else:
-            print(f"Server ready (PID {proc.pid})")
+            print(f"Server ready (PID {state_pid})")
             print(f"  Web UI     : {base_url}")
             print(f"  OpenAI API : {base_url}/v1")
             print(f"  Log file   : {log_file}")
@@ -5816,11 +5910,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     # Foreground mode
     proc = subprocess.Popen(plan["argv"], env=child_env)
-    _write_state(proc.pid)
+    state_pid = (
+        resolve_inhibited_pid(proc.pid, poll=proc.poll)
+        if plan.get("inhibit")
+        else proc.pid
+    )
+    _write_state(state_pid)
 
     def _forward_sig(signum: int, _frame: Any) -> None:
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGTERM)
+        try:
+            os.kill(state_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
 
     old_int = signal.signal(signal.SIGINT, _forward_sig)
     old_term = signal.signal(signal.SIGTERM, _forward_sig)
@@ -6467,6 +6568,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_srv.add_argument("--no-webui", action="store_true", help="Disable llama-server Web UI.")
     p_srv.add_argument("--daemon", action="store_true", help="Run in background and wait for /health readiness.")
+    p_srv.add_argument(
+        "--no-inhibit", action="store_true", default=False,
+        help="Do not wrap llama-server in systemd-inhibit (skip the blocking sleep/idle/lid-switch lock).",
+    )
     p_srv.add_argument("--startup-timeout", type=int, default=180, help="Daemon health wait timeout in seconds.")
     p_srv.add_argument(
         "--n-cpu-moe",
