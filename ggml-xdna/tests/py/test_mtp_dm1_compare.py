@@ -627,9 +627,31 @@ class ArgmaxCheckTests(_Base):
         mtp = summary["by_label"]["mtp"]
         self.assertEqual(mtp["tokens_checked"], 1)
         self.assertEqual(mtp["non_argmax"], 1)
+        # Lowest returned logprob -3.0 bounds the margin below by 2.9 > 0.5.
+        self.assertEqual(mtp["outside_top_n"], 1)
+        self.assertEqual(mtp["outside_top_n_unclassified"], 0)
+        self.assertTrue(mtp["margin_filter_complete"])
+        self.assertEqual(mtp["margin_gt_0_5"], 1)
+        self.assertEqual(mtp["non_argmax_rate_margin_gt_0_5"], 1.0)
+        self.assertIsNone(mtp["first_offending"][0]["margin"])
+        self.assertAlmostEqual(mtp["first_offending"][0]["margin_lower_bound"], 2.9)
+
+    def test_outside_top_n_with_small_bound_is_unclassified(self) -> None:
+        gens = self._write_gens(
+            [{"id": "m1", "prompt": "P", "tokens": [4], "label": "mtp"}]
+        )
+        server = _Server([1], [_top_response([(9, -0.1), (5, -0.3)])])
+        out = self.tmp / "check.json"
+        with mock.patch.object(self.mod, "post_json", server.post_json):
+            rc, _out, _err = self._run(
+                ["argmax-check", "--gens", str(gens), "--out", str(out)]
+            )
+        self.assertEqual(rc, 0)
+        mtp = json.loads(out.read_text())["by_label"]["mtp"]
+        self.assertEqual(mtp["outside_top_n_unclassified"], 1)
+        self.assertFalse(mtp["margin_filter_complete"])
         self.assertEqual(mtp["margin_gt_0_5"], 0)
         self.assertIsNone(mtp["non_argmax_rate_margin_gt_0_5"])
-        self.assertIsNone(mtp["first_offending"][0]["margin"])
 
     def test_probability_format_is_accepted(self) -> None:
         gens = self._write_gens(

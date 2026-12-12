@@ -716,6 +716,8 @@ def argmax_check(
                 "non_argmax": 0,
                 "margin_gt_0_5": 0,
                 "non_argmax_margin_gt_0_5": 0,
+                "outside_top_n": 0,
+                "outside_top_n_unclassified": 0,
                 "first_offending": [],
             }
             by_label[label] = stats
@@ -746,6 +748,16 @@ def argmax_check(
                 else top1_logprob - generated_logprob
             )
             non_argmax = generated != top1_token
+            # A token outside the returned top-N has logprob <= the lowest returned
+            # one, so top1 - lowest is a lower bound on its margin. If that bound
+            # already exceeds 0.5 the token is classified as a non-near-tie;
+            # otherwise it cannot be classified and is reported as unclassified.
+            margin_lower_bound = None
+            if generated_logprob is None:
+                stats["outside_top_n"] += 1
+                margin_lower_bound = top1_logprob - min(lp for _, lp in top)
+                if margin_lower_bound <= 0.5:
+                    stats["outside_top_n_unclassified"] += 1
             stats["tokens_checked"] += 1
             total += 1
             if non_argmax:
@@ -758,9 +770,12 @@ def argmax_check(
                             "generated": generated,
                             "top1": top1_token,
                             "margin": margin,
+                            "margin_lower_bound": margin_lower_bound,
                         }
                     )
-            if margin is not None and margin > 0.5:
+            if (margin is not None and margin > 0.5) or (
+                margin_lower_bound is not None and margin_lower_bound > 0.5
+            ):
                 stats["margin_gt_0_5"] += 1
                 if non_argmax:
                     stats["non_argmax_margin_gt_0_5"] += 1
@@ -773,6 +788,10 @@ def argmax_check(
         stats["non_argmax_rate_margin_gt_0_5"] = (
             stats["non_argmax_margin_gt_0_5"] / near_ties if near_ties else None
         )
+        # The filtered rate excludes unclassified outside-top-N tokens; flag it
+        # so a gate never silently passes on an incomplete denominator. Raise
+        # --n-probs until this is true.
+        stats["margin_filter_complete"] = stats["outside_top_n_unclassified"] == 0
     return {
         "schema": SCHEMA_ARGMAX,
         "url": base_url,
