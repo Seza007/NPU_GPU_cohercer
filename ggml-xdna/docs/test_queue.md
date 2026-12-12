@@ -60,6 +60,6 @@ Status is `queued` when no code WP blocks the command and `blocked-on-code` othe
 
 15. **27b NPU probe gate** — **Status:** initial probe failed: driver rejected `MASKPOLL` (`Unsupported op 4`), triggering R-9 and memguard CPU-failover kill. Validator rejection was restored and q6k sequences repaired; 8 bundles regenerated and NMSE ≤2.9e-12. Toolchain pairing fixed. (2026-12-12; [note](notes/2026-12-12-27b-npu-probe-fail.md)).
 
-16. **MTP D-M1 quality at ctx 4096** — **Status:** PASS (quality); corrected clear-error rates 0.49% MTP vs 0.68% baseline. Aggregate tg 16.13 vs 16.64 t/s, so no speedup on this mix. Cache-RAM budget fix in progress. (2026-12-12; [note](notes/2026-12-12-MTP-DM1.md)).
+16. **MTP D-M1 quality at ctx 4096** — **Status:** PASS (quality); corrected clear-error rates 0.49% MTP vs 0.68% baseline. Aggregate tg 16.13 vs 16.64 t/s, so no speedup on this mix. Cache-RAM budget fix merged (fa6805d, e0076e2); long-session re-measure pending. (2026-12-12; [note](notes/2026-12-12-MTP-DM1.md)).
 
 17. **27b NPU-hybrid retry** — **Status:** probe passed (187 T1 dispatches), three measured reps completed, no hardware faults or guard triggers. Retain Vulkan+CPU as default; NPU only helped decode. (2026-12-12; [note](notes/2026-12-12-27b-npu-retry.md)).

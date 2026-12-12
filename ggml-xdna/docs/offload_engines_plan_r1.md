@@ -586,11 +586,11 @@ The evening batch completed rows 13–17 and resolved the initial dense 27b plac
 
 The first row 15 NPU probe accepted `MASKPOLL` in validation, but the kernel driver rejected opcode 4, causing R-9 recovery and a memguard kill during CPU failover. The validator now rejects that unsupported operation; the q6k IRON sequence was fixed to await its A/B fills, and regenerated bundles passed validation. Row 17's probe and measured run completed without inference faults. At `ngl=36`, NPU hybrid improved tg 5.6% but reduced pp 20.0% and increased mean request wall time from 52.43 to 53.72 s. Retain Vulkan+CPU (`--no-host`) as default; test routing prefill-size q6k matmuls away from the NPU while keeping decode on it. See [27b NPU probe note](notes/2026-12-12-27b-npu-probe-fail.md) and [retry comparison](notes/2026-12-12-27b-npu-retry.md).
 
-Row 16 passed D-M1 quality. After correcting the denominator, clear non-argmax rates are 0.49% for MTP and 0.68% for baseline, with complete margin filtering. Aggregate tg was 16.13 vs 16.64 t/s and acceptance was 46.9%, so there was no average speedup at ctx 4096 on this mix. The cache-RAM budget fix remains **in progress**. See the [MTP note](notes/2026-12-12-MTP-DM1.md).
+Row 16 passed D-M1 quality. After correcting the denominator, clear non-argmax rates are 0.49% for MTP and 0.68% for baseline, with complete margin filtering. Aggregate tg was 16.13 vs 16.64 t/s and acceptance was 46.9%, so there was no average speedup at ctx 4096 on this mix. The cache-RAM budget fix is merged (3fd8251, ca55698, merge fa6805d; defaults trimmed in e0076e2): cohercer now always emits `--cache-ram` (qwen4-35b 512 MiB, inkling 1024, 9b 512, 27b 0), pins small context-checkpoint counts for dense presets (27b 1, 9b 8), and charges cache plus checkpoints x parallel slots to the RAM need in preflight and the launch guard. Not yet re-measured on a long session. See the [MTP note](notes/2026-12-12-MTP-DM1.md).
 
 Open follow-ups:
 
-1. Finish the cohercer cache-RAM budget fix and recheck the baseline cache/checkpoint memory path.
+1. Re-measure the merged cache-RAM budget on a long agent session (prompt cache plus context checkpoints).
 2. Rerun MTP at ctx 32k with N pinned; the evening D-M1 result was at ctx 4096.
 3. For 27b NPU, route prefill-size q6k matmuls away from the NPU while keeping decode on it; q6k used 69.7% of NPU T1 wall time and pp lost 20%.
 4. Row 12 n-gram still needs a real agent trace with repeated code or tool output.
