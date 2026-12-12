@@ -579,3 +579,19 @@ Raw result directories are gitignored. The four committed notes below contain th
 ### 12.2 Ranking update
 
 MTP is back in play, conditional on a pinned-N throughput rerun and D-M1; it is not accepted as a default. N-gram remains untested because no draft was proposed. Warm-up moves from “held for warm_ranges budget/accounting fix” to “mechanism works, strict majflt pass criterion unresolved.” First-N placement remains selected over the tested layer set.
+
+## 13. Evening results (2026-12-12)
+
+The evening batch completed rows 13–17 and resolved the initial dense 27b placement and NPU bundle failures. Row 14's Qwen4 smoke runs passed. Dense 27b `--no-xdna` without `--no-host` exceeded the 10.88 GiB GTT stop line; the `--no-host` run stayed at 8.67 GiB peak GTT and completed. The cohercer fix to auto-add `--no-host` for dense no-XDNA runs and charge `Vulkan_Host` in GTT estimates is merged (`cf0c275`, `21762a9`, merge `1ff90dd`).
+
+The first row 15 NPU probe accepted `MASKPOLL` in validation, but the kernel driver rejected opcode 4, causing R-9 recovery and a memguard kill during CPU failover. The validator now rejects that unsupported operation; the q6k IRON sequence was fixed to await its A/B fills, and regenerated bundles passed validation. Row 17's probe and measured run completed without inference faults. At `ngl=36`, NPU hybrid improved tg 5.6% but reduced pp 20.0% and increased mean request wall time from 52.43 to 53.72 s. Retain Vulkan+CPU (`--no-host`) as default; test routing prefill-size q6k matmuls away from the NPU while keeping decode on it. See [27b NPU probe note](notes/2026-12-12-27b-npu-probe-fail.md) and [retry comparison](notes/2026-12-12-27b-npu-retry.md).
+
+Row 16 passed D-M1 quality. After correcting the denominator, clear non-argmax rates are 0.49% for MTP and 0.68% for baseline, with complete margin filtering. Aggregate tg was 16.13 vs 16.64 t/s and acceptance was 46.9%, so there was no average speedup at ctx 4096 on this mix. The cache-RAM budget fix remains **in progress**. See the [MTP note](notes/2026-12-12-MTP-DM1.md).
+
+Open follow-ups:
+
+1. Finish the cohercer cache-RAM budget fix and recheck the baseline cache/checkpoint memory path.
+2. Rerun MTP at ctx 32k with N pinned; the evening D-M1 result was at ctx 4096.
+3. For 27b NPU, route prefill-size q6k matmuls away from the NPU while keeping decode on it; q6k used 69.7% of NPU T1 wall time and pp lost 20%.
+4. Row 12 n-gram still needs a real agent trace with repeated code or tool output.
+5. K-W1 still has a major-fault residual above its registered threshold; fault attribution or a refined criterion remains open.
