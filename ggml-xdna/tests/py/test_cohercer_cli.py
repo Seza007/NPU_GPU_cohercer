@@ -365,6 +365,62 @@ class CohercerServeDryRunTests(unittest.TestCase):
                     extra_args=["--mlock"],
                 )
 
+    def _plan_27b(self, **kw):
+        with tempfile.TemporaryDirectory(prefix="cohercer_srv_xenv_") as td:
+            args = dict(
+                llama_server="/opt/llama/llama-server",
+                model_path="/models/test-27b.gguf",
+                backend_so="/repo/ggml-xdna/build/libggml-xdna.so",
+                state_dir=Path(td) / "state",
+                ngl=36,
+                ctx=4096,
+                profile="qwen38-27b",
+            )
+            args.update(kw)
+            return self.coh.build_serve_command(**args)
+
+    def test_27b_preset_pins_q6k_max_m_gate(self) -> None:
+        preset_env = self.coh.PRESETS["27b"]["xdna_env"]
+        self.assertEqual(preset_env, {"GGML_XDNA_T1_MAX_M_Q6K": "31"})
+        for key in preset_env:
+            self.assertIn(key, self.coh.XDNA_ENV_KEYS)
+        # Other dense presets do not pin a gate.
+        self.assertNotIn("xdna_env", self.coh.PRESETS["9b-npu"])
+
+        plan = self._plan_27b(env={}, xdna_env=preset_env)
+        self.assertEqual(plan["env"]["GGML_XDNA_T1_MAX_M_Q6K"], "31")
+        # q4k stays on the NPU: no q4k or global limit is emitted.
+        self.assertNotIn("GGML_XDNA_T1_MAX_M_Q4K", plan["env"])
+        self.assertNotIn("GGML_XDNA_T1_MAX_M", plan["env"])
+
+    def test_preset_xdna_env_user_value_wins_and_off_drops_it(self) -> None:
+        preset_env = self.coh.PRESETS["27b"]["xdna_env"]
+        # A value the user already exports is left alone (child env inherits it).
+        plan = self._plan_27b(env={"GGML_XDNA_T1_MAX_M_Q6K": "0"}, xdna_env=preset_env)
+        self.assertNotIn("GGML_XDNA_T1_MAX_M_Q6K", plan["env"])
+        # No NPU backend -> no GGML_XDNA_* env at all.
+        plan = self._plan_27b(env={}, xdna_env=preset_env, xdna=False)
+        self.assertEqual(plan["env"], {})
+        # Unknown keys are rejected rather than silently exported.
+        with self.assertRaises(self.coh.CohercerError):
+            self._plan_27b(env={}, xdna_env={"GGML_XDNA_NOT_A_KNOB": "1"})
+
+    def test_serve_dry_run_27b_plan_includes_max_m_gate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_srv_cli_") as td:
+            root = Path(td)
+            model_file = root / "Huihui-Qwen3.8-27B-abliterated-Q4_K.gguf"
+            model_file.write_bytes(b"GGUF")
+            cmd = ["serve", "--model", str(model_file), "--ngl", "36", "--ctx", "4096", "--dry-run", "--json"]
+            clean = {"COHERCER_STATE_DIR": str(root / "state")}
+            proc = _run_cli_subprocess(cmd, env_overrides=clean)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["env"].get("GGML_XDNA_T1_MAX_M_Q6K"), "31")
+
+            # A user-exported value is never overridden by the preset.
+            proc = _run_cli_subprocess(cmd, env_overrides={**clean, "GGML_XDNA_T1_MAX_M_Q6K": "128"})
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertNotIn("GGML_XDNA_T1_MAX_M_Q6K", json.loads(proc.stdout)["env"])
+
     def test_serve_dry_run_subprocess_does_not_create_state_dir(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cohercer_srv_cli_") as td:
             root = Path(td)
@@ -1159,10 +1215,11 @@ class V3PresetAndRoutingTests(unittest.TestCase):
             {
                 "GGML_BACKEND_PATH", "GGML_XDNA_MODE", "GGML_XDNA_PROFILE",
                 "GGML_XDNA_FAST_MATH", "GGML_XDNA_STATS", "GGML_XDNA_STATS_OUT",
-                "GGML_XDNA_LOG_LEVEL",
+                "GGML_XDNA_LOG_LEVEL", "GGML_XDNA_T1_MAX_M_Q6K",
             },
         )
         self.assertEqual(hybrid["env"]["GGML_XDNA_MODE"], "accel")
+        self.assertEqual(hybrid["env"]["GGML_XDNA_T1_MAX_M_Q6K"], "31")
         self.assertEqual(hybrid["env"]["GGML_XDNA_PROFILE"], "qwen38-27b")
         self.assertNotIn("xdna", hybrid)
 
