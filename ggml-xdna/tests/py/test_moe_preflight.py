@@ -14,6 +14,7 @@ import io
 import json
 import math
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -1398,6 +1399,136 @@ class EffectiveResolverTests(_Base):
         for bad in (["--n-cpu-moe"], ["--n-cpu-moe", "x"], ["--n-cpu-moe", "-1"]):
             with self.assertRaises(self.coh.CohercerError):
                 eff(bad, {})
+
+
+class CpuMoeLayersTests(_Base):
+    """WP-L4a: explicit expert-layer sets via ``--cpu-moe-layers`` (``-ot``)."""
+
+    BLOCKS = 22
+    EXPERT_BYTES = 256 * 256 * 256 * 4  # 64 MiB per synthetic expert layer
+
+    def _small_model(self, blocks: int = BLOCKS) -> Path:
+        tensors = [("token_embd.weight", F32, [64, 64])]
+        for layer in range(blocks):
+            tensors.append((f"blk.{layer}.ffn_up_exps.weight", F32, [256, 256, 256]))
+        return _write_gguf(
+            self.tmp / f"small-moe-{blocks}.gguf", _moe_metadata(blocks), tensors
+        )
+
+    def _report(self, blocks: int = BLOCKS, **kw) -> dict:
+        kw.setdefault("ngl", 99)
+        kw.setdefault("mmap", True)
+        kw.setdefault("no_host", True)
+        return self.coh.compute_moe_preflight(
+            self.coh.read_gguf_model_tensors(self._small_model(blocks)),
+            ctx=1024,
+            kv_type="q8_0",
+            gtt_free_bytes=64 * GIB,
+            mem_available_bytes=64 * GIB,
+            **kw,
+        )
+
+    def _serve(self, *extra: str) -> tuple[int, dict, str]:
+        model = self._small_model()
+        with self._fake_host(64 * GIB, 64 * GIB):
+            rc, out, err = self._main(
+                ["serve", "--model", str(model), "--ctx", "1024", "--dry-run", "--json", *extra]
+            )
+        return rc, json.loads(out) if rc == 0 else {}, err
+
+    def test_parser_accepts_ranges_and_dedupes(self) -> None:
+        parse = self.coh.parse_cpu_moe_layers
+        self.assertEqual(parse("10-21"), frozenset(range(10, 22)))
+        self.assertEqual(parse("3,5,10-12"), frozenset({3, 5, 10, 11, 12}))
+        self.assertEqual(parse("5,5,10-10"), frozenset({5, 10}))
+        self.assertEqual(parse(" 3 , 5 "), frozenset({3, 5}))
+        self.assertEqual(parse("0-2", max_layer=2), frozenset({0, 1, 2}))
+
+    def test_parser_rejects_bad_specs(self) -> None:
+        parse = self.coh.parse_cpu_moe_layers
+        for bad in ("", "   ", "a", "10-", "-5", "5-3", "3,,5", "3.5", "1;2"):
+            with self.subTest(spec=bad):
+                with self.assertRaises(self.coh.CohercerError):
+                    parse(bad)
+        with self.assertRaises(self.coh.CohercerError):
+            parse("0-3", max_layer=2)
+
+    def test_regex_matches_exactly_the_layer_set(self) -> None:
+        pattern = re.compile(
+            self.coh.cpu_moe_layers_regex(self.coh.parse_cpu_moe_layers("10-21"))
+        )
+        for layer in range(22):
+            for kind in ("up", "down", "gate"):
+                name = f"blk.{layer}.ffn_{kind}_exps.weight"
+                self.assertEqual(bool(pattern.fullmatch(name)), 10 <= layer <= 21, name)
+        self.assertTrue(pattern.fullmatch("blk.15.ffn_gate_up_exps.weight"))
+        for name in (
+            "blk.15.ffn_gate_chexps.weight",
+            "blk.15.ffn_down_chexps.weight",
+            "blk.15.ffn_up_chexps.weight",
+        ):
+            self.assertTrue(pattern.fullmatch(name), name)
+        for name in (
+            "blk.9.ffn_up_exps.weight",
+            "blk.22.ffn_up_exps.weight",
+            "blk.15.ffn_gate_inp.weight",
+            "blk.15.ffn_norm_exps.weight",
+            "blk.15.ffn_norm_chexps.weight",
+            "blk.15.attn_q.weight",
+        ):
+            self.assertFalse(pattern.fullmatch(name), name)
+
+    def test_layer_set_frees_at_least_the_first_n(self) -> None:
+        report = self._report(cpu_moe_layers=frozenset(range(10, 22)))
+        self.assertEqual(report["cpu_moe_layers"], list(range(10, 22)))
+        row = report["layer_set"]
+        self.assertIsNotNone(row)
+        self.assertEqual(row["layers"], list(range(10, 22)))
+        self.assertEqual(row["expert_override_bytes"], 12 * self.EXPERT_BYTES)
+        # 12 explicit iq2_s-style layers free more than the first-N=10 set here.
+        self.assertLessEqual(row["gtt_need_bytes"], report["rows"][10]["gtt_need_bytes"])
+        self.assertEqual(report["fits"], row["fits"])
+        self.assertTrue(report["fits"])
+        text = self.coh.format_moe_preflight(report)
+        self.assertIn("--cpu-moe-layers 10-21", text)
+        self.assertIn("set", text)
+
+    def test_out_of_range_layer_set_is_rejected(self) -> None:
+        with self.assertRaises(self.coh.CohercerError):
+            self._report(blocks=4, cpu_moe_layers=frozenset({0, 4}))
+
+    def test_serve_emits_ot_and_no_n_cpu_moe(self) -> None:
+        rc, plan, err = self._serve("--cpu-moe-layers", "10-21")
+        self.assertEqual(rc, 0, err)
+        argv = plan["argv"]
+        self.assertNotIn("--n-cpu-moe", argv)
+        self.assertEqual(argv.count("-ot"), 1)
+        pattern = re.compile(argv[argv.index("-ot") + 1].rsplit("=", 1)[0])
+        self.assertTrue(pattern.fullmatch("blk.10.ffn_up_exps.weight"))
+        self.assertTrue(pattern.fullmatch("blk.21.ffn_down_exps.weight"))
+        self.assertFalse(pattern.fullmatch("blk.9.ffn_up_exps.weight"))
+        self.assertFalse(pattern.fullmatch("blk.22.ffn_up_exps.weight"))
+        self.assertEqual(plan["moe_preflight"]["layer_set"]["layers"], list(range(10, 22)))
+
+    def test_serve_rejects_layer_set_with_n_cpu_moe(self) -> None:
+        for extra in (("--n-cpu-moe", "1"), ("--", "--n-cpu-moe", "1")):
+            with self.subTest(extra=extra):
+                rc, _, err = self._serve("--cpu-moe-layers", "10-21", *extra)
+                self.assertEqual(rc, 1, err)
+                self.assertIn("mutually exclusive", err)
+
+    def test_preflight_cli_reports_the_layer_set(self) -> None:
+        model = str(self._small_model(22))
+        with self._fake_host(64 * GIB, 64 * GIB):
+            rc, out, err = self._main(
+                ["preflight", "--model", model, "--cpu-moe-layers", "10-21", "--json"]
+            )
+        self.assertEqual(rc, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["cpu_moe_layers"], list(range(10, 22)))
+        self.assertLessEqual(
+            report["layer_set"]["gtt_need_bytes"], report["rows"][10]["gtt_need_bytes"]
+        )
 
 
 if __name__ == "__main__":
