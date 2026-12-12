@@ -43,6 +43,7 @@ __all__ = [
     "KV_BPE",
     "RS_REPLAY_ARCHES",
     "estimate",
+    "estimate_mtp",
 ]
 
 # Bytes per element for supported GGML KV cache types (matches cohercer.KV_BPE).
@@ -224,6 +225,109 @@ def _compute_ple_conv_state(meta: dict[str, Any], arch: str, n_layer: int) -> tu
     return conv_state, ple_win, ple_layers
 
 
+# Hybrid architectures whose MTP draft context receives an empty cache in
+# llama-model.cpp's hybrid branch (filter_attn still requires ``il < n_layer``,
+# so the NextN block is filtered out).  qwen4exp is special-cased there and
+# keeps its MTP attention + indexer cache (llama-model.cpp:3489-3498).
+_MTP_NO_CACHE_ARCHES: frozenset[str] = frozenset({
+    "qwen3next",
+    "qwen35",
+    "qwen35moe",
+    "clover_moe",
+    "minimax-01",
+    "zonos3",
+})
+
+# Archs whose MTP draft context runs dense MLA with no indexer cache
+# (llama-model.cpp:3111-3116, "plain attention KV cache (no DSA indexer)").
+_MTP_NO_INDEXER_ARCHES: frozenset[str] = frozenset({
+    "glm_dsa",
+    "deepseek32",
+})
+
+
+def _attention_cache_bytes(
+    raw_meta: dict[str, Any],
+    arch: str,
+    layers: list[int],
+    is_recr: list[bool],
+    *,
+    base_cells: int,
+    swa_cells: int,
+    n_stream: int,
+    swa_full: bool,
+    sliding_window: int,
+    swa_pattern: Any,
+    bpe: float,
+    use_indexer: bool,
+) -> tuple[float, float, int, int]:
+    """Sum attention KV and indexer K cache bytes over ``layers``.
+
+    Mirrors ``llama-kv-cache.cpp:209-210,230-235`` and
+    ``llama-memory-hybrid-idx.cpp:52-71`` per selected layer.  Recurrent
+    layers never allocate attention/indexer caches.
+    """
+    idx_head_k = _resolve_indexer_head_k(raw_meta, arch) if use_indexer else 0
+    kv_total = 0.0
+    idx_total = 0.0
+    attn_layers = 0
+    indexer_layers = 0
+
+    for layer in layers:
+        if is_recr[layer]:
+            continue
+        attn_layers += 1
+
+        heads = _layer_value(raw_meta, arch, "attention.head_count", layer, 0)
+        heads_kv = _layer_value(raw_meta, arch, "attention.head_count_kv", layer, heads)
+        head_dim = (int(raw_meta.get(f"{arch}.embedding_length", 0) or 0) // heads) if heads > 0 else 128
+        key_len = _layer_value(raw_meta, arch, "attention.key_length", layer, head_dim)
+        value_len = _layer_value(raw_meta, arch, "attention.value_length", layer, key_len)
+
+        is_swa = (
+            not swa_full
+            and sliding_window > 0
+            and isinstance(swa_pattern, list)
+            and layer < len(swa_pattern)
+            and bool(swa_pattern[layer])
+        )
+        cells = base_cells
+        if is_swa:
+            key_len = _layer_value(raw_meta, arch, "attention.key_length_swa", layer, key_len)
+            value_len = _layer_value(raw_meta, arch, "attention.value_length_swa", layer, value_len)
+            cells = swa_cells
+
+        kv_total += cells * n_stream * heads_kv * (key_len + value_len) * bpe
+
+        if idx_head_k > 0:
+            # llama-memory-hybrid-idx.cpp:53 (n_head_kv = 1), :56 (n_embd_head_k_full),
+            # :62-64 (MLA trick), llama-hparams.cpp:313-317 (is_mla() == true),
+            # llama-kv-cache.cpp:163,230-235 (has_v = false -> zero V cache).
+            indexer_layers += 1
+            idx_total += cells * n_stream * 1 * idx_head_k * bpe
+
+    return kv_total, idx_total, attn_layers, indexer_layers
+
+
+def _context_cells(
+    raw_meta: dict[str, Any], arch: str, ctx: int, n_seq_max: int, kv_unified: bool,
+    ubatch: int, swa_full: bool,
+) -> tuple[int, int, int, int, Any]:
+    """Return ``(base_cells, swa_cells, n_stream, sliding_window, swa_pattern)``."""
+    n_seq = max(int(n_seq_max), 1)
+    n_stream = 1 if kv_unified else n_seq
+    base_cells = _pad256(ctx) if kv_unified else _pad256(_pad256(ctx) // n_seq)
+
+    sliding_window = raw_meta.get(f"{arch}.attention.sliding_window", 0)
+    sliding_window = int(sliding_window) if isinstance(sliding_window, int) else 0
+    swa_pattern = raw_meta.get(f"{arch}.attention.sliding_window_pattern")
+    swa_cells = base_cells
+    if not swa_full and sliding_window > 0:
+        window_cells = sliding_window * (n_seq if kv_unified else 1) + ubatch
+        swa_cells = _pad256(min(base_cells, window_cells))
+    return base_cells, swa_cells, n_stream, sliding_window, swa_pattern
+
+
 def estimate(
     meta: dict[str, Any],
     ctx: int,
@@ -279,62 +383,29 @@ def estimate(
             slots.extend(list(range(start, end)) * max(passes - 1, 0))
 
     # Context cell counts (llama-context.cpp:424-440; llama-kv-cache.cpp:85).
+    base_cells, swa_cells, n_stream, sliding_window, swa_pattern = _context_cells(
+        raw_meta, arch, ctx, n_seq_max, kv_unified, ubatch, swa_full,
+    )
     n_seq = max(int(n_seq_max), 1)
-    n_stream = 1 if kv_unified else n_seq
-    base_cells = _pad256(ctx) if kv_unified else _pad256(_pad256(ctx) // n_seq)
 
-    sliding_window = raw_meta.get(f"{arch}.attention.sliding_window", 0)
-    sliding_window = int(sliding_window) if isinstance(sliding_window, int) else 0
-    swa_pattern = raw_meta.get(f"{arch}.attention.sliding_window_pattern")
-    swa_cells = base_cells
-    if not swa_full and sliding_window > 0:
-        window_cells = sliding_window * (n_seq if kv_unified else 1) + ubatch
-        swa_cells = _pad256(min(base_cells, window_cells))
-
-    embd = int(raw_meta.get(f"{arch}.embedding_length", 0) or 0)
     bpe = KV_BPE[kv_type]
 
     # 1. Attention KV cache (llama-kv-cache.cpp:209-210,230-235)
     #    and Indexer K-only cache (llama-memory-hybrid-idx.cpp:52-64,68-71).
-    idx_head_k = _resolve_indexer_head_k(raw_meta, arch)
-    kv_total = 0.0
-    idx_total = 0.0
-    attn_layers = 0
-    indexer_layers = 0
-
-    for layer in slots:
-        if is_recr[layer]:
-            continue
-        attn_layers += 1
-
-        heads = _layer_value(raw_meta, arch, "attention.head_count", layer, 0)
-        heads_kv = _layer_value(raw_meta, arch, "attention.head_count_kv", layer, heads)
-        head_dim = embd // heads if heads > 0 else 128
-        key_len = _layer_value(raw_meta, arch, "attention.key_length", layer, head_dim)
-        value_len = _layer_value(raw_meta, arch, "attention.value_length", layer, key_len)
-
-        is_swa = (
-            not swa_full
-            and sliding_window > 0
-            and isinstance(swa_pattern, list)
-            and layer < len(swa_pattern)
-            and bool(swa_pattern[layer])
-        )
-        cells = base_cells
-        if is_swa:
-            key_len = _layer_value(raw_meta, arch, "attention.key_length_swa", layer, key_len)
-            value_len = _layer_value(raw_meta, arch, "attention.value_length_swa", layer, value_len)
-            cells = swa_cells
-
-        kv_total += cells * n_stream * heads_kv * (key_len + value_len) * bpe
-
-        if idx_head_k > 0:
-            # llama-memory-hybrid-idx.cpp:53 (n_head_kv = 1), :56 (n_embd_head_k_full),
-            # :62-64 (MLA trick: n_embd_head_k_mla_impl = n_embd_head_v_mla_impl = indexer_head_size),
-            # llama-hparams.cpp:313-317 (is_mla() == true),
-            # llama-kv-cache.cpp:163,230-235 (has_v = !is_mla == false -> v = nullptr, zero V cache).
-            indexer_layers += 1
-            idx_total += cells * n_stream * 1 * idx_head_k * bpe
+    kv_total, idx_total, attn_layers, indexer_layers = _attention_cache_bytes(
+        raw_meta,
+        arch,
+        slots,
+        is_recr,
+        base_cells=base_cells,
+        swa_cells=swa_cells,
+        n_stream=n_stream,
+        swa_full=swa_full,
+        sliding_window=sliding_window,
+        swa_pattern=swa_pattern,
+        bpe=bpe,
+        use_indexer=True,
+    )
 
     kv_bytes = int(math.ceil(kv_total))
     indexer_bytes = int(math.ceil(idx_total))
@@ -392,4 +463,95 @@ def estimate(
         "indexer_layers": indexer_layers,
         "ple_layers": ple_layers,
         "total_bytes": total_bytes,
+    }
+
+
+def estimate_mtp(
+    meta: dict[str, Any],
+    ctx: int,
+    kv_type: str = "f16",
+    n_seq_max: int = 1,
+    ubatch: int = 512,
+    *,
+    kv_unified: bool = False,
+    swa_full: bool = False,
+) -> dict[str, int]:
+    """Estimate the MTP/NextN *draft context* KV cache.
+
+    ``common/speculative.cpp:3247`` creates the draft context with
+    ``ctx_type = LLAMA_CONTEXT_TYPE_MTP`` and ``n_ctx = llama_n_ctx(ctx_tgt)``;
+    ``llama-model.cpp:3489-3498`` then gives it a cache holding only the MTP
+    block (``il >= n_layer``): its attention and, on ``qwen4exp``, its indexer.
+    The same context forces ``filter_recr = false`` and ``n_rs_seq = 0``
+    (``speculative.cpp:3250``), so it never allocates recurrent or PLE state.
+
+    The draft context uses ``speculative.draft.cache_type_k/v`` (default F16;
+    ``common/common.h:344-345``, ``common/arg.cpp:4173-4192``), *not* the
+    target's ``-ctk/-ctv``.  ``kv_type`` is the wider of the two draft types.
+    """
+    if kv_type not in KV_BPE:
+        raise ValueError(f"Unsupported kv_type {kv_type!r}; expected one of {tuple(KV_BPE)}")
+    if ctx <= 0:
+        raise ValueError(f"ctx must be positive, got {ctx}")
+    if ubatch < 0:
+        raise ValueError(f"ubatch must be non-negative, got {ubatch}")
+
+    empty = {
+        "kv_bytes": 0,
+        "indexer_bytes": 0,
+        "recurrent_bytes": 0,
+        "ple_conv_bytes": 0,
+        "attn_layers": 0,
+        "recurrent_layers": 0,
+        "indexer_layers": 0,
+        "ple_layers": 0,
+        "total_bytes": 0,
+    }
+
+    raw_meta = _unwrap_meta(meta)
+    arch = str(raw_meta.get("general.architecture", "llama"))
+    n_layer_all = int(raw_meta.get(f"{arch}.block_count", 0) or 0)
+    if n_layer_all <= 0:
+        raise ValueError(f"GGUF metadata lacks a positive {arch}.block_count")
+    n_layer_nextn = int(raw_meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
+    if n_layer_nextn < 0 or n_layer_nextn > n_layer_all:
+        raise ValueError(f"Invalid {arch}.nextn_predict_layers={n_layer_nextn} for block_count={n_layer_all}")
+    if n_layer_nextn == 0:
+        return empty
+    if arch in _MTP_NO_CACHE_ARCHES:
+        return empty
+
+    n_layer = n_layer_all - n_layer_nextn
+    base_cells, swa_cells, n_stream, sliding_window, swa_pattern = _context_cells(
+        raw_meta, arch, ctx, n_seq_max, kv_unified, ubatch, swa_full,
+    )
+    bpe = KV_BPE[kv_type]
+    layers = list(range(n_layer, n_layer_all))
+    # The MTP draft context never holds recurrent layers (llama.cpp:
+    # filter_recr = false for qwen4exp, il < n_layer elsewhere).
+    is_recr = [False] * n_layer_all
+    kv_total, idx_total, attn_layers, indexer_layers = _attention_cache_bytes(
+        raw_meta,
+        arch,
+        layers,
+        is_recr,
+        base_cells=base_cells,
+        swa_cells=swa_cells,
+        n_stream=n_stream,
+        swa_full=swa_full,
+        sliding_window=sliding_window,
+        swa_pattern=swa_pattern,
+        bpe=bpe,
+        use_indexer=arch not in _MTP_NO_INDEXER_ARCHES,
+    )
+
+    kv_bytes = int(math.ceil(kv_total))
+    indexer_bytes = int(math.ceil(idx_total))
+    return {
+        **empty,
+        "kv_bytes": kv_bytes,
+        "indexer_bytes": indexer_bytes,
+        "attn_layers": attn_layers,
+        "indexer_layers": indexer_layers,
+        "total_bytes": kv_bytes + indexer_bytes,
     }

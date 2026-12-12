@@ -26,6 +26,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -1581,6 +1582,198 @@ class CohercerMoeCacheCliTests(unittest.TestCase):
             args = parser.parse_args([sub, "--moe-cache-mib", "960", "--moe-cache-cpu-share", "0.5"])
             self.assertEqual((args.moe_cache_mib, args.moe_cache_cpu_share), (960, 0.5), sub)
         self.assertTrue(parser.parse_args(["preflight", "--pair-search"]).pair_search)
+
+
+class CohercerMtpCliTests(unittest.TestCase):
+    """WP-L1a: ``mtp_experts_cpu`` presets and ``--mtp`` serve argv."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.coh = _load_cohercer()
+
+    def _argv(self, **kw) -> list[str]:
+        return self.coh.build_serve_command(
+            "llama-server", "m.gguf", "b.so", Path("/tmp/state"), 99, 1024, **kw
+        )["argv"]
+
+    def test_presets_default_mtp_off(self) -> None:
+        for name, preset in self.coh.PRESETS.items():
+            self.assertFalse(preset.get("mtp_experts_cpu", False), name)
+
+    def test_argv_emits_mtp_flags_at_default_k(self) -> None:
+        argv = self._argv(mtp_experts_cpu=True, mtp_layer=40)
+        self.assertTrue(_has_pair(argv, "--spec-type", "draft-mtp"))
+        # Upstream default is speculative.draft.n_max = 3 (common/common.h:346).
+        self.assertTrue(_has_pair(argv, "--spec-draft-n-max", "3"))
+        self.assertTrue(
+            _has_pair(argv, "-ot", r"blk\.40\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU")
+        )
+        # --nextn is IMATRIX-only and --mtp is download-only upstream.
+        self.assertNotIn("--nextn", argv)
+        self.assertNotIn("--mtp", argv)
+
+    def test_argv_absent_when_mtp_off(self) -> None:
+        argv = self._argv()
+        for flag in ("--spec-type", "--spec-draft-n-max", "-ot", "--nextn"):
+            self.assertNotIn(flag, argv)
+        # A stray K without the feature stays a no-op at the builder level.
+        argv = self._argv(spec_draft_n_max=3)
+        self.assertNotIn("--spec-draft-n-max", argv)
+        self.assertNotIn("--spec-type", argv)
+
+    def test_mtp_layer_index_is_not_hard_coded(self) -> None:
+        argv = self._argv(mtp_experts_cpu=True, mtp_layer=4, spec_draft_n_max=2)
+        self.assertTrue(_has_pair(argv, "--spec-draft-n-max", "2"))
+        self.assertTrue(
+            _has_pair(argv, "-ot", r"blk\.4\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU")
+        )
+
+    def test_user_spec_flags_win_and_draft_mtp_is_still_loaded(self) -> None:
+        # --spec-type accumulates upstream: keeping "ngram" alone would leave
+        # load_mtp false while preflight counted the MTP block (review P1).
+        argv = self._argv(
+            mtp_experts_cpu=True,
+            mtp_layer=40,
+            spec_draft_n_max=2,
+            extra_args=["--spec-type", "ngram", "--spec-draft-n-max", "3"],
+        )
+        spec_type_values = [argv[i + 1] for i, part in enumerate(argv) if part == "--spec-type"]
+        self.assertIn("ngram", spec_type_values)
+        self.assertIn("draft-mtp", spec_type_values)
+        self.assertEqual(argv.count("--spec-type"), 2)
+        # The passthrough K wins and is not duplicated by the builder.
+        self.assertEqual(argv.count("--spec-draft-n-max"), 1)
+        self.assertEqual(argv[argv.index("--spec-draft-n-max") + 1], "3")
+        # The CPU placement override is still required for the MTP block.
+        self.assertIn(r"blk\.40\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU", argv)
+
+    def test_draft_mtp_from_extra_or_env_is_not_duplicated(self) -> None:
+        argv = self._argv(
+            mtp_experts_cpu=True,
+            mtp_layer=40,
+            extra_args=["--spec-type=draft-mtp,ngram"],
+        )
+        self.assertIn("--spec-type=draft-mtp,ngram", argv)
+        self.assertNotIn("--spec-type", argv)
+        argv = self._argv(
+            mtp_experts_cpu=True,
+            mtp_layer=40,
+            env={"LLAMA_ARG_SPEC_TYPE": "draft-mtp"},
+        )
+        self.assertNotIn("--spec-type", argv)
+        argv = self._argv(
+            mtp_experts_cpu=True,
+            mtp_layer=40,
+            env={"LLAMA_ARG_SPEC_TYPE": "ngram"},
+        )
+        self.assertTrue(_has_pair(argv, "--spec-type", "draft-mtp"))
+
+    def test_missing_layer_is_rejected(self) -> None:
+        with self.assertRaises(self.coh.CohercerError):
+            self._argv(mtp_experts_cpu=True)
+
+    def test_regex_matches_exactly_the_mtp_experts(self) -> None:
+        pattern = re.compile(self.coh.mtp_expert_pattern(40))
+        for name in (
+            "blk.40.ffn_up_exps.weight",
+            "blk.40.ffn_down_exps.weight",
+            "blk.40.ffn_gate_exps.weight",
+            "blk.40.ffn_gate_up_exps.weight",
+            "blk.40.ffn_up_exps.scale",
+            # Upstream LLM_FFN_EXPS_REGEX accepts the channelized spelling.
+            "blk.40.ffn_up_chexps.weight",
+            "blk.40.ffn_down_chexps.weight",
+            "blk.40.ffn_gate_chexps.weight",
+            "blk.40.ffn_gate_up_chexps.weight",
+            "blk.40.ffn_up_chexps.scale",
+        ):
+            self.assertIsNotNone(pattern.search(name), name)
+        for name in (
+            "blk.39.ffn_up_exps.weight",
+            "blk.4.ffn_up_exps.weight",
+            "blk.40.attn_q.weight",
+            "blk.40.ffn_gate_inp.weight",
+            "blk.40.ffn_gate_inp_shexp.weight",
+            "blk.40.ffn_up_shexp.weight",
+            "blk.40.ffn_norm.weight",
+        ):
+            self.assertIsNone(pattern.search(name), name)
+        self.assertEqual(
+            self.coh.mtp_expert_override(40),
+            r"blk\.40\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU",
+        )
+
+    def test_resolve_mtp_settings(self) -> None:
+        resolve = self.coh.resolve_mtp_settings
+        plan = resolve(None, False, None)
+        self.assertEqual((plan.enabled, plan.n_max, plan.spec_types), (False, 3, ()))
+        self.assertFalse(plan.load_mtp)
+        self.assertEqual(resolve({}, True, None).enabled, True)
+        self.assertEqual(resolve({"mtp_experts_cpu": True}, False, 3).n_max, 3)
+        self.assertEqual(resolve(None, True, 2).n_max, 2)
+        # Upstream precedence: passthrough argv > cohercer CLI > env > default.
+        self.assertEqual(
+            resolve(None, True, 2, extra_args=["--spec-draft-n-max", "5"]).n_max, 5
+        )
+        self.assertEqual(
+            resolve(None, True, 2, env={"LLAMA_ARG_SPEC_DRAFT_N_MAX": "4"}).n_max, 2
+        )
+        self.assertEqual(
+            resolve(None, True, None, env={"LLAMA_ARG_SPEC_DRAFT_N_MAX": "4"}).n_max, 4
+        )
+        self.assertEqual(
+            resolve(
+                None, True, None,
+                extra_args=["--spec-draft-n-max", "5"],
+                env={"LLAMA_ARG_SPEC_DRAFT_N_MAX": "4"},
+            ).n_max,
+            5,
+        )
+        # Upstream allows 0 (it only rejects negatives).
+        self.assertEqual(resolve(None, True, 0).n_max, 0)
+        for bad in (-1, "x"):
+            with self.assertRaises(self.coh.CohercerError):
+                resolve(None, True, bad)
+        with self.assertRaises(self.coh.CohercerError):
+            resolve(None, True, None, env={"LLAMA_ARG_SPEC_DRAFT_N_MAX": "-2"})
+
+    def test_effective_spec_types_accumulates_env_and_argv(self) -> None:
+        types = self.coh.effective_spec_types(
+            ["--spec-type", "ngram", "--spec_type=greedy"],
+            {"LLAMA_ARG_SPEC_TYPE": "draft-mtp, ngram"},
+        )
+        self.assertEqual(types, ("draft-mtp", "ngram", "greedy"))
+
+    def test_resolve_mtp_kv_type_follows_the_draft_flags(self) -> None:
+        resolve = self.coh.resolve_mtp_kv_type
+        self.assertEqual(resolve(None, {}), "f16")
+        # -ctk/-ctv (target) must not leak into the draft context estimate.
+        self.assertEqual(resolve(["-ctk", "q8_0", "-ctv", "q8_0"], {}), "f16")
+        # Only when both draft sides are narrowed does the estimate narrow.
+        self.assertEqual(
+            resolve(["--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0"], {}),
+            "q8_0",
+        )
+        self.assertEqual(
+            resolve(
+                [], {
+                    "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K": "q4_0",
+                    "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V": "q4_0",
+                },
+            ),
+            "q4_0",
+        )
+        self.assertEqual(
+            resolve(["-ctkd", "q4_0", "-ctvd", "q8_0"], {}), "q8_0"
+        )
+        self.assertEqual(resolve(["-ctkd", "q4_0"], {}), "f16")
+
+    def test_parser_accepts_the_mtp_flags(self) -> None:
+        parser = self.coh.build_parser()
+        for sub in ("serve", "preflight"):
+            args = parser.parse_args([sub, "--mtp", "--spec-draft-n-max", "2"])
+            self.assertTrue(args.mtp, sub)
+            self.assertEqual(args.spec_draft_n_max, 2, sub)
 
 
 if __name__ == "__main__":

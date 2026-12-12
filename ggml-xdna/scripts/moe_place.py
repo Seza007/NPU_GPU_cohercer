@@ -244,6 +244,7 @@ def place_tensors(
     no_host: bool = False,
     lazy_mode: str = "auto",
     load_mtp: bool = False,
+    mtp_experts_cpu: bool = False,
     xdna_types: frozenset[str] = XDNA_WEIGHT_TYPES,
     claim_mul_mat_id: bool = False,
     repack: bool = True,
@@ -341,6 +342,12 @@ def place_tensors(
             layer = int(block.group(1))
             cpu_list = layer < first_gpu
             if is_expert and layer < n_cpu_moe:
+                cpu_list = True
+            # WP-L1a: --mtp emits ``-ot 'blk.N.ffn_.*_exps=CPU'`` for the MTP
+            # block, so its experts stay host-resident even when N does not
+            # reach that layer.  They land in the same pool as an
+            # ``--n-cpu-moe 41`` placement, so the bytes are counted once.
+            if is_expert and mtp_experts_cpu and layer >= n_layer:
                 cpu_list = True
         elif is_input:
             cpu_list = True

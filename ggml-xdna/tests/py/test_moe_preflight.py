@@ -14,6 +14,7 @@ import io
 import json
 import math
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -1398,6 +1399,314 @@ class EffectiveResolverTests(_Base):
         for bad in (["--n-cpu-moe"], ["--n-cpu-moe", "x"], ["--n-cpu-moe", "-1"]):
             with self.assertRaises(self.coh.CohercerError):
                 eff(bad, {})
+
+
+class MtpExpertPreflightTests(_Base):
+    """WP-L1a: MTP expert CPU placement and GTT accounting."""
+
+    FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+    # qwen4exp: block_count 41, nextn_predict_layers 1 -> MTP layer blk.40.
+    MTP_EXPERT_BYTES = 452_984_832
+    MTP_NONEXPERT_BYTES = 33_807_360
+
+    def _fixture(self) -> dict:
+        data = json.loads(
+            (self.FIXTURES_DIR / "qwen4_35b_a3b_iq2_m.header.json").read_text(encoding="utf-8")
+        )
+        data["path"] = str(self.tmp / "qwen4-35b.gguf")
+        return data
+
+    def _report(self, mtp: bool, *, load_mtp: bool = False, explicit_n: int = 14,
+                spec_n_max: int | None = None, repack: bool = False,
+                repack_types: frozenset[str] | None = None,
+                ctx: int = 32768, ngl: int = 99) -> dict:
+        if spec_n_max is None:
+            spec_n_max = 1 if mtp else 0
+        return self.coh.compute_moe_preflight(
+            self._fixture(),
+            ctx=ctx,
+            kv_type="q8_0",
+            gtt_free_bytes=int(10.0 * GIB),
+            mem_available_bytes=int(17.5 * GIB),
+            explicit_n=explicit_n,
+            ngl=ngl,
+            ubatch=512,
+            parallel=1,
+            mmap=True,
+            lazy_mode="on",
+            load_mtp=load_mtp,
+            mtp_experts_cpu=mtp,
+            spec_n_max=spec_n_max,
+            repack=repack,
+            repack_types=repack_types,
+            xdna=False,
+        )
+
+    def test_gtt_increase_is_bounded_and_experts_are_host_bytes(self) -> None:
+        base = self._report(False, spec_n_max=1)
+        mtp = self._report(True, spec_n_max=1)
+        self.assertEqual(mtp["mtp_layer"], 40)
+        self.assertEqual(mtp["mtp_expert_bytes"], self.MTP_EXPERT_BYTES)
+        self.assertEqual(mtp["mtp_nonexpert_bytes"], self.MTP_NONEXPERT_BYTES)
+        self.assertTrue(mtp["load_mtp"])
+
+        row_base = base["rows"][14]
+        row_mtp = mtp["rows"][14]
+        delta = row_mtp["gtt_need_bytes"] - row_base["gtt_need_bytes"]
+        self.assertGreater(delta, 0, "loading the MTP block must raise GTT need")
+        self.assertLessEqual(delta, int(0.35 * GIB), "MTP GTT increase must stay <= 0.35 GiB")
+        # Only the non-expert part (plus the MTP draft context's KV) reaches
+        # Vulkan0; the expert bulk does not.
+        self.assertLess(delta, self.MTP_EXPERT_BYTES)
+        self.assertEqual(delta, self.MTP_NONEXPERT_BYTES + mtp["mtp_kv_gpu_bytes"])
+        self.assertGreaterEqual(
+            row_mtp["hot_cpu_file_bytes"] - row_base["hot_cpu_file_bytes"],
+            self.MTP_EXPERT_BYTES,
+            "MTP expert bytes must be file-backed host bytes with --no-repack",
+        )
+        self.assertEqual(
+            row_mtp["hot_cpu_file_bytes"] - row_base["hot_cpu_file_bytes"],
+            self.MTP_EXPERT_BYTES,
+        )
+
+    def test_mtp_draft_context_kv_is_counted_in_gtt(self) -> None:
+        # llama.cpp gives the MTP draft context its own attention + indexer
+        # cache for blk.40 (llama-model.cpp:3489-3498), at F16 because the
+        # draft KV type has its own default (common/common.h:344-345).
+        mtp = self._report(True, spec_n_max=1)
+        kv = mtp["mtp_kv"]
+        self.assertEqual(mtp["mtp_kv_type"], "f16")
+        self.assertEqual(kv["attn_layers"], 1)
+        self.assertEqual(kv["indexer_layers"], 1)
+        self.assertEqual(kv["recurrent_bytes"], 0)
+        self.assertEqual(kv["ple_conv_bytes"], 0)
+        # ctx 32768 * 2 KV heads * 512 dims * f16 = 64 MiB attention,
+        # ctx 32768 * indexer head 256 * f16 = 16 MiB K-only indexer.
+        self.assertEqual(kv["kv_bytes"], 64 * MIB)
+        self.assertEqual(kv["indexer_bytes"], 16 * MIB)
+        self.assertEqual(kv["total_bytes"], 80 * MIB)
+        self.assertEqual(mtp["mtp_kv_gpu_bytes"], 80 * MIB)
+        self.assertEqual(mtp["mtp_kv_cpu_bytes"], 0)
+        row = mtp["rows"][14]
+        self.assertEqual(row["mtp_kv_gpu_bytes"], 80 * MIB)
+        self.assertEqual(row["mtp_kv_cpu_bytes"], 0)
+
+    def test_mtp_kv_delta_is_k_independent_and_context_scaled(self) -> None:
+        # No recurrent state: K changes only the trunk, not the MTP context.
+        base1 = self._report(False, spec_n_max=1)
+        mtp1 = self._report(True, spec_n_max=1)
+        delta1 = mtp1["rows"][14]["gtt_need_bytes"] - base1["rows"][14]["gtt_need_bytes"]
+        base3 = self._report(False, spec_n_max=3)
+        mtp3 = self._report(True, spec_n_max=3)
+        delta3 = mtp3["rows"][14]["gtt_need_bytes"] - base3["rows"][14]["gtt_need_bytes"]
+        self.assertEqual(delta3, delta1, "MTP KV must not depend on draft K")
+        self.assertGreater(
+            mtp3["kv"]["recurrent_bytes"], mtp1["kv"]["recurrent_bytes"],
+            "the trunk recurrent state should still grow with K",
+        )
+
+        half = self._report(True, spec_n_max=1, ctx=16384)
+        self.assertEqual(half["mtp_kv"]["total_bytes"], 40 * MIB)
+        delta_half = half["rows"][14]["gtt_need_bytes"] - self._report(
+            False, spec_n_max=1, ctx=16384
+        )["rows"][14]["gtt_need_bytes"]
+        self.assertLess(delta_half, delta1)
+
+    def test_mtp_kv_follows_the_mtp_layer_device(self) -> None:
+        # ngl=1 leaves blk.40 on the CPU, so its cache must move to host RAM.
+        report = self._report(True, spec_n_max=1, ngl=1)
+        self.assertEqual(report["mtp_kv_gpu_bytes"], 0)
+        self.assertEqual(report["mtp_kv_cpu_bytes"], 80 * MIB)
+        row = report["rows"][14]
+        self.assertEqual(row["mtp_kv_gpu_bytes"], 0)
+        self.assertEqual(row["mtp_kv_cpu_bytes"], 80 * MIB)
+        base = self._report(False, spec_n_max=1, ngl=1)
+        self.assertEqual(
+            row["anon_need_bytes"] - base["rows"][14]["anon_need_bytes"],
+            80 * MIB,
+            "only the MTP draft KV moves to anonymous RAM with ngl=1",
+        )
+        self.assertEqual(
+            row["hot_cpu_file_bytes"] - base["rows"][14]["hot_cpu_file_bytes"],
+            report["mtp_bytes"],
+            "with mmap and --no-repack the whole MTP block stays file-backed",
+        )
+
+    def test_repack_on_counts_mtp_experts_as_anonymous_ram(self) -> None:
+        # Default serving repacks q4_0 CPU weights (x86 AVX2): the MTP experts
+        # become anonymous CPU_REPACK buffers (RAM), never file-backed pages.
+        mtp = self._report(True, spec_n_max=1, repack=True, repack_types=frozenset({"q4_0"}))
+        base = self._report(False, spec_n_max=1, repack=True, repack_types=frozenset({"q4_0"}))
+        self.assertTrue(mtp["mtp_expert_repacked"])
+        self.assertEqual(mtp["mtp_expert_file_bytes"], 0)
+        self.assertEqual(
+            mtp["mtp_expert_pools"]["cpu_repack_anon"], self.MTP_EXPERT_BYTES
+        )
+        row_mtp, row_base = mtp["rows"][14], base["rows"][14]
+        self.assertEqual(
+            row_mtp["hot_cpu_file_bytes"], row_base["hot_cpu_file_bytes"],
+            "repacked MTP experts are not file-backed",
+        )
+        self.assertEqual(
+            row_mtp["cpu_repack_anon_bytes"] - row_base["cpu_repack_anon_bytes"],
+            self.MTP_EXPERT_BYTES,
+        )
+        self.assertEqual(
+            row_mtp["anon_need_bytes"] - row_base["anon_need_bytes"],
+            self.MTP_EXPERT_BYTES + row_mtp["mtp_kv_cpu_bytes"],
+        )
+        # GTT is unaffected by the host repack choice.
+        self.assertEqual(
+            row_mtp["gtt_need_bytes"] - row_base["gtt_need_bytes"],
+            self.MTP_NONEXPERT_BYTES + mtp["mtp_kv_gpu_bytes"],
+        )
+
+    def test_repack_off_counts_mtp_experts_as_file_backed(self) -> None:
+        mtp = self._report(True, spec_n_max=1, repack=False)
+        self.assertFalse(mtp["mtp_expert_repacked"])
+        self.assertEqual(mtp["mtp_expert_file_bytes"], self.MTP_EXPERT_BYTES)
+        self.assertEqual(mtp["mtp_expert_pools"]["cpu_repack_anon"], 0)
+        self.assertEqual(
+            mtp["mtp_expert_pools"]["cpu_file"], self.MTP_EXPERT_BYTES
+        )
+
+    def test_n_cpu_moe_41_does_not_double_count_mtp_experts(self) -> None:
+        # N=41 already keeps blk.40 experts on the CPU; the override must not
+        # add their bytes a second time.
+        plain = self._report(False, load_mtp=True, explicit_n=41, spec_n_max=1)
+        overriding = self._report(True, explicit_n=41)
+        row_plain, row_mtp = plain["rows"][41], overriding["rows"][41]
+        for key in ("gtt_need_bytes", "cpu_bytes", "hot_cpu_file_bytes", "anon_need_bytes"):
+            self.assertEqual(row_mtp[key], row_plain[key], key)
+        self.assertEqual(row_mtp["expert_override_bytes"], row_plain["expert_override_bytes"])
+        self.assertGreaterEqual(row_mtp["expert_override_bytes"], self.MTP_EXPERT_BYTES)
+
+    def test_mtp_experts_cpu_implies_loading_the_mtp_block(self) -> None:
+        report = self._report(True, load_mtp=False)
+        self.assertTrue(report["load_mtp"])
+        # 41 trunk layers + the MTP slot.
+        self.assertEqual(len(report["rows"]), 42)
+
+    def test_cli_preflight_and_serve_emit_mtp_flags(self) -> None:
+        meta = _moe_metadata(5)
+        meta["synthmoe.nextn_predict_layers"] = 1
+        tensors = _moe_tensors(5) + [("blk.4.attn_q.weight", F32, [64, 64])]
+        model = str(_write_gguf(self.tmp / "synth-mtp.gguf", meta, tensors))
+
+        with self._fake_host(64 * GIB, 64 * GIB):
+            rc, out, err = self._main(
+                ["preflight", "--model", model, "--no-host", "--json", "--mtp"]
+            )
+            self.assertEqual(rc, 0, err)
+            report = json.loads(out)
+            self.assertEqual(report["mtp_layer"], 4)
+            self.assertTrue(report["mtp_experts_cpu"])
+            self.assertTrue(report["load_mtp"])
+
+            base = ["serve", "--model", model, "--ctx", "1024", "--dry-run", "--json",
+                    "--extra-arg=--no-host"]
+            rc, out, err = self._main([*base, "--mtp", "--spec-draft-n-max", "2"])
+            self.assertEqual(rc, 0, err)
+            plan = json.loads(out)
+            argv = plan["argv"]
+            self.assertEqual(argv[argv.index("--spec-type") + 1], "draft-mtp")
+            self.assertEqual(argv[argv.index("--spec-draft-n-max") + 1], "2")
+            self.assertEqual(
+                argv[argv.index("-ot") + 1],
+                r"blk\.4\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU",
+            )
+            self.assertNotIn("--nextn", argv)
+            self.assertEqual(plan["mtp"], {
+                "enabled": True, "layer": 4, "spec_type": "draft-mtp",
+                "spec_draft_n_max": 2, "spec_types": [],
+            })
+
+            rc, out, err = self._main(base)
+            self.assertEqual(rc, 0, err)
+            argv = json.loads(out)["argv"]
+            for flag in ("--spec-type", "--spec-draft-n-max", "-ot", "--nextn"):
+                self.assertNotIn(flag, argv)
+            self.assertFalse(json.loads(out)["mtp"]["enabled"])
+
+    def _synth_mtp_model(self) -> str:
+        meta = _moe_metadata(5)
+        meta["synthmoe.nextn_predict_layers"] = 1
+        tensors = _moe_tensors(5) + [
+            ("blk.4.attn_q.weight", F32, [64, 64]),
+            ("blk.4.ffn_up_chexps.weight", F32, [64, 64]),
+        ]
+        return str(_write_gguf(self.tmp / "synth-mtp-cli.gguf", meta, tensors))
+
+    def test_cli_passthrough_spec_type_keeps_mtp_loaded_and_consistent(self) -> None:
+        # Finding P1: --spec-type ngram used to drop draft-mtp from argv while
+        # preflight kept counting the MTP block.
+        model = self._synth_mtp_model()
+        with self._fake_host(64 * GIB, 64 * GIB), mock.patch.dict(
+            os.environ, {"LLAMA_ARG_SPEC_TYPE": "ngram"}
+        ):
+            rc, out, err = self._main(
+                ["preflight", "--model", model, "--no-host", "--json", "--mtp"]
+            )
+            self.assertEqual(rc, 0, err)
+            report = json.loads(out)
+            self.assertTrue(report["load_mtp"])
+            self.assertEqual(report["mtp_kv_type"], "f16")
+            self.assertGreater(report["mtp_kv"]["total_bytes"], 0)
+
+        with self._fake_host(64 * GIB, 64 * GIB):
+            rc, out, err = self._main(
+                ["serve", "--model", model, "--ctx", "1024", "--dry-run", "--json",
+                 "--extra-arg=--no-host", "--mtp",
+                 "--extra-arg=--spec-type", "--extra-arg=ngram"]
+            )
+            self.assertEqual(rc, 0, err)
+            plan = json.loads(out)
+            argv = plan["argv"]
+            spec_values = [argv[i + 1] for i, part in enumerate(argv) if part == "--spec-type"]
+            self.assertIn("ngram", spec_values)
+            self.assertIn("draft-mtp", spec_values, "MTP must actually load")
+            self.assertEqual(plan["mtp"]["spec_types"], ["ngram"])
+            # The serve preflight saw the same effective spec types as argv.
+            self.assertTrue(plan["moe_preflight"]["load_mtp"])
+            self.assertGreater(plan["moe_preflight"]["mtp_kv"]["total_bytes"], 0)
+
+    def test_cli_effective_k_matches_env_and_passthrough(self) -> None:
+        model = self._synth_mtp_model()
+        base = ["serve", "--model", model, "--ctx", "1024", "--dry-run", "--json",
+                "--extra-arg=--no-host", "--mtp"]
+        with self._fake_host(64 * GIB, 64 * GIB), mock.patch.dict(
+            os.environ, {"LLAMA_ARG_SPEC_DRAFT_N_MAX": "4"}
+        ):
+            rc, out, err = self._main(
+                ["preflight", "--model", model, "--no-host", "--json", "--mtp"]
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["spec_n_max"], 4)
+
+            rc, out, err = self._main(base)
+            self.assertEqual(rc, 0, err)
+            plan = json.loads(out)
+            argv = plan["argv"]
+            self.assertEqual(argv[argv.index("--spec-draft-n-max") + 1], "4")
+            self.assertEqual(plan["moe_preflight"]["spec_n_max"], 4)
+
+            # Passthrough wins over env, and preflight agrees with argv.
+            rc, out, err = self._main(
+                [*base, "--extra-arg=--spec-draft-n-max", "--extra-arg=5"]
+            )
+            self.assertEqual(rc, 0, err)
+            plan = json.loads(out)
+            argv = plan["argv"]
+            self.assertEqual(argv.count("--spec-draft-n-max"), 1)
+            self.assertEqual(argv[argv.index("--spec-draft-n-max") + 1], "5")
+            self.assertEqual(plan["mtp"]["spec_draft_n_max"], 5)
+            self.assertEqual(plan["moe_preflight"]["spec_n_max"], 5)
+
+    def test_regex_override_covers_channelized_experts(self) -> None:
+        pattern = self.coh.mtp_expert_pattern(40)
+        self.assertIsNotNone(re.search(pattern, "blk.40.ffn_up_chexps.weight"))
+        self.assertIsNone(re.search(pattern, "blk.40.ffn_up_shexp.weight"))
 
 
 if __name__ == "__main__":
