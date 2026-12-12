@@ -37,14 +37,15 @@ import cohercer  # noqa: E402
 # K-W1 (2026-12-12): 8 MiB pread chunks over a USB NTFS SSD left the warm-up
 # near the 12 s target. Read larger chunks, hint the kernel readahead with
 # POSIX_FADV_WILLNEED, and skip pages that are already resident. The budget is
-# still checked before every chunk so warm-up never pushes the scope past
-# memory.high.
+# still checked before every chunk, counting the full advised window, so the
+# warm-up's own reads stay below memory.high minus headroom. Concurrent server
+# allocations between the check and the read are not bounded (best effort).
 CHUNK_BYTES = 32 * 1024 * 1024
 # K-W1: the scope's MemoryHigh already carries launch_guard's 1 GiB safety
 # margin (scope_phys - margin), so a second 256 MiB reserve both stopped the
 # warm-up short of high and double-counted the server's own resident GGUF pages.
 # Keep only a small reserve for the check-then-read race.
-HEADROOM_BYTES = 64 * 1024 * 1024
+HEADROOM_BYTES = 128 * 1024 * 1024  # check-to-read race + concurrent scope growth
 READAHEAD_BYTES = 64 * 1024 * 1024
 DEFAULT_HEALTH_TIMEOUT_S = 600.0
 HEALTH_POLL_INTERVAL_S = 0.25
@@ -406,8 +407,10 @@ def warm_ranges(
     it early; only the pages this helper still has to fault in are read.
     ``skip_resident`` uses ``mincore`` to omit pages the server has already
     faulted in, saving USB bandwidth and keeping resident experts off the budget.
-    The per-chunk check still guarantees the warm-up itself never pushes the scope
-    past ``memory.high``.
+    Each per-chunk check budgets the whole ``WILLNEED`` window (not just the
+    ``pread`` size) plus headroom, so asynchronous readahead is covered. It is a
+    snapshot check: concurrent server allocations between check and read are
+    only covered by ``headroom_bytes``.
     """
     cgroup_dir = resolve_cgroup_dir(proc_cgroup=proc_cgroup, cgroup_root=cgroup_root)
     allowed, init_reason = check_cgroup_budget(cgroup_dir, 0, headroom_bytes=headroom_bytes)
@@ -457,6 +460,7 @@ def warm_ranges(
                 stats["planned_bytes"] = stats.get("planned_bytes", 0) + sum(b - a for a, b in pieces)
             for piece_start, piece_end in pieces:
                 pos = piece_start
+                advised_end = piece_start
                 while pos < piece_end:
                     if parent_pid is not None and os.getppid() != parent_pid:
                         return _finish("parent_exited")
@@ -467,12 +471,19 @@ def warm_ranges(
                             # More non-resident bytes remain than the caller's cap allows.
                             return _finish("byte_budget")
                         to_read = min(to_read, remaining)
+                    # Budget the whole advised window plus readahead still in
+                    # flight from the previous hint: memory.current may not yet
+                    # include pages the kernel is populating asynchronously.
+                    advise_len = max(to_read, min(READAHEAD_BYTES, piece_end - pos))
+                    outstanding = max(0, advised_end - (pos + advise_len)) if advised_end > pos else 0
+                    need = advise_len + outstanding
                     chunk_ok, chunk_reason = check_cgroup_budget(
-                        cgroup_dir, to_read, headroom_bytes=headroom_bytes
+                        cgroup_dir, need, headroom_bytes=headroom_bytes
                     )
                     if not chunk_ok:
                         return _finish(chunk_reason or "budget_high")
-                    _fadvise_willneed(fd, pos, min(READAHEAD_BYTES, piece_end - pos))
+                    _fadvise_willneed(fd, pos, advise_len)
+                    advised_end = max(advised_end, pos + advise_len)
                     data = os.pread(fd, to_read, pos)
                     if not data:
                         return _finish("eof")

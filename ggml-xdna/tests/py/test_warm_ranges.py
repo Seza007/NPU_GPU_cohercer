@@ -558,10 +558,41 @@ class TestWarmRanges(unittest.TestCase):
         for call in advice.call_args_list:
             self.assertEqual(call.args[3], os.POSIX_FADV_WILLNEED)
 
+    def test_budget_check_covers_whole_readahead_window(self) -> None:
+        """Delayed page-cache charging: each check must budget the advised window."""
+        if not hasattr(os, "posix_fadvise"):
+            self.skipTest("posix_fadvise unavailable")
+        gguf_path, _data_offset, _ext = self._build_fixture()
+        ranges = self.warm.compute_expert_ranges(gguf_path, n_cpu_moe=2)
+        proc_cg, cg_root, _cg_dir = self._make_fake_cgroup(
+            "window", high=str(1 << 40), max_val="max", current="0"
+        )
+        needs: list[int] = []
+        advised: list[int] = []
+        real_check = self.warm.check_cgroup_budget
+
+        def spy_check(cgroup_dir, need, **kw):
+            needs.append(need)
+            return real_check(cgroup_dir, need, **kw)
+
+        with (
+            mock.patch.object(self.warm, "check_cgroup_budget", side_effect=spy_check),
+            mock.patch("os.posix_fadvise", side_effect=lambda fd, off, ln, adv: advised.append(ln)),
+        ):
+            bytes_read, reason = self.warm.warm_ranges(
+                ranges, chunk_bytes=16, proc_cgroup=proc_cg, cgroup_root=cg_root
+            )
+        self.assertEqual(reason, "complete")
+        self.assertTrue(advised)
+        chunk_needs = [n for n in needs if n > 0]
+        self.assertEqual(len(chunk_needs), len(advised))
+        for need, ln in zip(chunk_needs, advised):
+            self.assertGreaterEqual(need, ln)
+
     def test_defaults_read_in_large_chunks_with_small_headroom(self) -> None:
         self.assertGreaterEqual(self.warm.CHUNK_BYTES, 16 * 1024 * 1024)
         self.assertGreaterEqual(self.warm.READAHEAD_BYTES, self.warm.CHUNK_BYTES)
-        self.assertLess(self.warm.HEADROOM_BYTES, 256 * 1024 * 1024)
+        self.assertLessEqual(self.warm.HEADROOM_BYTES, 128 * 1024 * 1024)
 
     def test_parent_exit_stops_health_poll_and_warm_ranges(self) -> None:
         gguf_path, _data_offset, _ext = self._build_fixture()
