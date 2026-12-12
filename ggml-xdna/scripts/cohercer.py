@@ -281,8 +281,37 @@ _GGUF_PER_LAYER_SUFFIXES: tuple[str, ...] = (
 _MOE_EXPERT_TENSOR_RE = re.compile(r"^blk\.(\d+)\.ffn_(?:up|down|gate|gate_up)_(?:ch|)exps")
 
 # Q6/Q7 (2026-12-06): Qwen4 IQ2_M ran ~0.48 GiB above the 0.5 GiB estimate
-# (N=6/7 hit 10.95-10.97 GiB GTT vs the 10.88 GiB stop rule), so the compute margin is 1 GiB.
+# (N=6/7 hit 10.95-10.97 GiB GTT vs the 10.88 GiB stop rule), so the base
+# compute margin is 1 GiB at the default -ub 512.
 MOE_COMPUTE_MARGIN_BYTES = _GIB
+# WP-L3 (2026-12-12): a Qwen4 N=11 sweep measured peak GTT 9.97 GiB at -ub 512,
+# 10.77 GiB at -ub 1024, and >=10.92 GiB (guard kill) at -ub 2048. Vulkan's
+# compute scratch grows with the micro-batch, so a fixed 1 GiB margin under-
+# estimated -ub 2048. Scale above the 512 baseline by the measured slope:
+# (10.77 - 9.97) GiB / (1024 - 512) tokens = 1.6 MiB/token.
+MOE_COMPUTE_UBATCH_BASE = 512
+MOE_COMPUTE_UBATCH_SLOPE_BYTES = (8 * _MIB) // 5
+# A larger logical batch can additionally size logits/output staging. It has no
+# measured data point, so account conservatively above the 2048 default.
+MOE_COMPUTE_BATCH_BASE = 2048
+MOE_COMPUTE_BATCH_SLOPE_BYTES = _MIB // 2
+
+
+def compute_moe_compute_margin_bytes(ubatch: int = MOE_COMPUTE_UBATCH_BASE, batch: int = MOE_COMPUTE_BATCH_BASE) -> int:
+    """GTT compute/scratch margin for a ``-ub``/``-b`` pair.
+
+    ``-ub 512``/``-b 2048`` keeps the historical 1 GiB margin. Above that the
+    margin grows with the micro-batch (measured WP-L3 slope) and, more
+    conservatively, with any logical batch beyond ``max(ubatch, 2048)``.
+    """
+    ub = max(int(ubatch), 0)
+    ba = max(int(batch), 0)
+    margin = MOE_COMPUTE_MARGIN_BYTES
+    margin += max(ub - MOE_COMPUTE_UBATCH_BASE, 0) * MOE_COMPUTE_UBATCH_SLOPE_BYTES
+    margin += max(ba - max(ub, MOE_COMPUTE_BATCH_BASE), 0) * MOE_COMPUTE_BATCH_SLOPE_BYTES
+    return margin
+
+
 # Same value as xdna-memguard DEFAULT_MAX_GTT_BYTES (tools/memguard/src/cli.rs) and §7.2 rule 5.
 GTT_STOP_BYTES = int(10.88 * _GIB)
 # WP-O1: the moe-cache arena is a Vulkan0 allocation, so the preflight adds its
@@ -2495,6 +2524,7 @@ def compute_moe_preflight(
     *,
     ngl: int | None = None,
     ubatch: int = 512,
+    batch: int = 2048,
     kv_unified: bool = False,
     vulkan_nvfp4_scale: bool = False,
     mmap: bool = False,
@@ -2629,6 +2659,7 @@ def compute_moe_preflight(
     weights = sum(int(t["nbytes"]) for t in tensors)
     xdna_types = XDNA_WEIGHT_TYPES if xdna else frozenset()
     eff_ngl = (n_slots + 1) if ngl is None else int(ngl)
+    compute_margin = compute_moe_compute_margin_bytes(ubatch=ubatch, batch=batch)
     # The cache arena is a Vulkan0 allocation: count its full size plus slack in every row.
     moe_cache_bytes = 0
     if moe_cache_mib > 0:
@@ -2715,7 +2746,7 @@ def compute_moe_preflight(
             + placed["vulkan_host"]
             + kv["gpu_bytes"]
             + mtp_kv_gpu_bytes
-            + MOE_COMPUTE_MARGIN_BYTES
+            + compute_margin
             + moe_cache_bytes
         )
         anon_need = (
@@ -2808,6 +2839,13 @@ def compute_moe_preflight(
         notes.append(
             "ggml-xdna is loaded: a higher --n-cpu-moe moves supported experts to XDNA_Host (RAM). "
             "That lowers GTT need, not the GTT+RAM total."
+        )
+
+    if compute_margin != MOE_COMPUTE_MARGIN_BYTES:
+        notes.append(
+            f"-ub {int(ubatch)} / -b {int(batch)} sized by the measured WP-L3 slope: "
+            f"compute/scratch margin {_fmt_gib(compute_margin)} (base {_fmt_gib(MOE_COMPUTE_MARGIN_BYTES)} "
+            f"at -ub {MOE_COMPUTE_UBATCH_BASE})."
         )
 
     if moe_cache_bytes:
@@ -2904,6 +2942,8 @@ def compute_moe_preflight(
         "architecture": arch,
         "ctx": ctx,
         "kv_type": kv_type,
+        "ubatch": int(ubatch),
+        "batch": int(batch),
         "block_count": block_count_all,
         "n_layer": n_layer,
         "trunk_blocks": n_slots,
@@ -2935,7 +2975,7 @@ def compute_moe_preflight(
         "spec_n_max": spec_n_max,
         "claim_mul_mat_id": claim_mul_mat_id,
         "notes": notes,
-        "compute_margin_bytes": MOE_COMPUTE_MARGIN_BYTES,
+        "compute_margin_bytes": compute_margin,
         "ram_margin_bytes": MOE_RAM_MARGIN_BYTES,
         "moe_cache_bytes": moe_cache_bytes,
         "moe_cache_mib": int(moe_cache_mib),
@@ -4214,16 +4254,18 @@ def _resolve_serve_cpu_moe(
     llama_server: Path | None = None,
     backend_so: Path | None = None,
     ubatch: int = 512,
+    batch: int = 2048,
     xdna: bool | None = None,
     preset: dict[str, Any] | None = None,
 ) -> tuple[int | None, dict[str, Any] | None]:
     """Return (``--n-cpu-moe`` value to add, MoE preflight report or None for non-MoE).
 
-    Passthrough ``-c``/``-ngl``/``-ctk``/``-ctv``/``-np``/``-ub``/``-kvu``/``-lm``/
+    Passthrough ``-c``/``-ngl``/``-ctk``/``-ctv``/``-np``/``-ub``/``-b``/``-kvu``/``-lm``/
     ``-lzm``/``-nr``/``--no-host``/``--swa-full`` change the estimate because
-    llama-server honors them over the cohercer defaults. ``ubatch`` is the
-    resolved serve micro-batch and ``xdna`` the resolved backend choice
-    (``None`` probes the plugin). MoE presets (Inkling, Qwen4) refuse a no-fit
+    llama-server honors them over the cohercer defaults. ``ubatch``/``batch`` are the
+    resolved serve micro-batch/logical batch: Vulkan compute scratch grows with both,
+    so they size the GTT compute margin (WP-L3) and ``xdna`` is the resolved backend
+    choice (``None`` probes the plugin). MoE presets (Inkling, Qwen4) refuse a no-fit
     launch unless ``--force``; unknown MoE GGUFs warn unless ``--strict-preflight``.
     ``--cpu-moe-layers`` selects an explicit expert-layer set instead of N; it is
     mutually exclusive with ``--n-cpu-moe``/``--cpu-moe`` passthrough and with any
@@ -4264,6 +4306,7 @@ def _resolve_serve_cpu_moe(
         parallel = int(_last_flag_value(extra, ("-np", "--parallel"), str(args.parallel)))
         eff_ngl = int(_last_flag_value(extra, ("-ngl", "--gpu-layers", "--n-gpu-layers"), str(ngl)))
         ubatch = int(_last_flag_value(extra, ("-ub", "--ubatch-size"), str(ubatch)))
+        batch = int(_last_flag_value(extra, ("-b", "--batch-size"), str(batch)))
     except ValueError as exc:
         raise CohercerError(f"Invalid integer in llama-server passthrough arguments: {exc}") from exc
     # llama-server: automatic slot count means 4 slots sharing one KV stream.
@@ -4313,6 +4356,7 @@ def _resolve_serve_cpu_moe(
                 swa_full="--swa-full" in extra,
                 ngl=eff_ngl,
                 ubatch=ubatch,
+                batch=batch,
                 kv_unified=kv_unified,
                 vulkan_nvfp4_scale=capable,
                 # AUTO resolves to no mmap on this iGPU, so only an explicit mode maps the file.
@@ -4394,6 +4438,9 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     ubatch = args.ubatch
     if ubatch is None:
         ubatch = int(preset["ubatch"]) if preset and preset.get("ubatch") is not None else 512
+    batch = getattr(args, "batch", None)
+    if batch is None:
+        batch = int(preset["batch"]) if preset and preset.get("batch") is not None else 2048
     toolchain_notices: list[str] = []
     server, backend_so = select_serve_toolchain(preset, get_repo_root(), notices=toolchain_notices)
     if args.assume_vulkan_nvfp4_scale:
@@ -4443,6 +4490,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         mmap=load_mode in ("mmap", "mmap+mlock"),
         no_host=args.no_host,
         ubatch=ubatch,
+        batch=batch,
         xdna=xdna,
         lazy_mode=lazy_mode,
         load_mtp=load_mtp,
@@ -4615,10 +4663,14 @@ def warm_experts_command(
     the MTP block, so it is warmed alongside either selection when MTP experts
     are CPU-resident. ``n_cpu_moe`` is the already-resolved effective N, where
     ``CPU_MOE_ALL`` means every trunk MoE block.
+
+    K-W1: pass ``--skip-resident`` so the helper's ``mincore`` scan omits pages
+    the server already faulted in. Re-reading resident expert pages costs USB
+    bandwidth and charges them against the scope's warm-up headroom again.
     """
     script = Path(__file__).resolve().parent / "warm_ranges.py"
     head = ["python3", str(script), str(model_path)]
-    tail = ["--wait-health", health_url] if health_url else []
+    tail = ["--skip-resident"] + (["--wait-health", health_url] if health_url else [])
     mtp_args = ["--mtp-layer", str(int(mtp_layer))] if mtp_layer is not None else []
     if layer_spec:
         layers = parse_cpu_moe_layers(layer_spec)
@@ -4729,7 +4781,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if moe_mode:
         n_cpu_moe, moe_report = _resolve_serve_cpu_moe(
             args, model_path, ngl=ngl, ctx=ctx, kv_type=kv_type, llama_server=llama_server,
-            backend_so=backend_so, ubatch=ubatch,
+            backend_so=backend_so, ubatch=ubatch, batch=batch,
             xdna=load_xdna and xdna_backend_active(backend_so),
             preset=preset,
         )
@@ -5689,7 +5741,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--parallel", type=int, default=1, help="Number of decoding slots (default: 1).")
     p_pre.add_argument(
         "--ubatch", type=int, default=None,
-        help="Physical micro-batch size used to size sliding-window KV (default: preset, else 512).",
+        help="Physical micro-batch size used to size sliding-window KV and the compute margin (default: preset, else 512).",
+    )
+    p_pre.add_argument(
+        "--batch", type=int, default=None,
+        help="Logical batch size used to size the GTT compute margin (default: preset, else 2048).",
     )
     p_pre.add_argument("--n-cpu-moe", type=int, default=None, help="Check this N instead of selecting one.")
     p_pre.add_argument(

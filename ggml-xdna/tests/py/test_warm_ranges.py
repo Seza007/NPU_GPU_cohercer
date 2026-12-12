@@ -282,6 +282,7 @@ class TestWarmRanges(unittest.TestCase):
         with (
             mock.patch.object(self.warm, "resolve_cgroup_dir", return_value=Path("/sys/fs/cgroup/test.scope")),
             mock.patch.object(self.warm, "check_cgroup_budget", return_value=(True, None)),
+            mock.patch.object(self.warm, "read_cgroup_budget", return_value=None),
             mock.patch("os.open", side_effect=spy_os_open),
             mock.patch("builtins.open", side_effect=spy_builtins_open),
             mock.patch("io.open", side_effect=spy_io_open),
@@ -307,7 +308,10 @@ class TestWarmRanges(unittest.TestCase):
             self.assertEqual(mode, "rb")
 
         source = WARM_RANGES_PATH.read_text(encoding="utf-8")
-        self.assertNotIn("posix_fadvise", source)
+        # K-W1: the helper may only ask the kernel to read ahead; it must never
+        # issue an eviction hint against the model's resident pages.
+        self.assertNotIn("POSIX_FADV_DONTNEED", source)
+        self.assertIn("POSIX_FADV_WILLNEED", source)
 
     def _make_fake_cgroup(
         self,
@@ -451,6 +455,144 @@ class TestWarmRanges(unittest.TestCase):
             )
         self.assertEqual(reason2, "budget_high")
         self.assertEqual(bytes_read2, 64)
+
+    def test_scope_limit_uses_the_smaller_of_high_and_max(self) -> None:
+        _proc, _root, cg_dir = self._make_fake_cgroup(
+            "limit_min", high="4000", max_val="9000", current="1000"
+        )
+        self.assertEqual(self.warm._scope_limit_bytes(cg_dir), (4000, 1000, None))
+        # A pathological high > max still caps at max so the scope cannot OOM.
+        (cg_dir / "memory.high").write_text("9000\n", encoding="utf-8")
+        (cg_dir / "memory.max").write_text("4000\n", encoding="utf-8")
+        self.assertEqual(self.warm._scope_limit_bytes(cg_dir), (4000, 1000, None))
+        (cg_dir / "memory.high").write_text("max\n", encoding="utf-8")
+        self.assertEqual(self.warm._scope_limit_bytes(cg_dir), (4000, 1000, None))
+        (cg_dir / "memory.max").write_text("max\n", encoding="utf-8")
+        self.assertEqual(self.warm._scope_limit_bytes(cg_dir), (None, 1000, "no_scope_limit"))
+        self.assertIsNone(self.warm.read_cgroup_budget(None))
+
+    def test_initial_headroom_snapshot_does_not_cap_total_read(self) -> None:
+        """K-W1: pages the model already holds must not freeze the warm-up cap.
+
+        The old code snapped ``max_bytes`` to ``high - headroom - memory.current``
+        once at startup, so a server whose resident GGUF pages sat near
+        ``memory.high`` blocked the whole read even when reclaim freed room a
+        moment later. The live per-chunk check is now the only ceiling.
+        """
+        gguf_path, _data_offset, _ext = self._build_fixture()
+        ranges = self.warm.compute_expert_ranges(gguf_path, n_cpu_moe=2)
+        headroom = 256 * 1024 * 1024
+        proc_cg, cg_root, cg_dir = self._make_fake_cgroup(
+            "snapshot", high=str(headroom + 1000), max_val="max", current="900"
+        )
+        mem_cur_file = cg_dir / "memory.current"
+        real_pread = os.pread
+
+        def reclaiming_pread(fd: int, length: int, offset: int) -> bytes:
+            data = real_pread(fd, length, offset)
+            # Reclaim drops memory.current after every chunk, so the live budget
+            # stays clear even though the startup snapshot had only 100 bytes.
+            mem_cur_file.write_text("800\n", encoding="utf-8")
+            return data
+
+        with mock.patch("os.pread", side_effect=reclaiming_pread):
+            bytes_read, reason = self.warm.warm_ranges(
+                ranges,
+                chunk_bytes=64,
+                headroom_bytes=headroom,
+                proc_cgroup=proc_cg,
+                cgroup_root=cg_root,
+            )
+        self.assertEqual(reason, "complete")
+        self.assertEqual(bytes_read, 192)
+
+    def test_skip_resident_reads_only_missing_pieces(self) -> None:
+        gguf_path, _data_offset, _ext = self._build_fixture()
+        ranges = self.warm.compute_expert_ranges(gguf_path, n_cpu_moe=2)
+        proc_cg, cg_root, _cg_dir = self._make_fake_cgroup(
+            "skip_resident", high=str(1 << 40), max_val="max", current="0"
+        )
+
+        cases = {
+            "all resident": (lambda fd, s, e, **kw: [(s, e)], 0, 192),
+            "none resident": (lambda fd, s, e, **kw: [], 192, 0),
+            "middle resident": (lambda fd, s, e, **kw: [(s + 16, e - 16)], 64, 128),
+        }
+        for label, (resident, expected_read, expected_skipped) in cases.items():
+            with self.subTest(label):
+                stats = {"read_bytes": 0, "planned_bytes": 0, "resident_skipped_bytes": 0}
+                with mock.patch.object(self.warm, "_resident_subranges", side_effect=resident):
+                    bytes_read, reason = self.warm.warm_ranges(
+                        ranges,
+                        skip_resident=True,
+                        stats=stats,
+                        proc_cgroup=proc_cg,
+                        cgroup_root=cg_root,
+                    )
+                self.assertEqual(reason, "complete")
+                self.assertEqual(bytes_read, expected_read)
+                self.assertEqual(stats["resident_skipped_bytes"], expected_skipped)
+                self.assertEqual(stats["read_bytes"], expected_read)
+
+    def test_missing_subranges_is_the_complement(self) -> None:
+        missing = self.warm._missing_subranges
+        self.assertEqual(missing((0, 100), []), [(0, 100)])
+        self.assertEqual(missing((0, 100), [(0, 100)]), [])
+        self.assertEqual(missing((0, 100), [(10, 20), (30, 40)]), [(0, 10), (20, 30), (40, 100)])
+        self.assertEqual(missing((0, 100), [(0, 10), (90, 100)]), [(10, 90)])
+
+    def test_readahead_hint_requests_willneed(self) -> None:
+        if not hasattr(os, "posix_fadvise"):
+            self.skipTest("posix_fadvise unavailable")
+        gguf_path, _data_offset, _ext = self._build_fixture()
+        ranges = self.warm.compute_expert_ranges(gguf_path, n_cpu_moe=2)
+        proc_cg, cg_root, _cg_dir = self._make_fake_cgroup(
+            "readahead", high=str(1 << 40), max_val="max", current="0"
+        )
+        with mock.patch("os.posix_fadvise") as advice:
+            bytes_read, reason = self.warm.warm_ranges(
+                ranges, proc_cgroup=proc_cg, cgroup_root=cg_root
+            )
+        self.assertEqual((bytes_read, reason), (192, "complete"))
+        self.assertTrue(advice.called)
+        for call in advice.call_args_list:
+            self.assertEqual(call.args[3], os.POSIX_FADV_WILLNEED)
+
+    def test_budget_check_covers_whole_readahead_window(self) -> None:
+        """Delayed page-cache charging: each check must budget the advised window."""
+        if not hasattr(os, "posix_fadvise"):
+            self.skipTest("posix_fadvise unavailable")
+        gguf_path, _data_offset, _ext = self._build_fixture()
+        ranges = self.warm.compute_expert_ranges(gguf_path, n_cpu_moe=2)
+        proc_cg, cg_root, _cg_dir = self._make_fake_cgroup(
+            "window", high=str(1 << 40), max_val="max", current="0"
+        )
+        needs: list[int] = []
+        advised: list[int] = []
+        real_check = self.warm.check_cgroup_budget
+
+        def spy_check(cgroup_dir, need, **kw):
+            needs.append(need)
+            return real_check(cgroup_dir, need, **kw)
+
+        with (
+            mock.patch.object(self.warm, "check_cgroup_budget", side_effect=spy_check),
+            mock.patch("os.posix_fadvise", side_effect=lambda fd, off, ln, adv: advised.append(ln)),
+        ):
+            bytes_read, reason = self.warm.warm_ranges(
+                ranges, chunk_bytes=16, proc_cgroup=proc_cg, cgroup_root=cg_root
+            )
+        self.assertEqual(reason, "complete")
+        self.assertTrue(advised)
+        chunk_needs = [n for n in needs if n > 0]
+        self.assertEqual(len(chunk_needs), len(advised))
+        for need, ln in zip(chunk_needs, advised):
+            self.assertGreaterEqual(need, ln)
+
+    def test_defaults_read_in_large_chunks_with_small_headroom(self) -> None:
+        self.assertGreaterEqual(self.warm.CHUNK_BYTES, 16 * 1024 * 1024)
+        self.assertGreaterEqual(self.warm.READAHEAD_BYTES, self.warm.CHUNK_BYTES)
+        self.assertLessEqual(self.warm.HEADROOM_BYTES, 128 * 1024 * 1024)
 
     def test_parent_exit_stops_health_poll_and_warm_ranges(self) -> None:
         gguf_path, _data_offset, _ext = self._build_fixture()
@@ -648,6 +790,13 @@ class TestCohercerWarmExpertsWrapper(unittest.TestCase):
         self.assertIn("--wait-health http://127.0.0.1:8080/health", script_on)
         self.assertIn("& exec \"$@\"", script_on)
         self.assertLess(script_on.index("warm_ranges.py"), script_on.index("exec \"$@\""))
+
+    def test_warm_experts_command_skips_resident_pages(self) -> None:
+        """K-W1: cohercer's warm-up must not re-read pages the server already has."""
+        by_n = self.coh.warm_experts_command("model.gguf", n_cpu_moe=11)
+        by_set = self.coh.warm_experts_command("model.gguf", layer_spec="10-21")
+        for cmd in (by_n, by_set):
+            self.assertIn("--skip-resident", cmd)
 
     def test_warm_n_follows_extra_arg_n_cpu_moe(self) -> None:
         with tempfile.TemporaryDirectory() as td:
