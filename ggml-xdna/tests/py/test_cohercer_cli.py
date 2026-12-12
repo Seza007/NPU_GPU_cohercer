@@ -2051,6 +2051,36 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
                 preset, True, None, llama_server=server, extra_args=[], env={"LLAMA_ARG_SPEC_TYPE": "draft-mtp"}
             )
 
+    def test_passthrough_ngram_and_mtp_together_is_rejected(self) -> None:
+        # Review P2: --spec-type=ngram-mod,draft-mtp would run both modes.
+        server = self._qwen4_server_tree()
+        preset = self.coh.PRESETS["qwen4-35b"]
+        for extra, env in (
+            (["--spec-type=ngram-mod,draft-mtp"], {}),
+            (["--spec-type", "ngram-mod", "--spec-type", "draft-mtp"], {}),
+            (["--spec-default"], {"LLAMA_ARG_SPEC_TYPE": "draft-mtp"}),
+        ):
+            for cli_ngram in (None, False):
+                with self.subTest(extra=extra, env=env, cli_ngram=cli_ngram):
+                    with self.assertRaises(self.coh.CohercerError) as cm:
+                        self.coh.resolve_ngram_spec(
+                            preset, cli_ngram, None, llama_server=server, extra_args=extra, env=env
+                        )
+                    self.assertIn("mutually exclusive", str(cm.exception))
+        with self.assertRaises(self.coh.CohercerError):
+            self.coh.resolve_ngram_spec(
+                preset, None, True, llama_server=server, extra_args=["--spec-type", "ngram-mod"], env={}
+            )
+
+    def test_ngram_spec_adds_no_recurrent_gtt_charge(self) -> None:
+        # Review P2: llama.cpp enables n_rs_seq only for draft-model types, so
+        # ngram-mod's draft depth must not grow the recurrent-state GTT need.
+        _, on, err_on = self._ngram_dry_run()
+        _, off, err_off = self._ngram_dry_run("--no-ngram-spec")
+        self.assertEqual(
+            on["guard"]["gtt_need_bytes"], off["guard"]["gtt_need_bytes"], err_on + err_off
+        )
+
     def test_user_spec_arguments_win_and_nothing_is_duplicated(self) -> None:
         # Any passthrough --spec-* turns the default off entirely.
         rc, plan, err = self._ngram_dry_run("--extra-arg=--spec-type", "--extra-arg=ngram-simple")

@@ -2802,6 +2802,13 @@ def resolve_ngram_spec(
     # --spec-default already selects ngram-mod and its 24/48/64 parameters.
     spec_default = "--spec-default" in user_flags
     user_ngram = NGRAM_SPEC_TYPE in types or spec_default
+    if user_ngram and mtp_active:
+        # Passthrough such as --spec-type=ngram-mod,draft-mtp would run both.
+        raise CohercerError(
+            "n-gram speculation (--spec-type ngram-mod / --spec-default) and MTP "
+            "(--mtp, a preset mtp_experts_cpu, or --spec-type draft-mtp) are mutually "
+            "exclusive: pick one speculation mode."
+        )
 
     def _setting(flag: str, default: int) -> int:
         value = _last_flag_value(extra_tokens, (flag,), "")
@@ -5218,11 +5225,15 @@ def _ngram_plan_json(plan: "NgramSpecPlan", charged_bytes: int = 0) -> dict[str,
 def _effective_spec_n_max(
     mtp_plan: "MtpPlan", load_mtp: bool, ngram_plan: "NgramSpecPlan | None"
 ) -> int:
-    """Largest speculation depth the server will run: sizes the rollback state."""
-    depth = mtp_plan.n_max if load_mtp else 0
-    if ngram_plan is not None and ngram_plan.enabled:
-        depth = max(depth, ngram_plan.n_max)
-    return depth
+    """Speculation depth that sizes recurrent rollback state (n_rs_seq).
+
+    llama.cpp enables recurrent replay only for draft-model types such as
+    draft-mtp (common/common.h need_n_rs_seq); ngram-mod leaves n_rs_seq at 0,
+    so it adds no depth here. Its per-slot host rollback checkpoint is charged
+    separately. ``ngram_plan`` is kept for call-site symmetry.
+    """
+    del ngram_plan
+    return mtp_plan.n_max if load_mtp else 0
 
 
 def cmd_preflight(args: argparse.Namespace) -> int:
