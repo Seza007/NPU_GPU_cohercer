@@ -2002,5 +2002,106 @@ class MtpExpertPreflightTests(_Base):
         self.assertIn("--mtp-layer 4", script)
 
 
+class ComputeMarginScalingTests(_Base):
+    """WP-L3: the GTT compute/scratch margin follows ``-ub`` and ``-b``.
+
+    The old fixed 1 GiB margin selected N=11 for ``-ub 2048``, but the run was
+    guard-killed at 10.92 GiB. The margin now grows with the micro-batch using
+    the measured slope and, more conservatively, with any logical batch above
+    the micro-batch.
+    """
+
+    FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+    def test_default_margin_stays_one_gib(self) -> None:
+        self.assertEqual(self.coh.compute_moe_compute_margin_bytes(), GIB)
+        self.assertEqual(self.coh.compute_moe_compute_margin_bytes(ubatch=512, batch=2048), GIB)
+
+    def test_margin_scales_with_ubatch_and_batch(self) -> None:
+        base = GIB
+        ub = self.coh.MOE_COMPUTE_UBATCH_SLOPE_BYTES
+        ba = self.coh.MOE_COMPUTE_BATCH_SLOPE_BYTES
+        self.assertEqual(self.coh.compute_moe_compute_margin_bytes(ubatch=1024), base + 512 * ub)
+        self.assertEqual(self.coh.compute_moe_compute_margin_bytes(ubatch=2048), base + 1536 * ub)
+        # The logical batch term starts above max(ubatch, 2048), so at -ub 2048 a
+        # -b 4096 adds another 2048 tokens of headroom on top of the ubatch slope.
+        self.assertEqual(
+            self.coh.compute_moe_compute_margin_bytes(ubatch=2048, batch=4096),
+            base + 1536 * ub + (4096 - 2048) * ba,
+        )
+        self.assertEqual(
+            self.coh.compute_moe_compute_margin_bytes(ubatch=2048, batch=8192),
+            base + 1536 * ub + (8192 - 2048) * ba,
+        )
+        # A logical batch no larger than max(ubatch, 2048) adds nothing beyond ubatch.
+        self.assertEqual(
+            self.coh.compute_moe_compute_margin_bytes(ubatch=2048, batch=2048), base + 1536 * ub
+        )
+        # A larger logical batch alone grows the margin from the 2048 baseline.
+        self.assertEqual(
+            self.coh.compute_moe_compute_margin_bytes(ubatch=512, batch=4096), base + 2048 * ba
+        )
+
+    def _qwen4(self) -> dict:
+        data = json.loads(
+            (self.FIXTURES_DIR / "qwen4_35b_a3b_iq2_m.header.json").read_text(encoding="utf-8")
+        )
+        data["path"] = str(self.tmp / "qwen4.gguf")
+        return data
+
+    def _run(self, ubatch: int, batch: int = 2048) -> dict:
+        return self.coh.compute_moe_preflight(
+            self._qwen4(),
+            ctx=32768,
+            kv_type="q8_0",
+            gtt_free_bytes=int(10.0 * GIB),
+            mem_available_bytes=int(17.5 * GIB),
+            ngl=99,
+            ubatch=ubatch,
+            batch=batch,
+            parallel=1,
+            mmap=True,
+            lazy_mode="on",
+            load_mtp=False,
+            repack=False,
+            xdna=False,
+        )
+
+    def test_ub2048_predicts_the_kill_point_and_picks_a_smaller_n(self) -> None:
+        base = self._run(512)
+        wide = self._run(2048)
+        self.assertEqual(base["compute_margin_bytes"], GIB)
+        self.assertGreater(wide["compute_margin_bytes"], base["compute_margin_bytes"])
+        # -ub 512/N=11 measured 9.97 GiB and -ub 1024 10.77 GiB; scaling that slope
+        # puts -ub 2048/N=11 above the 10.88 GiB stop line, matching the guard kill.
+        self.assertGreaterEqual(wide["rows"][11]["gtt_need_bytes"], self.coh.GTT_STOP_BYTES)
+        self.assertFalse(wide["rows"][11]["fits"])
+        self.assertIsNotNone(wide["selected_n"])
+        self.assertGreater(wide["selected_n"], base["selected_n"])
+        self.assertTrue(any("WP-L3" in note for note in wide["notes"]))
+
+    def test_batch_alone_raises_the_estimate_and_note(self) -> None:
+        report = self._run(512, batch=4096)
+        self.assertEqual(report["batch"], 4096)
+        self.assertEqual(
+            report["compute_margin_bytes"], GIB + 2048 * self.coh.MOE_COMPUTE_BATCH_SLOPE_BYTES
+        )
+        self.assertTrue(any("WP-L3" in note for note in report["notes"]))
+
+    def test_preflight_cli_threads_ubatch_and_batch(self) -> None:
+        model = str(self._model())
+        with self._fake_host(64 * GIB, 64 * GIB):
+            rc, out, _ = self._main(
+                ["preflight", "--model", model, "--no-host", "--json",
+                 "--ubatch", "512", "--batch", "4096"]
+            )
+        self.assertEqual(rc, 0)
+        report = json.loads(out)
+        self.assertEqual((report["ubatch"], report["batch"]), (512, 4096))
+        self.assertEqual(
+            report["compute_margin_bytes"], GIB + 2048 * self.coh.MOE_COMPUTE_BATCH_SLOPE_BYTES
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
