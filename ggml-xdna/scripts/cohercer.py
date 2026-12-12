@@ -76,8 +76,10 @@ PRESETS: dict[str, dict[str, Any]] = {
         # of M) while the in-process CPU path runs q6k at ~2.4 TFLOP/s (2026-12-13
         # microbench, docs/notes/2026-12-13-t1-max-m-gate.md). q6k was 69.7% of the
         # 27b NPU T1 wall time (2026-12-12 row 17), so route every q6k matmul to
-        # the CPU: ACCEL only claims M >= 32, so a max-M of 31 gates all of it.
-        # q4k stays on the NPU (3.5 TFLOP/s at M=512).
+        # the CPU: ACCEL only claims M >= 32, so a max-M of 31 gates all of it
+        # (GGML_XDNA_NPU_DECODE=1 would let M<32 through; use MIN_N_Q6_K then).
+        # q4k stays on the NPU: ~2.2 TFLOP/s end to end in row 17, vs an in-server
+        # CPU path of only ~1-1.5 TFLOP/s; export GGML_XDNA_T1_MAX_M_Q4K=31 to test it.
         "xdna_env": {"GGML_XDNA_T1_MAX_M_Q6K": "31"},
         # WP-L1a: MTP/NextN speculative decoding with the draft block's expert
         # weights on the CPU. Off by default; --mtp turns it on for one launch.

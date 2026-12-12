@@ -27,11 +27,17 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 
+#include "xdna-config.h"
+
+#include <unistd.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -275,14 +281,36 @@ void test_invalid_values_ignored(ggml_backend_dev_t dev, ggml_context * ctx) {
     }
 }
 
-// (f) a gated MUL_MAT is still claimed by supports_op and graph_compute computes it on HAX.
-// F16 weights + the global limit keep this free of quant bundles / XRT.
-void test_graph_routing_gated(ggml_backend_dev_t dev) {
-    std::fprintf(stderr, "[test] graph_compute keeps an M-gated MUL_MAT on the HAX fallback\n");
+// Cumulative cpu_fallbacks_other from the telemetry JSON. The dump is skipped when nothing
+// changed since the last one, so bump the (unrelated) no_bundle counter first to force a write.
+uint64_t read_fallbacks_other() {
+    const std::string path = std::string("test_max_m_gate_stats_") + std::to_string(::getpid()) + ".json";
+    std::remove(path.c_str());
+    setenv("GGML_XDNA_STATS", "1", 1);
+    setenv("GGML_XDNA_STATS_OUT", path.c_str(), 1);
+    xdna::XdnaConfig::reload_from_env();
+    xdna::xdna_stats_init();
+    xdna::xdna_stats_record_fallback(/*no_bundle=*/true, 1);
+    xdna::xdna_stats_dump();
+    std::ifstream f(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::remove(path.c_str());
+    const std::string pat = "\"cpu_fallbacks_other\":";
+    const size_t pos = text.find(pat);
+    if (pos == std::string::npos) {
+        return UINT64_MAX;
+    }
+    return std::strtoull(text.c_str() + pos + pat.size(), nullptr, 10);
+}
 
-    EnvGuard g({XDNA_MAXM_ENV_UNSET, EnvVar{"GGML_XDNA_MODE", "accel"}, EnvVar{"GGML_XDNA_T1_MAX_M", "32"}});
+// Runs one F16 MUL_MAT (M=64) through graph_compute with the gate configured by the caller and
+// returns how much cpu_fallbacks_other grew. F16 weights keep this free of quant bundles / XRT.
+// A node routed to HAX by the max-M gate records cpu_fallbacks_other; an ungated node with no
+// bundle records cpu_fallbacks_no_bundle instead, so the delta shows which path was taken.
+bool run_f16_graph(ggml_backend_dev_t dev, bool expect_gated, uint64_t & other_delta) {
     const xdna::XdnaConfig & cfg = xdna::XdnaConfig::get();
-    check(cfg.accel_mode && cfg.max_m == 32, "(f) ACCEL mode + gate active");
+    check(cfg.accel_mode, "(f) ACCEL mode active");
+    other_delta = 0;
 
     const int64_t K = 256;
     const int64_t N = 64;
@@ -291,13 +319,13 @@ void test_graph_routing_gated(ggml_backend_dev_t dev) {
     ggml_context * ctx = make_ctx(16u * 1024u * 1024u);
     check(ctx != nullptr, "(f) context created");
     if (ctx == nullptr) {
-        return;
+        return false;
     }
     ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, K, N);
     ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
     ggml_tensor * y = ggml_mul_mat(ctx, w, x);
 
-    check(xdna::mul_mat_m_above_gate(cfg, y, M), "(f) node is above the M gate");
+    check(xdna::mul_mat_m_above_gate(cfg, y, M) == expect_gated, "(f) gate predicate matches the case");
     check(ggml_backend_dev_supports_op(dev, y), "(f) supports_op still claims the gated node");
 
     ggml_backend_buffer_type_t buft = ggml_backend_xdna_host_buffer_type(0);
@@ -306,7 +334,7 @@ void test_graph_routing_gated(ggml_backend_dev_t dev) {
     check(buf != nullptr, "(f) XDNA_Host tensors allocated");
     if (buf == nullptr) {
         ggml_free(ctx);
-        return;
+        return false;
     }
 
     std::vector<float> wf(static_cast<size_t>(K * N));
@@ -333,10 +361,13 @@ void test_graph_routing_gated(ggml_backend_dev_t dev) {
     if (backend == nullptr) {
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
-        return;
+        return false;
     }
 
-    check(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "(f) gated graph computes on HAX");
+    const uint64_t other_before = read_fallbacks_other();
+    check(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "(f) graph computes on HAX");
+    const uint64_t other_after = read_fallbacks_other();
+    other_delta = other_after >= other_before ? other_after - other_before : 0;
 
     std::vector<float> got(static_cast<size_t>(N * M), 0.0f);
     ggml_backend_tensor_get(y, got.data(), 0, got.size() * sizeof(float));
@@ -365,6 +396,26 @@ void test_graph_routing_gated(ggml_backend_dev_t dev) {
     ggml_backend_free(backend);
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
+    return true;
+}
+
+// (f) a gated MUL_MAT is still claimed by supports_op, graph_compute computes it on HAX, and
+// the route is observable: gated -> cpu_fallbacks_other grows, ungated control -> it does not.
+void test_graph_routing_gated(ggml_backend_dev_t dev) {
+    std::fprintf(stderr, "[test] graph_compute keeps an M-gated MUL_MAT on the HAX fallback\n");
+    uint64_t gated_delta = 0;
+    {
+        EnvGuard g({XDNA_MAXM_ENV_UNSET, EnvVar{"GGML_XDNA_MODE", "accel"}, EnvVar{"GGML_XDNA_T1_MAX_M", "32"}});
+        check(xdna::XdnaConfig::get().max_m == 32, "(f) gate active");
+        run_f16_graph(dev, /*expect_gated=*/true, gated_delta);
+    }
+    uint64_t control_delta = 0;
+    {
+        EnvGuard g({XDNA_MAXM_ENV_UNSET, EnvVar{"GGML_XDNA_MODE", "accel"}});
+        run_f16_graph(dev, /*expect_gated=*/false, control_delta);
+    }
+    check(gated_delta == 1, "(f) gated node recorded as cpu_fallbacks_other");
+    check(control_delta == 0, "(f) ungated control does not record cpu_fallbacks_other");
 }
 
 } // namespace
