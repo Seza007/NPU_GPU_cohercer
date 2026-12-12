@@ -81,7 +81,8 @@ class SlotDirSafetyTests(unittest.TestCase):
         for key, preset in self.coh.PRESETS.items():
             self.assertIn("slot_dir", preset, key)
             self.assertIsNone(preset["slot_dir"], key)
-        self.assertEqual(self.coh.PRESETS["qwen4-35b"]["ctx_checkpoints"], 32)
+        # 8, not upstream's 32: see docs/notes/2026-12-13-guard-refusals.md.
+        self.assertEqual(self.coh.PRESETS["qwen4-35b"]["ctx_checkpoints"], 8)
         self.assertEqual(self.coh.PRESETS["27b"]["ctx_checkpoints"], 1)
         for key in ("9b", "9b-npu"):
             self.assertEqual(self.coh.PRESETS[key]["ctx_checkpoints"], 8, key)
@@ -417,13 +418,15 @@ class SlotArgvAndServeTests(unittest.TestCase):
             )
         return rc, (json.loads(out.getvalue()) if rc == 0 else {}), err.getvalue()
 
-    def test_qwen4_dry_run_adds_ctx_checkpoints_only_with_slot_dir(self) -> None:
+    def test_qwen4_dry_run_pins_ctx_checkpoints_and_adds_slot_dir_on_request(self) -> None:
         rc, plan, err = self._serve_dry_run([])
         self.assertEqual(rc, 0, err)
         self.assertNotIn("--slot-save-path", plan["argv"])
-        self.assertNotIn("--ctx-checkpoints", plan["argv"])
+        # The preset's 8 differs from upstream's 32, so it is always emitted
+        # (the launch guard budgets exactly what the server will keep).
+        self.assertTrue(_has_pair(plan["argv"], "--ctx-checkpoints", "8"))
+        self.assertEqual(plan["ctx_checkpoints"], 8)
         self.assertIsNone(plan["slot"]["dir"])
-        self.assertIsNone(plan["slot"]["ctx_checkpoints"])
 
         with tempfile.TemporaryDirectory(prefix="cohercer_slot_dry_") as td:
             target = Path(td) / "slots"
@@ -431,9 +434,9 @@ class SlotArgvAndServeTests(unittest.TestCase):
             rc, plan, err = self._serve_dry_run(["--slot-dir", str(target)])
             self.assertEqual(rc, 0, err)
             self.assertTrue(_has_pair(plan["argv"], "--slot-save-path", expected))
-            self.assertTrue(_has_pair(plan["argv"], "--ctx-checkpoints", "32"))
+            self.assertTrue(_has_pair(plan["argv"], "--ctx-checkpoints", "8"))
             self.assertEqual(plan["slot"]["dir"], expected)
-            self.assertEqual(plan["slot"]["ctx_checkpoints"], 32)
+            self.assertEqual(plan["slot"]["ctx_checkpoints"], 8)
             self.assertEqual(plan["slot"]["quota_mib"], 4096)
             self.assertFalse(target.exists(), "dry-run must not create the slot dir")
 

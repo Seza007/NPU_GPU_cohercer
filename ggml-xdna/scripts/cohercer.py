@@ -189,6 +189,12 @@ PRESETS: dict[str, dict[str, Any]] = {
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
         "cache_ram_mib": 512,  # 1024 left qwen4 N=11 0.14 GiB under the launch-guard floor at 19 GiB free (2026-12-12)
+        # Run 20 (docs/results, 2026-12-13): `--spec-type ngram-mod` with n-match 24 /
+        # n-min 48 / n-max 64 gave 1.21x aggregate decode on a real agent trace
+        # (53% acceptance, worst row 0.79x). On by default here only; --no-ngram-spec
+        # turns it off, --mtp (which wins nothing on this machine, see
+        # docs/notes/2026-12-13-MTP-32k.md) takes its place for that launch.
+        "ngram_spec": True,
         # WP-L4a: None keeps --n-cpu-moe first-N placement; a spec like "10-21"
         # selects an explicit expert-layer set and emits -ot instead.
         "cpu_moe_layers": None,
@@ -197,11 +203,16 @@ PRESETS: dict[str, dict[str, Any]] = {
         # weights on the CPU. Off by default; --mtp turns it on for one launch.
         "mtp_experts_cpu": False,
         # WP-O5: qwen4exp keeps recurrent (GDN) state in 30 of its 40 layers, so
-        # slot restore needs context checkpoints. Pinned to llama.cpp's upstream
-        # default of 32 (-ctxcp/--ctx-checkpoints in ~/llama.cpp-qwen4
-        # common/arg.cpp:1689; n_ctx_checkpoints = 32 in common/common.h:662).
-        # Emitted only while slot persistence is enabled.
-        "ctx_checkpoints": 32,
+        # slot restore needs context checkpoints (-ctxcp/--ctx-checkpoints in
+        # ~/llama.cpp-qwen4 common/arg.cpp:1689; upstream default 32,
+        # n_ctx_checkpoints in common/common.h:662).
+        # 2026-12-13 (docs/notes/2026-12-13-guard-refusals.md): the guard charges
+        # every checkpoint at its worst case (63.1 MiB each, 1.97 GiB for 32) and
+        # that alone pushed the qwen4 default 0.2-0.8 GiB under the launch-guard
+        # floor at 18-19 GiB MemAvailable. 8 keeps 0.49 GiB, always emitted, so
+        # the server and the budget agree. Pass --extra-arg=--ctx-checkpoints=32
+        # on a machine with free RAM for more prefix-reuse points.
+        "ctx_checkpoints": 8,
     },
 }
 
@@ -372,6 +383,7 @@ CTX_CHECKPOINT_FALLBACK_BYTES = 64 * _MIB
 # "<llama-server> --help" flags found per resolved binary path (WP-O1 detection cache).
 _MOE_CACHE_FLAG_SUPPORT_CACHE: dict[str, frozenset[str]] = {}
 _CACHE_RAM_FLAG_SUPPORT_CACHE: dict[str, bool] = {}
+_NGRAM_SPEC_SUPPORT_CACHE: dict[str, bool] = {}
 MOE_RAM_MARGIN_BYTES = _GIB // 2
 DEFAULT_UMA_BUDGET_BYTES = int(18.25 * _GIB)
 GUARD_MARGIN_BYTES = _GIB
@@ -2534,6 +2546,7 @@ def ctx_checkpoint_budget(
     count: int,
     *,
     swa_full: bool = False,
+    spec_n_max: int = 0,
 ) -> tuple[int, int]:
     """Return (bytes per checkpoint, total bytes for ``count`` checkpoints).
 
@@ -2546,7 +2559,7 @@ def ctx_checkpoint_budget(
         meta = parse_gguf_metadata(model_path)
     except CohercerError:
         return 0, 0
-    each = estimate_ctx_checkpoint_bytes(meta, kv_type, swa_full=swa_full)
+    each = estimate_ctx_checkpoint_bytes(meta, kv_type, swa_full=swa_full, spec_n_max=spec_n_max)
     return each, each * int(count)
 
 
@@ -2660,6 +2673,202 @@ def resolve_mtp_settings(
         n_max=n_max,
         spec_types=effective_spec_types(extra_args, env),
     )
+
+
+NGRAM_SPEC_TYPE: str = "ngram-mod"
+# Run 20 (docs/results/2026-12-13/20-L2b-real-trace): llama-server's own
+# --spec-default values (common/arg.cpp:4851-4853), measured at 1.21x aggregate
+# decode on a real agent trace.
+NGRAM_SPEC_N_MATCH: int = 24
+NGRAM_SPEC_N_MIN: int = 48
+NGRAM_SPEC_N_MAX: int = 64
+NGRAM_SPEC_N_MATCH_FLAG = "--spec-ngram-mod-n-match"
+NGRAM_SPEC_N_MIN_FLAG = "--spec-ngram-mod-n-min"
+NGRAM_SPEC_N_MAX_FLAG = "--spec-ngram-mod-n-max"
+# common_speculative_impl_ngram_mod builds one common_ngram_mod with 4 Mi
+# int32 entries (common/speculative.cpp:2584, common/ngram-mod.h entry_t),
+# one table per server whatever the slot count: 16 MiB of anonymous RAM.
+NGRAM_MOD_POOL_BYTES: int = 4 * 1024 * 1024 * 4
+
+
+class NgramSpecPlan(NamedTuple):
+    """Resolved n-gram speculation settings shared by preflight, guard and argv."""
+
+    enabled: bool          # ngram-mod will run (cohercer-enabled or user passthrough)
+    source: str            # preset | cli | passthrough | off-cli | mtp | user-spec | unsupported | none
+    supported: bool
+    emit_args: tuple[str, ...]   # exact tokens appended to the llama-server argv
+    n_match: int
+    n_min: int
+    n_max: int
+    user_spec_flags: tuple[str, ...]
+    notice: str | None
+
+    @property
+    def pool_bytes(self) -> int:
+        """Anonymous RAM of the ngram-mod hash table (0 when not running)."""
+        return NGRAM_MOD_POOL_BYTES if self.enabled else 0
+
+
+def detect_ngram_spec_support(
+    llama_server: str | Path | None,
+    runner: Any = None,
+) -> bool:
+    """True when the llama.cpp tree/build behind ``llama-server`` has ``--spec-ngram-mod-*``.
+
+    Same method as :func:`detect_cache_ram_flag`: read ``common/arg.cpp`` from
+    the tree above the binary, then require the flag spelling in the built
+    executable or its option libraries (a source tree newer than a stale build
+    must not count). Without sources only the build is scanned. No process is
+    spawned unless ``runner(argv) -> (rc, stdout, stderr)`` is injected.
+    """
+    if llama_server is None:
+        return False
+    key = str(Path(llama_server).expanduser())
+    cached = _NGRAM_SPEC_SUPPORT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    needle = NGRAM_SPEC_N_MATCH_FLAG
+    supported = False
+    if runner is not None:
+        rc, out, err = runner([key, "--help"])
+        supported = rc == 0 and needle in ((out or "") + "\n" + (err or ""))
+    else:
+        source_found = False
+        for parent in Path(key).resolve().parents:
+            arg_cpp = parent / "common" / "arg.cpp"
+            if not arg_cpp.is_file():
+                continue
+            source_found = True
+            try:
+                text = arg_cpp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                supported = False
+            else:
+                supported = needle in text
+            break
+        if supported or not source_found:
+            supported = _server_build_contains(key, needle.encode())
+    _NGRAM_SPEC_SUPPORT_CACHE[key] = supported
+    return supported
+
+
+def _user_spec_flags(
+    extra_args: list[str] | None,
+    env: Mapping[str, str] | None,
+) -> tuple[str, ...]:
+    """Speculation flags/env the user already supplied (``--spec-*``, ``LLAMA_ARG_SPEC_*``)."""
+    found: list[str] = []
+    for token in extra_args or []:
+        name = token.partition("=")[0]
+        if name.startswith("--"):
+            name = name.replace("_", "-")
+        if name.startswith("--spec-") and name not in found:
+            found.append(name)
+    for key in sorted(env or {}):
+        if key.startswith("LLAMA_ARG_SPEC") and str((env or {})[key]).strip() and key not in found:
+            found.append(key)
+    return tuple(found)
+
+
+def resolve_ngram_spec(
+    preset: dict[str, Any] | None,
+    cli_ngram: bool | None,
+    cli_mtp: bool | None,
+    *,
+    llama_server: str | Path | None,
+    extra_args: list[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    runner: Any = None,
+) -> NgramSpecPlan:
+    """Resolve ``--ngram-spec`` / ``--no-ngram-spec`` / preset ``ngram_spec``.
+
+    * Default on only where the preset says so (qwen4-35b).
+    * Mutually exclusive with MTP (``--mtp``, preset ``mtp_experts_cpu`` or a
+      passthrough ``draft-mtp`` type): asking for both explicitly is an error;
+      an explicit MTP request turns the preset default off with a notice.
+    * Any user ``--spec-*`` argument or ``LLAMA_ARG_SPEC*`` variable wins:
+      llama-server accumulates ``--spec-type``, so adding ours would run both.
+      The preset default then stays off; an explicit ``--ngram-spec`` adds only
+      what the user left out (never a duplicate flag).
+    * An unsupported build skips the default with a notice; an explicit
+      ``--ngram-spec`` on one is an error.
+    """
+    env_map = os.environ if env is None else env
+    extra_tokens = list(extra_args or [])
+    types = effective_spec_types(extra_tokens, env_map)
+    user_flags = _user_spec_flags(extra_tokens, env_map)
+    mtp_active = bool(cli_mtp) or bool(preset and preset.get("mtp_experts_cpu")) or MTP_SPEC_TYPE in types
+    # --spec-default already selects ngram-mod and its 24/48/64 parameters.
+    spec_default = "--spec-default" in user_flags
+    user_ngram = NGRAM_SPEC_TYPE in types or spec_default
+    if user_ngram and mtp_active:
+        # Passthrough such as --spec-type=ngram-mod,draft-mtp would run both.
+        raise CohercerError(
+            "n-gram speculation (--spec-type ngram-mod / --spec-default) and MTP "
+            "(--mtp, a preset mtp_experts_cpu, or --spec-type draft-mtp) are mutually "
+            "exclusive: pick one speculation mode."
+        )
+
+    def _setting(flag: str, default: int) -> int:
+        value = _last_flag_value(extra_tokens, (flag,), "")
+        if value == "":
+            return default
+        try:
+            return int(value)
+        except ValueError as exc:
+            raise CohercerError(f"{flag} expects an integer, got {value!r}") from exc
+
+    n_match = _setting(NGRAM_SPEC_N_MATCH_FLAG, NGRAM_SPEC_N_MATCH)
+    n_min = _setting(NGRAM_SPEC_N_MIN_FLAG, NGRAM_SPEC_N_MIN)
+    n_max = _setting(NGRAM_SPEC_N_MAX_FLAG, NGRAM_SPEC_N_MAX)
+
+    def _plan(enabled: bool, source: str, supported: bool, emit: tuple[str, ...], notice: str | None) -> NgramSpecPlan:
+        return NgramSpecPlan(enabled, source, supported, emit, n_match, n_min, n_max, user_flags, notice)
+
+    if cli_ngram is True:
+        if mtp_active:
+            raise CohercerError(
+                "--ngram-spec and MTP (--mtp, a preset mtp_experts_cpu, or --spec-type draft-mtp) "
+                "are mutually exclusive: pick one speculation mode."
+            )
+        source = "cli"
+    elif cli_ngram is False:
+        return _plan(user_ngram, "off-cli", True, (),
+                     "--no-ngram-spec: cohercer adds no n-gram speculation flags.")
+    elif preset and preset.get("ngram_spec"):
+        if mtp_active:
+            return _plan(user_ngram, "mtp", True, (),
+                         "n-gram speculation (preset default) is off because MTP is requested; "
+                         "the two are mutually exclusive.")
+        if user_flags:
+            return _plan(user_ngram, "user-spec", True, (),
+                         "n-gram speculation (preset default) is off: your speculation arguments "
+                         f"({', '.join(user_flags)}) win and cohercer adds no --spec-* flags.")
+        source = "preset"
+    else:
+        return _plan(user_ngram, "none", True, (), None)
+
+    supported = detect_ngram_spec_support(llama_server, runner)
+    if not supported:
+        if source == "cli":
+            raise CohercerError(
+                f"--ngram-spec: {llama_server} does not implement {NGRAM_SPEC_N_MATCH_FLAG} "
+                "(n-gram speculation needs a newer llama.cpp build)."
+            )
+        return _plan(user_ngram, "unsupported", False, (),
+                     f"n-gram speculation skipped: this llama-server build lacks {NGRAM_SPEC_N_MATCH_FLAG}.")
+    emit: list[str] = []
+    if not user_ngram:
+        emit += ["--spec-type", NGRAM_SPEC_TYPE]
+    for flag, value in (
+        (NGRAM_SPEC_N_MATCH_FLAG, NGRAM_SPEC_N_MATCH),
+        (NGRAM_SPEC_N_MIN_FLAG, NGRAM_SPEC_N_MIN),
+        (NGRAM_SPEC_N_MAX_FLAG, NGRAM_SPEC_N_MAX),
+    ):
+        if not spec_default and not _extra_has_flag(extra_tokens, flag):
+            emit += [flag, str(value)]
+    return _plan(True, source, True, tuple(emit), None)
 
 
 def mtp_expert_pattern(layer: int) -> str:
@@ -2944,6 +3153,8 @@ def compute_moe_preflight(
     mtp_kv_type: str = "f16",
     cache_ram_bytes: int = 0,
     ctx_checkpoints: int = 0,
+    spec_host_bytes: int = 0,
+    spec_checkpoint_slots: int = 0,
 ) -> dict[str, Any]:
     """Estimate GTT/RAM needs for every ``--n-cpu-moe`` N and pick the smallest that fits.
 
@@ -2961,6 +3172,10 @@ def compute_moe_preflight(
     (``--ctx-checkpoints``, sized per checkpoint by
     ``hybrid_kv.estimate_checkpoint``) are host RAM held for the server's whole
     lifetime and are charged to every row's ``anon_need``.
+    ``spec_host_bytes`` (the ngram-mod hash table) and ``spec_checkpoint_slots``
+    (one speculative-rollback checkpoint per slot, sized like a context
+    checkpoint and held even with ``--ctx-checkpoints 0``) charge n-gram
+    speculation the same way.
     Returns ``{"applicable": False}`` without MoE expert tensors.
     """
     if moe_cache_mib < 0:
@@ -3090,7 +3305,14 @@ def compute_moe_preflight(
         )
         # --ctx-checkpoints is a per-slot maximum (server-context.cpp).
         ctx_checkpoint_bytes = checkpoint_each_bytes * int(ctx_checkpoints) * max(int(parallel), 1)
-    host_cache_bytes = prompt_cache_bytes + ctx_checkpoint_bytes
+    spec_ckpt_bytes = 0
+    if spec_checkpoint_slots > 0:
+        spec_each = checkpoint_each_bytes or estimate_ctx_checkpoint_bytes(
+            gguf, kv_type, swa_full=swa_full, spec_n_max=spec_n_max
+        )
+        spec_ckpt_bytes = spec_each * int(spec_checkpoint_slots)
+    spec_total_bytes = max(int(spec_host_bytes), 0) + spec_ckpt_bytes
+    host_cache_bytes = prompt_cache_bytes + ctx_checkpoint_bytes + spec_total_bytes
 
     # WP-L1a: llama.cpp serves MTP from a *second* context that holds only the
     # NextN block (common/speculative.cpp:3243-3251; llama-model.cpp:3489-3498),
@@ -3430,6 +3652,9 @@ def compute_moe_preflight(
         "ctx_checkpoints": int(ctx_checkpoints),
         "ctx_checkpoint_bytes": ctx_checkpoint_bytes,
         "ctx_checkpoint_each_bytes": checkpoint_each_bytes,
+        "spec_host_bytes": int(spec_host_bytes),
+        "spec_checkpoint_bytes": spec_ckpt_bytes,
+        "spec_total_bytes": spec_total_bytes,
         "gtt_free_bytes": gtt_free_bytes,
         "mem_available_bytes": mem_available_bytes,
         "rows": rows,
@@ -3469,6 +3694,12 @@ def format_moe_preflight(report: dict[str, Any]) -> str:
             f"({_fmt_gib(cache_ram_bytes)}) + {int(report.get('ctx_checkpoints') or 0)} context "
             f"checkpoints x {_fmt_mib(report.get('ctx_checkpoint_each_bytes') or 0)} "
             f"({_fmt_gib(ctx_checkpoint_bytes)}) in RAM need"
+        )
+    if int(report.get("spec_total_bytes") or 0):
+        lines.append(
+            f"  n-gram speculation: ngram-mod table {_fmt_mib(report.get('spec_host_bytes') or 0)} + "
+            f"rollback checkpoint {_fmt_mib(report.get('spec_checkpoint_bytes') or 0)} "
+            f"({_fmt_gib(report['spec_total_bytes'])}) in RAM need"
         )
     lines.extend([
         "  Vulkan0/Vk_Host/XDNA_Host/CPU = model buffers; GTT need and RAM need add KV and margins "
@@ -3767,6 +3998,7 @@ def build_serve_command(
     mtp_experts_cpu: bool = False,
     mtp_layer: int | None = None,
     spec_draft_n_max: int = MTP_SPEC_DRAFT_N_MAX_DEFAULT,
+    spec_args: tuple[str, ...] | list[str] = (),
     env: Mapping[str, str] | None = None,
     xdna_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -3864,6 +4096,9 @@ def build_serve_command(
         if not _extra_has_flag(extra_args, "--spec-draft-n-max"):
             argv.extend(["--spec-draft-n-max", str(int(spec_draft_n_max))])
         argv.extend(["-ot", mtp_expert_override(mtp_layer)])
+    # Pre-resolved n-gram speculation tokens (resolve_ngram_spec): already free
+    # of anything the user passes through, so they never duplicate a flag.
+    argv.extend(str(a) for a in spec_args)
     if load_mode is not None:
         argv.extend(["-lm", str(load_mode)])
     if lazy_mode is not None:
@@ -4794,6 +5029,8 @@ def _resolve_serve_cpu_moe(
     preset: dict[str, Any] | None = None,
     cache_ram_bytes: int = 0,
     ctx_checkpoints: int = 0,
+    ngram_plan: "NgramSpecPlan | None" = None,
+    spec_checkpoint_slots: int = 0,
 ) -> tuple[int | None, dict[str, Any] | None]:
     """Return (``--n-cpu-moe`` value to add, MoE preflight report or None for non-MoE).
 
@@ -4903,13 +5140,15 @@ def _resolve_serve_cpu_moe(
                 lazy_mode=lazy_mode,
                 load_mtp=load_mtp,
                 mtp_experts_cpu=mtp_plan.enabled,
-                spec_n_max=mtp_plan.n_max if load_mtp else 0,
+                spec_n_max=_effective_spec_n_max(mtp_plan, load_mtp, ngram_plan),
                 mtp_kv_type=mtp_kv_type,
                 repack=not no_repack,
                 moe_cache_mib=moe_cache_mib,
                 cpu_moe_layers=layer_set,
                 cache_ram_bytes=cache_ram_bytes,
                 ctx_checkpoints=ctx_checkpoints,
+                spec_host_bytes=ngram_plan.pool_bytes if ngram_plan else 0,
+                spec_checkpoint_slots=spec_checkpoint_slots if ngram_plan and ngram_plan.enabled else 0,
             )
         except GgufMetadataError as exc:
             # Unreadable header: MoE presets fail closed; other models defer to llama-server.
@@ -4965,6 +5204,38 @@ def _resolve_serve_cpu_moe(
     return chosen or None, report
 
 
+def _ngram_plan_json(plan: "NgramSpecPlan", charged_bytes: int = 0) -> dict[str, Any]:
+    """The ``ngram_spec`` block of the serve/preflight plan JSON."""
+    return {
+        "enabled": plan.enabled,
+        "source": plan.source,
+        "supported": plan.supported,
+        "spec_type": NGRAM_SPEC_TYPE if plan.enabled else None,
+        "n_match": plan.n_match if plan.enabled else None,
+        "n_min": plan.n_min if plan.enabled else None,
+        "n_max": plan.n_max if plan.enabled else None,
+        "emitted_args": list(plan.emit_args),
+        "user_spec_flags": list(plan.user_spec_flags),
+        "pool_bytes": plan.pool_bytes,
+        "charged_bytes": int(charged_bytes),
+        "notice": plan.notice,
+    }
+
+
+def _effective_spec_n_max(
+    mtp_plan: "MtpPlan", load_mtp: bool, ngram_plan: "NgramSpecPlan | None"
+) -> int:
+    """Speculation depth that sizes recurrent rollback state (n_rs_seq).
+
+    llama.cpp enables recurrent replay only for draft-model types such as
+    draft-mtp (common/common.h need_n_rs_seq); ngram-mod leaves n_rs_seq at 0,
+    so it adds no depth here. Its per-slot host rollback checkpoint is charged
+    separately. ``ngram_plan`` is kept for call-site symmetry.
+    """
+    del ngram_plan
+    return mtp_plan.n_max if load_mtp else 0
+
+
 def cmd_preflight(args: argparse.Namespace) -> int:
     """Header-only MoE estimate; exit 0 if it fits (or not MoE), 2 if it does not."""
     model_path, preset = resolve_model_and_preset(
@@ -5007,6 +5278,14 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         env=os.environ,
     )
     load_mtp = (bool(preset.get("load_mtp", False)) if preset else False) or mtp_plan.load_mtp
+    ngram_plan = resolve_ngram_spec(
+        preset,
+        getattr(args, "ngram_spec", None),
+        getattr(args, "mtp", False),
+        llama_server=server,
+        extra_args=getattr(args, "extra_arg", None),
+        env=os.environ,
+    )
     repack = not bool(preset.get("no_repack", False)) if preset else True
     moe_cache_mib, moe_cache_share = resolve_moe_cache(
         preset,
@@ -5048,7 +5327,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         lazy_mode=lazy_mode,
         load_mtp=load_mtp,
         mtp_experts_cpu=mtp_plan.enabled,
-        spec_n_max=mtp_plan.n_max if load_mtp else 0,
+        spec_n_max=_effective_spec_n_max(mtp_plan, load_mtp, ngram_plan),
         mtp_kv_type=resolve_mtp_kv_type(getattr(args, "extra_arg", None), os.environ),
         repack=repack,
     )
@@ -5061,11 +5340,14 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         cpu_moe_layers=layer_set,
         cache_ram_bytes=cache_ram_plan.bytes,
         ctx_checkpoints=ctx_checkpoints,
+        spec_host_bytes=ngram_plan.pool_bytes,
+        spec_checkpoint_slots=args.parallel if ngram_plan.enabled else 0,
         **placement,
     )
     if report["applicable"]:
         report["vulkan_probe"] = reason
         report["cache_ram_source"] = cache_ram_plan.source
+        report["ngram_spec"] = _ngram_plan_json(ngram_plan, report.get("spec_total_bytes", 0))
         if not xdna:
             report.setdefault("notes", []).append(
                 "ggml-xdna backend is not modeled: --no-xdna, the preset xdna=false key, "
@@ -5185,6 +5467,71 @@ def dense_offload_warning(
         f"but all {full_ngl} fit in GTT at ctx={ctx} ({kv_type}, {_fmt_gib(row['gpu_gtt_bytes'])} estimated). "
         f"Plain Vulkan prefills much faster at --ngl {full_ngl} (see --preset 9b)."
     )
+
+
+def explain_guard_refusal(
+    reason: str,
+    refusal: Any,
+    *,
+    label: str,
+    mem_avail: int | None,
+    gtt_need: int,
+    anon_need: int,
+    hot_cpu_file: int,
+    cache_ram_bytes: int = 0,
+    ctx_checkpoints: int = 0,
+    checkpoint_each_bytes: int = 0,
+    spec_host_bytes: int = 0,
+    parallel: int = 1,
+    margin: int = GUARD_MARGIN_BYTES,
+) -> str:
+    """Refusal text that names each budget component and the knob that closes the gap.
+
+    The §7.1 gate needs ``MemAvailable >= gtt + anon + hot + 2 x margin`` (the
+    1 GiB margin is taken once inside ``scope_phys`` and once in the floor, and
+    ``anon`` carries its own 0.5 GiB RAM margin).  ``--n-cpu-moe`` cannot close
+    the gap: moving experts to the CPU moves bytes from ``gtt`` to ``hot``.
+    """
+    shortfall = int(getattr(refusal, "shortfall_bytes", 0) or 0)
+    ckpt_total = checkpoint_each_bytes * max(int(ctx_checkpoints), 0) * max(int(parallel), 1)
+    other_anon = max(anon_need - cache_ram_bytes - ckpt_total - spec_host_bytes - MOE_RAM_MARGIN_BYTES, 0)
+    parts = [
+        f"{label} budget (live MemAvailable "
+        f"{_fmt_gib(mem_avail) if mem_avail is not None else 'unreadable'}): "
+        f"GTT need {_fmt_gib(gtt_need)} + free margin {_fmt_gib(margin)} leave scope_phys "
+        f"{_fmt_gib(int(getattr(refusal, 'scope_phys_bytes', 0)))}; the floor "
+        f"{_fmt_gib(int(getattr(refusal, 'required_floor_bytes', 0)))} = anonymous RAM "
+        f"{_fmt_gib(anon_need)} [--cache-ram {_fmt_gib(cache_ram_bytes)}, "
+        f"{int(ctx_checkpoints)} ctx-checkpoints x {max(int(parallel), 1)} slot x "
+        f"{_fmt_mib(checkpoint_each_bytes)} = {_fmt_gib(ckpt_total)}, "
+        f"speculation {_fmt_gib(spec_host_bytes)}, RAM margin {_fmt_gib(MOE_RAM_MARGIN_BYTES)}, "
+        f"KV/other {_fmt_gib(other_anon)}] + hot CPU file {_fmt_gib(hot_cpu_file)} + margin "
+        f"{_fmt_gib(margin)}."
+    ]
+    knobs: list[str] = []
+    remaining = shortfall
+    if checkpoint_each_bytes > 0 and ctx_checkpoints > 0 and remaining > 0:
+        per_count = checkpoint_each_bytes * max(int(parallel), 1)
+        drop = min(int(ctx_checkpoints), -(-remaining // per_count))
+        knobs.append(
+            f"--extra-arg=--ctx-checkpoints={int(ctx_checkpoints) - drop} "
+            f"(frees {_fmt_gib(drop * per_count)})"
+        )
+        remaining -= drop * per_count
+    if cache_ram_bytes > 0 and remaining > 0:
+        take = min(cache_ram_bytes, remaining)
+        knobs.append(
+            f"--cache-ram {max((cache_ram_bytes - take) // _MIB, 0)} (frees {_fmt_gib(take)})"
+        )
+        remaining -= take
+    advice: list[str] = []
+    if knobs:
+        advice.append("shrink " + " and ".join(knobs))
+    advice.append(f"or free {_fmt_gib(max(shortfall, 0))} of MemAvailable")
+    advice.append(
+        "raising --n-cpu-moe does not help (it moves bytes from GTT need to the hot CPU file)"
+    )
+    return f"{reason} " + " ".join(parts) + " To fit: " + "; ".join(advice) + "."
 
 
 def _moe_guard_needs(
@@ -5346,6 +5693,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     ctx_checkpoints = resolve_ctx_checkpoints(
         preset, extra_args=args.extra_arg, env=os.environ
     )
+    ngram_plan = resolve_ngram_spec(
+        preset,
+        getattr(args, "ngram_spec", None),
+        getattr(args, "mtp", False),
+        llama_server=llama_server,
+        extra_args=args.extra_arg,
+        env=os.environ,
+    )
+    serve_load_mtp = (bool(preset.get("load_mtp", False)) if preset else False) or mtp_plan.load_mtp
+    spec_depth = _effective_spec_n_max(mtp_plan, serve_load_mtp, ngram_plan)
     try:
         serve_parallel = max(
             int(_last_flag_value(args.extra_arg or [], ("-np", "--parallel"), str(args.parallel))), 1
@@ -5356,8 +5713,29 @@ def cmd_serve(args: argparse.Namespace) -> int:
     checkpoint_each_bytes, ctx_checkpoint_bytes = ctx_checkpoint_budget(
         model_path, kv_type, ctx_checkpoints * serve_parallel,
         swa_full=_extra_has_flag(args.extra_arg, "--swa-full"),
+        spec_n_max=spec_depth,
     )
     cache_ram_bytes = cache_ram_plan.bytes
+    # n-gram speculation: the ngram-mod hash table plus one rollback checkpoint
+    # per slot (slot.spec_ckpt), held even with --ctx-checkpoints 0.
+    spec_each_bytes = checkpoint_each_bytes or ctx_checkpoint_budget(
+        model_path, kv_type, 1,
+        swa_full=_extra_has_flag(args.extra_arg, "--swa-full"),
+        spec_n_max=spec_depth,
+    )[0]
+    ngram_host_bytes = (
+        ngram_plan.pool_bytes + spec_each_bytes * serve_parallel if ngram_plan.enabled else 0
+    )
+    if ngram_plan.notice:
+        notices.append(ngram_plan.notice)
+    elif ngram_plan.enabled and ngram_plan.emit_args:
+        notices.append(
+            f"n-gram speculation: llama-server {' '.join(ngram_plan.emit_args)} "
+            f"({ngram_plan.source}); charged {_fmt_mib(ngram_host_bytes)} to RAM need "
+            f"(ngram-mod table {_fmt_mib(ngram_plan.pool_bytes)} + {serve_parallel} rollback "
+            f"checkpoint(s) x {_fmt_mib(spec_each_bytes)}). Run 20: 1.21x aggregate decode on a real "
+            "agent trace, worst rows 0.79x; --no-ngram-spec turns it off."
+        )
     if cache_ram_plan.mib is not None:
         notices.append(
             f"host prompt cache: llama-server --cache-ram {cache_ram_plan.mib} MiB "
@@ -5414,6 +5792,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             preset=preset,
             cache_ram_bytes=cache_ram_bytes,
             ctx_checkpoints=ctx_checkpoints,
+            ngram_plan=ngram_plan,
+            spec_checkpoint_slots=serve_parallel,
         )
     else:
         # Non-MoE model modes (Qwen presets, dense GGUFs): skip the expert-aware
@@ -5450,7 +5830,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             ctx=ctx,
             kv_type=kv_type,
             vulkan_host=dense_vulkan_host,
-            prompt_cache_bytes=cache_ram_bytes,
+            prompt_cache_bytes=cache_ram_bytes + ngram_host_bytes,
             ctx_checkpoint_bytes=ctx_checkpoint_bytes,
         )
 
@@ -5558,6 +5938,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         mtp_experts_cpu=mtp_plan.enabled,
         mtp_layer=mtp_layer,
         spec_draft_n_max=mtp_plan.n_max,
+        spec_args=ngram_plan.emit_args,
         env=os.environ,
         xdna_env=(preset.get("xdna_env") if preset else None),
     )
@@ -5583,15 +5964,35 @@ def cmd_serve(args: argparse.Namespace) -> int:
         # The MoE report already charges the host prompt cache and checkpoints;
         # a report-less fallback (no expert tensors / unreadable header) does not.
         if moe_report is None:
-            anon_need += cache_ram_bytes + ctx_checkpoint_bytes
+            anon_need += cache_ram_bytes + ctx_checkpoint_bytes + ngram_host_bytes
     else:
         gtt_need, anon_need = _dense_guard_needs(
             model_path, ngl=ngl, ctx=ctx, kv_type=kv_type, mem_avail=mem_avail,
             vulkan_host=dense_vulkan_host,
-            prompt_cache_bytes=cache_ram_bytes,
+            prompt_cache_bytes=cache_ram_bytes + ngram_host_bytes,
             ctx_checkpoint_bytes=ctx_checkpoint_bytes,
         )
         hot_cpu_file = 0
+
+    def _explain_refusal(refusal: Any, label: str) -> str:
+        return explain_guard_refusal(
+            refusal.reason,
+            refusal,
+            label=label,
+            mem_avail=mem_avail,
+            gtt_need=gtt_need,
+            anon_need=anon_need,
+            hot_cpu_file=hot_cpu_file,
+            # The preflight report sized the checkpoints the guard actually charged.
+            cache_ram_bytes=cache_ram_bytes,
+            ctx_checkpoints=ctx_checkpoints,
+            checkpoint_each_bytes=int(
+                (moe_report or {}).get("ctx_checkpoint_each_bytes") or checkpoint_each_bytes
+            ),
+            spec_host_bytes=ngram_host_bytes,
+            parallel=serve_parallel,
+            margin=GUARD_MARGIN_BYTES,
+        )
 
     if guard_calibrate:
         if is_moe_preset and not args.force:
@@ -5607,18 +6008,33 @@ def cmd_serve(args: argparse.Namespace) -> int:
             )
             if not gate.ok:
                 label = preset["name"] if preset else "dense"
-                raise CohercerError(f"Launch guard refused ({label}, calibrate): {gate.reason}")
+                raise CohercerError(
+                    f"Launch guard refused ({label}, calibrate): "
+                    + _explain_refusal(gate, label)
+                )
         limits = guard.calibration_limits(uma_budget, swap_max=swap_max)
+        warn_msg = (
+            "warning: --guard-calibrate launches with MemoryHigh=infinity (unbounded soft limit); "
+            f"MemoryMax={limits.memory_max_bytes} is the only cap."
+        )
+        print(warn_msg, file=sys.stderr)
+        notices.append(warn_msg)
     elif mem_avail is None:
         if (is_moe_preset or guard_strict) and not args.force:
             raise CohercerError(
                 "Launch guard refused: live MemAvailable is unreadable; cannot verify §7.1 gate "
                 "(pass --force to override)."
             )
-        warn_msg = "warning: live MemAvailable is unreadable; launching with calibration guard limits."
+        limits = guard.forced_limits(
+            uma_budget, gtt_need, None, anon_need, hot_cpu_file,
+            margin=GUARD_MARGIN_BYTES, gtt_charged=gtt_charged, swap_max=swap_max,
+        )
+        warn_msg = (
+            "warning: live MemAvailable is unreadable; launching with numeric limits derived from the "
+            f"UMA budget only (MemoryHigh={limits.memory_high_bytes}, MemoryMax={limits.memory_max_bytes})."
+        )
         print(warn_msg, file=sys.stderr)
         notices.append(warn_msg)
-        limits = guard.calibration_limits(uma_budget, swap_max=swap_max)
     else:
         scope_res = guard.scope_limits(
             uma_budget,
@@ -5631,13 +6047,26 @@ def cmd_serve(args: argparse.Namespace) -> int:
             swap_max=swap_max,
         )
         if not scope_res.ok:
+            label = preset["name"] if preset else "dense"
             if (is_moe_preset or guard_strict) and not args.force:
-                label = preset["name"] if preset else "dense"
-                raise CohercerError(f"Launch guard refused ({label}): {scope_res.reason}")
-            warn_msg = f"warning: launch guard gate missed: {scope_res.reason}"
+                raise CohercerError(
+                    f"Launch guard refused ({label}): " + _explain_refusal(scope_res, label)
+                )
+            # --force (or a non-strict dense launch) overrides the refusal but
+            # never drops the cgroup limits: they stay numeric, derived from
+            # live MemAvailable, and the miss is announced loudly.
+            limits = guard.forced_limits(
+                uma_budget, gtt_need, mem_avail, anon_need, hot_cpu_file,
+                margin=GUARD_MARGIN_BYTES, gtt_charged=gtt_charged, swap_max=swap_max,
+            )
+            warn_msg = (
+                f"warning: launch guard gate missed ({label}, short by "
+                f"{_fmt_gib(limits.forced_shortfall_bytes)}); launching anyway with numeric limits "
+                f"MemoryHigh={limits.memory_high_bytes} MemoryMax={limits.memory_max_bytes} "
+                f"derived from MemAvailable {_fmt_gib(mem_avail)}. {scope_res.reason}"
+            )
             print(warn_msg, file=sys.stderr)
             notices.append(warn_msg)
-            limits = guard.calibration_limits(uma_budget, swap_max=swap_max)
         else:
             limits = scope_res
 
@@ -5754,10 +6183,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "spec_draft_n_max": mtp_plan.n_max if mtp_plan.enabled else None,
                 "spec_types": list(mtp_plan.spec_types),
             },
+            "ngram_spec": _ngram_plan_json(ngram_plan, ngram_host_bytes),
             "guard": {
                 "systemd_used": guarded.systemd_used,
                 "calibrate": guard_calibrate,
                 "gtt_charged": limits.gtt_charged,
+                "forced": limits.forced,
+                "forced_shortfall_bytes": limits.forced_shortfall_bytes,
+                "memory_high_unbounded": limits.memory_high_unbounded,
                 "gtt_need_bytes": gtt_need,
                 "anon_need_bytes": anon_need,
                 "hot_cpu_file_bytes": hot_cpu_file,
@@ -6475,6 +6908,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--spec-draft-n-max", type=int, default=None, metavar="K",
         help="Draft tokens per speculative pass when MTP is on (llama.cpp default: 3).",
     )
+    p_pre.add_argument(
+        "--ngram-spec", action=argparse.BooleanOptionalAction, default=None,
+        help="Model n-gram speculation (ngram-mod table + rollback checkpoint) in the RAM need "
+        "(default: preset ngram_spec; on for qwen4-35b; mutually exclusive with --mtp).",
+    )
     p_pre.add_argument("--ngl", type=int, help="GPU offload layers (default: preset, else all).")
     p_pre.add_argument("--no-host", action="store_true", help="Model llama-server --no-host (no Vulkan_Host buffer).")
     p_pre.add_argument("--llama-dir", help="llama.cpp tree to probe for Vulkan NVFP4+scale support.")
@@ -6621,6 +7059,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument(
         "--spec-draft-n-max", type=int, default=None, metavar="K",
         help="Tokens to draft per MTP pass (llama-server --spec-draft-n-max; default: 3, llama.cpp's own).",
+    )
+    p_srv.add_argument(
+        "--ngram-spec", action=argparse.BooleanOptionalAction, default=None,
+        help="n-gram speculative decoding: emits llama-server --spec-type ngram-mod "
+        "--spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 48 --spec-ngram-mod-n-max 64 "
+        "(run 20: 1.21x aggregate decode on a real agent trace). Default: preset ngram_spec "
+        "(on for qwen4-35b only). Mutually exclusive with --mtp; your own --spec-* "
+        "passthrough wins and cohercer adds no duplicate flag.",
     )
     p_srv.add_argument(
         "--moe-cache-mib", type=int, default=None,

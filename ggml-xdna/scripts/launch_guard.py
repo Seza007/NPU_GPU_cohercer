@@ -65,6 +65,7 @@ __all__ = [
     "build_guarded_argv",
     "build_guarded_command",
     "calibration_limits",
+    "forced_limits",
     "scope_limits",
     "systemd_run_available",
 ]
@@ -85,11 +86,20 @@ class ScopeLimits:
     scope_phys_bytes: int
     gtt_charged: bool
     oom_policy: str = "kill"
+    # ``forced`` marks numeric limits built for a launch whose §7.1 gate
+    # failed (--force); ``forced_shortfall_bytes`` is how far it fell short.
+    forced: bool = False
+    forced_shortfall_bytes: int = 0
 
     @property
     def ok(self) -> bool:
         """A built scope is launchable; a :class:`ScopeRefusal` answers False."""
         return True
+
+    @property
+    def memory_high_unbounded(self) -> bool:
+        """True when the scope renders ``MemoryHigh=infinity`` (calibration only)."""
+        return self.memory_high_bytes is None
 
 
 @dataclass(frozen=True)
@@ -236,6 +246,59 @@ def calibration_limits(uma_budget: int, *, swap_max: int = 2 * GIB) -> ScopeLimi
         memory_swap_max_bytes=swap,
         scope_phys_bytes=uma,
         gtt_charged=False,
+    )
+
+
+def forced_limits(
+    uma_budget: int,
+    gtt_need: int,
+    mem_available_live: int | None,
+    anon_need: int,
+    hot_cpu_file: int,
+    *,
+    margin: int = GIB,
+    gtt_charged: bool = False,
+    swap_max: int = 2 * GIB,
+) -> ScopeLimits:
+    """Numeric scope for a launch whose gate failed or could not be checked.
+
+    ``--force`` used to fall back to :func:`calibration_limits`, which renders
+    ``MemoryHigh=infinity`` and a ``MemoryMax`` that ignores live memory, so a
+    forced run was silently unbounded.  Here both limits stay numeric and keep
+    the §7.1 meaning: the scope holds the non-GTT bytes, so ``MemoryMax`` is
+    ``scope_phys = min(uma - gtt, MemAvailable - gtt - margin)`` (``uma - gtt``
+    alone when ``MemAvailable`` is unreadable), raised to the §7.1 floor
+    ``anon + hot + margin`` when the gate failed so the model's own working set
+    is not throttled below what it needs.  ``MemoryHigh`` sits one margin below
+    ``MemoryMax``.  Both shift up by ``gtt_need`` when GTT is charged to the
+    scope.  The shortfall against the floor is recorded in
+    ``forced_shortfall_bytes`` (0 when the gate would have passed).
+    """
+    uma = _coerce_bytes("uma_budget", uma_budget)
+    gtt = _coerce_bytes("gtt_need", gtt_need)
+    anon = _coerce_bytes("anon_need", anon_need)
+    hot = _coerce_bytes("hot_cpu_file", hot_cpu_file)
+    margin_bytes = _coerce_bytes("margin", margin)
+    swap = _coerce_bytes("swap_max", swap_max)
+    charged = bool(gtt_charged)
+
+    scope_phys = uma - gtt
+    if mem_available_live is not None:
+        live = _coerce_bytes("mem_available_live", mem_available_live)
+        scope_phys = min(scope_phys, live - gtt - margin_bytes)
+    required_floor = anon + hot + margin_bytes
+    shortfall = max(required_floor - scope_phys, 0)
+    gtt_shift = gtt if charged else 0
+    memory_max = max(scope_phys, required_floor) + gtt_shift
+    memory_high = max(memory_max - margin_bytes, 1)
+    return ScopeLimits(
+        memory_high_bytes=memory_high,
+        memory_max_bytes=memory_max,
+        memory_swap_max_bytes=swap,
+        scope_phys_bytes=scope_phys,
+        gtt_charged=charged,
+        forced=True,
+        forced_shortfall_bytes=shortfall,
     )
 
 
