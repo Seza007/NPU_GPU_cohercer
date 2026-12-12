@@ -595,3 +595,7 @@ Open follow-ups:
 3. For 27b NPU, route prefill-size q6k matmuls away from the NPU while keeping decode on it; q6k used 69.7% of NPU T1 wall time and pp lost 20%.
 4. Row 12 n-gram still needs a real agent trace with repeated code or tool output.
 5. K-W1 still has a major-fault residual above its registered threshold; fault attribution or a refined criterion remains open.
+
+### 2026-12-13 update
+
+Row 18 found the `--cache-ram 512` budget kept anon use below the cohercer estimate during a 120-request Qwen4 session, with 75 evictions and no memguard triggers. Row 19 found pinned-N MTP at ctx 32k was 0.8705x base (46.6% draft acceptance); keep MTP off by default, consistent with ctx-4096. All initial guard evaluations refused with 0.22–0.81 GiB `scope_phys` shortfalls; the runner used `--force`, and the plans used `MemoryHigh=infinity`. Follow up on ambient memory pressure during concurrent agent activity versus the guard floor; the runs do not establish the cause. See [long-session cache](notes/2026-12-13-long-session-cache.md) and [MTP 32k](notes/2026-12-13-MTP-32k.md).

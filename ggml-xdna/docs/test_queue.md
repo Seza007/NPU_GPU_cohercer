@@ -63,3 +63,7 @@ Status is `queued` when no code WP blocks the command and `blocked-on-code` othe
 16. **MTP D-M1 quality at ctx 4096** — **Status:** PASS (quality); corrected clear-error rates 0.49% MTP vs 0.68% baseline. Aggregate tg 16.13 vs 16.64 t/s, so no speedup on this mix. Cache-RAM budget fix merged (fa6805d, e0076e2); long-session re-measure pending. (2026-12-12; [note](notes/2026-12-12-MTP-DM1.md)).
 
 17. **27b NPU-hybrid retry** — **Status:** probe passed (187 T1 dispatches), three measured reps completed, no hardware faults or guard triggers. Retain Vulkan+CPU as default; NPU only helped decode. (2026-12-12; [note](notes/2026-12-12-27b-npu-retry.md)).
+
+18. **Qwen4 long-session prompt-cache budget** — **Status:** PASS for bounded memory in the tested 120-request session: `--cache-ram 512` produced 75 eviction lines, 0 memguard triggers, and peak `smaps.anon_bytes` 2.360 GiB vs 2.972 GiB predicted. Initial launch guard refused by 0.487 GiB; runner used `--force`, so investigate the ambient `scope_phys` shortfall separately. (2026-12-13; [note](notes/2026-12-13-long-session-cache.md)).
+
+19. **Qwen4 MTP at ctx 32768, pinned N=11** — **Status:** MTP remains off by default: aggregate tg 14.197 vs 16.310 t/s (0.8705x), 46.65% acceptance; only `json_1` and `math_1` individually broke even. Both arms completed with no memguard triggers after forced plans; launch-guard shortfalls remain open. (2026-12-13; [note](notes/2026-12-13-MTP-32k.md)).
