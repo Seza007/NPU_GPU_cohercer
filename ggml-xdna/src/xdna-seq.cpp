@@ -63,8 +63,8 @@
 //   OP_WRITE      (0)   6 words : hdr, pad, RegOff.lo, RegOff.hi, Value, Size(=24)
 //   OP_BLOCKWRITE (1)   4 words + payload : hdr, pad, RegOff, Size(bytes incl. hdr), data...
 //   OP_MASKWRITE  (3)   7 words : hdr, pad, RegOff.lo, RegOff.hi, Value, Mask, Size(=28)
-//   OP_MASKPOLL   (4)   7 words : same layout as MASKWRITE (a read/poll, not a write)
-//   OP_NOOP       (5)   1 word
+//   OP_MASKPOLL   (4)   7 words : same layout as MASKWRITE. Parsed for diagnostics but
+//                                 always rejected: amdxdna 0.10.0 fails it ("Unsupported op 4").
 //   OP_TCT        (128) 4 words : hdr, Size(=16), dir | row << 8 | col << 16,
 //                                 row_num << 8 | col_num << 16 | channel << 24
 //   OP_DDR_PATCH  (129) 12 words: hdr, Size(=48), 4 reserved, RegAddr (u64),
@@ -882,11 +882,13 @@ private:
                 return fail(fmt_str("MASKPOLL op %u: value 0x%08x has bits outside mask 0x%08x and can never match",
                                     idx, w_[off + 4], w_[off + 5]));
             }
-            return true;
+            // Well-formed, but the amdxdna 0.10.0 driver rejects it at submission
+            // ("Unsupported op 4", measured 2026-12-12 on the 27b q6k bundles), which
+            // forces R-9 fault recovery. Reject here so the bundle falls back to CPU
+            // cleanly; the bundle must be regenerated without task-queue polls.
+            return fail(fmt_str("MASKPOLL op %u (opcode 4) is not supported by the amdxdna driver; "
+                                "regenerate this bundle without task-queue polls", idx));
         }
-        case txn::OP_NOOP:
-            pkt = txn::NOOP_WORDS;
-            return true;
         case txn::OP_TCT: {
             pkt = V01_TCT_WORDS;
             if (!need(off, pkt, idx, op)) return false;

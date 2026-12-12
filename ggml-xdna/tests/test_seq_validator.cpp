@@ -980,8 +980,7 @@ static void test_accumulate_c_cache_isolation(const fs::path & cache, const fs::
 //   OP_WRITE      (0)   6 words : hdr, pad, RegOff.lo, RegOff.hi, Value, Size(=24)
 //   OP_BLOCKWRITE (1)   4 words + payload : hdr, pad, RegOff, Size, data...
 //   OP_MASKWRITE  (3)   7 words : hdr, pad, RegOff.lo, RegOff.hi, Value, Mask, Size(=28)
-//   OP_MASKPOLL   (4)   7 words : same layout as MASKWRITE (a read/poll)
-//   OP_NOOP       (5)   1 word
+//   OP_MASKPOLL   (4)   7 words : same layout as MASKWRITE; always rejected (driver)
 //   OP_TCT        (128) 4 words : hdr, Size(=16), dir | row<<8 | col<<16,
 //                                 row_num<<8 | col_num<<16 | channel<<24
 //   OP_DDR_PATCH  (129) 12 words: hdr, Size(=48), 4 reserved, RegAddr(u64),
@@ -998,13 +997,11 @@ constexpr uint32_t OP_WRITE         = 0;
 constexpr uint32_t OP_BLOCKWRITE    = 1;
 constexpr uint32_t OP_MASKWRITE     = 3;
 constexpr uint32_t OP_MASKPOLL      = 4;
-constexpr uint32_t OP_NOOP          = 5;
 constexpr uint32_t OP_TCT           = 128;
 constexpr uint32_t OP_DDR_PATCH     = 129;
 constexpr uint32_t BLOCK_HDR_WORDS  = 4; // hdr, pad, RegOff, Size
 constexpr uint32_t WRITE_WORDS      = 6;
 constexpr uint32_t MASK_WORDS       = 7;
-constexpr uint32_t NOOP_WORDS       = 1;
 constexpr uint32_t TCT_WORDS        = 4;
 constexpr uint32_t PATCH_WORDS      = 12;
 constexpr uint32_t BD_BASE          = 0x1D000;
@@ -1043,10 +1040,6 @@ struct V01Stream {
     }
     void maskpoll(uint32_t col, uint32_t reg, uint32_t value, uint32_t mask) {
         w.insert(w.end(), { v01::OP_MASKPOLL | (col << 8), 0u, reg, 0u, value, mask, v01::MASK_WORDS * 4 });
-        ++ops;
-    }
-    void noop() {
-        w.push_back(v01::OP_NOOP);
         ++ops;
     }
     void tct(uint32_t col, uint32_t dir, uint32_t chan) {
@@ -1140,7 +1133,6 @@ static std::vector<uint32_t> make_v01_good(bool with_poll = false) {
         // A status poll is a read: it must not count as a write on the register.
         // Same shape as the real q6k 27b bundle: MM2S_0 status, mask bit 22, value 0.
         s.maskpoll(0, 0x1D228, 0u, 0x00400000u);
-        s.noop();
     }
     s.finish();
     return s.w;
@@ -1201,25 +1193,25 @@ static void test_v01_synthetic_valid() {
     CHECK(!rv1.v01, "v1.0 header misdetected as v0.1");
 }
 
-// A MASKPOLL (opcode 4) is a read/poll with the MASKWRITE layout. The v0.1
-// validator must accept it (it was falling through to the unknown-opcode
-// branch and rejecting real 27b T1 bundles) without treating it as a register
-// write, and must still enforce its Size word and column bound.
+// A MASKPOLL (opcode 4) is a read/poll with the MASKWRITE layout. The amdxdna
+// 0.10.0 driver rejects it at submission ("Unsupported op 4"), so the v0.1
+// validator parses it for a precise diagnostic and then always rejects it.
 static void test_v01_maskpoll() {
     std::printf("  v0.1 MASKPOLL op\n");
     const std::vector<uint32_t> good = make_v01_good(true);
     CHECK(good[0] == v01::HDR_W0, "poll fixture header 0x%08x", good[0]);
     CHECK(good[3] == good.size() * 4, "poll fixture TxnSize %u != %zu words", good[3], good.size());
 
-    const size_t poll_off = good.size() - v01::MASK_WORDS - v01::NOOP_WORDS; // poll, then NOOP, then finish()
-    CHECK(good.back() == v01::OP_NOOP, "fixture tail is not NOOP: 0x%08x", good.back());
+    const size_t poll_off = good.size() - v01::MASK_WORDS; // appended right before finish()
     CHECK((good[poll_off] & 0xFFu) == v01::OP_MASKPOLL, "fixture tail opcode %u != MASKPOLL",
           good[poll_off] & 0xFFu);
 
-    // A v0.1 stream containing one MASKPOLL validates OK.
+    // A well-formed status poll (the exact shape in the 27b q6k bundles) is
+    // still rejected: the driver does not support opcode 4.
     const XdnaBdValidationResult r = validate_v01(good);
-    CHECK(r.ok, "MASKPOLL stream rejected: %s", r.error_msg.c_str());
-    CHECK(r.v01, "MASKPOLL stream not flagged v01");
+    CHECK(!r.ok && contains(r.error_msg, "not supported by the amdxdna driver"),
+          "well-formed MASKPOLL accepted: %s", r.error_msg.c_str());
+    std::printf("  gate v0.1 MASKPOLL well-formed -> %s\n", r.error_msg.c_str());
 
     // A MASKPOLL whose Size word is not 28 is corrupt.
     {
