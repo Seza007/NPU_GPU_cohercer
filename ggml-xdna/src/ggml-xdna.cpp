@@ -1013,8 +1013,11 @@ enum ggml_status ggml_backend_xdna_graph_compute(ggml_backend_t backend, struct 
                                           xdna::mul_mat_n_below_gate(cfg, node);
                     // Max-M gate (GGML_XDNA_T1_MAX_M[_<TYPE>]): same HAX-CPU treatment as the N
                     // gate, for prefill-sized M where the dequant-bound NPU kernel loses to CPU.
+                    // The gate compares src1->ne[1] (rows per matmul), not the batch product M,
+                    // so batch axes alone never push a small-M matmul onto HAX.
                     const bool m_gated  = !hadamard && M >= threshold && !n_gated &&
-                                          xdna::mul_mat_m_above_gate(cfg, node, M);
+                                          node->src[1] != nullptr &&
+                                          xdna::mul_mat_m_above_gate(cfg, node, node->src[1]->ne[1]);
                     if (!hadamard &&
                         M >= threshold &&
                         !n_gated &&
