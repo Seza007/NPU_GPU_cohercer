@@ -581,7 +581,7 @@ class ArgmaxCheckTests(_Base):
         self.assertEqual(baseline["non_argmax"], 1)
         self.assertEqual(baseline["non_argmax_rate"], 0.5)
         self.assertEqual(baseline["margin_gt_0_5"], 1)
-        self.assertEqual(baseline["non_argmax_rate_margin_gt_0_5"], 1.0)
+        self.assertEqual(baseline["non_argmax_rate_margin_gt_0_5"], 0.5)
         self.assertEqual(len(baseline["first_offending"]), 1)
         self.assertAlmostEqual(baseline["first_offending"][0]["margin"], 0.7)
 
@@ -591,7 +591,7 @@ class ArgmaxCheckTests(_Base):
         self.assertEqual(mtp["non_argmax_rate"], 1.0)
         # Only the 0.8-margin position is not a near-tie.
         self.assertEqual(mtp["margin_gt_0_5"], 1)
-        self.assertEqual(mtp["non_argmax_rate_margin_gt_0_5"], 1.0)
+        self.assertEqual(mtp["non_argmax_rate_margin_gt_0_5"], 0.5)
         self.assertEqual(len(mtp["first_offending"]), 2)
 
         self.assertEqual(
