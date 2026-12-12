@@ -13,8 +13,8 @@
 ## Environment & Commands
 
 - **Storage:** USB ADATA SC610 SSD (`/dev/sda2`, `ntfs3`, `ro`).
-- **Scope limits (`ctx=4096, N=12`):** `MemoryHigh=7862004224`, `MemoryMax=8935746048` (`no_mtp`); `MemoryHigh=8320693248`, `MemoryMax=9394435072` (`mtp`), `MemorySwapMax=2147483648`, `OOMPolicy=kill`.
-- **Interleaving:** 3 rounds of (`llama-bench -ncmoe 12 -n 128 -p 0 -r 1`, `llama-server` `no_mtp`, `llama-server` `--spec-type draft-mtp`), discarding 1st warmup request on each server launch. Sampling: `temperature=0.0, top_k=1, seed=42, n_predict=128`.
+- **Scope limits (`ctx=4096, N=12`):** `MemoryHigh=7897230848`, `MemoryMax=8970972672` (`no_mtp`); `MemoryHigh=7392909824`, `MemoryMax=8466651648` (`mtp`), `MemorySwapMax=2147483648`, `OOMPolicy=kill`.
+- **Interleaving:** 3 rounds of (`llama-bench -ncmoe 12 -n 128 -p 0 -r 1`, `llama-server` `no_mtp`, `llama-server` `--spec-type draft-mtp`), discarding 1st warmup request on each server launch. Both server arms used `-dev Vulkan0 -ngl 99 -c 4096 -fa on -ctk q8_0 -ctv q8_0 -ub 512 -b 2048 -np 1 -t 8 -C 0xff --cpu-strict 1 --n-cpu-moe 12`; sampling: `temperature=0.0, top_k=1, seed=42, n_predict=128`.
 
 ## Recorded Metrics
 
@@ -33,3 +33,5 @@
 ## Raw-artifact audit
 
 Audit: measured MTP ratio 0.988x at N=12, ctx=4096. N=10 was rejected by strict preflight because draft-MTP adds blk.40 and 10 MiB KV; N=12 is a safe matched setting for both server arms. Reject remains sound: target is >=1.10x and no prompt reached it. A llama-bench run was recorded at N=12, but it was cold and unmatched in thermal/cache state (7.65 t/s; reps 8.99,6.94,7.02); it is not a valid warm matched baseline. Warm E-slope bench at N=12, ctx 32k is not matched to ctx 4096. Server-vs-bench comparison therefore remains unresolved.
+
+Cross-check (notesiitm, 2026-12-12): Corrected scope limits to the saved run plans; headline figures and verdict agree with available raw artifacts and queue thresholds.
