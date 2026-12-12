@@ -5,8 +5,13 @@ Each assistant event that follows prior conversation becomes one replay
 request.  The prompt is the rendered prior conversation window (the last
 ``--window-chars`` characters, with role headers and tool results inlined);
 the target is the assistant's actual text plus its tool-use inputs rendered as
-text.  Rows are ranked by a repeated 24-gram overlap score so the trace favours
-turns where the model re-emits code or tool output it has already seen.
+text.  Rows are ranked by a repeated 24-gram overlap score between the prompt
+and the *recorded* reply (``overlap_score``).  This is a reference-output
+proxy only: replay.py sends just the prompt and the model writes its own
+continuation, so the score does not measure replay-time n-gram reuse. Judge
+an n-gram speculation run by the server's draft/acceptance counters.
+Prompts are a raw textual transcript (role labels inline), not structured
+chat messages. Sidechain (subagent) events are skipped.
 
 Input transcripts are the JSONL files under
 ``~/.claude/projects/<project>/*.jsonl``.  Each line is a JSON event with a
@@ -66,6 +71,16 @@ _SECRET_PATTERNS = (
     re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"),
     re.compile(r"(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"),
 )
+# PEM blocks (any "-----BEGIN ... KEY/CERTIFICATE-----" through its END line),
+# redacted before line-level patterns so short body lines cannot leak.
+_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\Z)", re.DOTALL
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer|token|authorization:)\s+[A-Za-z0-9._~+/=-]{8,}")
+_ASSIGNED_SECRET_RE = re.compile(
+    r"(?i)\b([A-Z0-9_]*(?:api[_-]?key|secret|password|passwd|token)[A-Z0-9_]*)"
+    r"(\s*[:=]\s*)[\"']?[^\s\"']{6,}"
+)
 _HEX_RE = re.compile(r"(?<![A-Za-z0-9])[0-9A-Fa-f]{33,}(?![A-Za-z0-9])")
 _BASE64_RE = re.compile(
     r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{33,}={0,2}(?![A-Za-z0-9+/=])"
@@ -113,14 +128,24 @@ def _block_text(block: dict[str, Any]) -> str:
     return text if isinstance(text, str) else ""
 
 
+_FLATTEN_CAP_CHARS = 1 << 20  # bound memory before per-result truncation
+
+
 def _tool_result_text(block: dict[str, Any]) -> str:
-    """Flatten a ``tool_result`` block's content to text."""
+    """Flatten a ``tool_result`` block's content to text (capped at 1 MiB chars)."""
     content = block.get("content")
     if isinstance(content, str):
-        return content
+        return content[:_FLATTEN_CAP_CHARS]
     if isinstance(content, list):
         parts: list[str] = []
+        used = 0
         for item in content:
+            if used >= _FLATTEN_CAP_CHARS:
+                break
+            if isinstance(item, dict) and item.get("type") not in (None, "text"):
+                # Images and other non-text blocks are omitted; mark the gap.
+                parts.append(f"[{item.get('type')} omitted]")
+                continue
             if isinstance(item, dict):
                 if item.get("type") == "text" and isinstance(item.get("text"), str):
                     parts.append(item["text"])
@@ -128,7 +153,8 @@ def _tool_result_text(block: dict[str, Any]) -> str:
                     parts.append(item["content"])
             elif isinstance(item, str):
                 parts.append(item)
-        return "\n".join(parts)
+            used = sum(len(part) for part in parts)
+        return "\n".join(parts)[:_FLATTEN_CAP_CHARS]
     if isinstance(content, dict):
         if isinstance(content.get("text"), str):
             return content["text"]
@@ -262,7 +288,10 @@ def redact_text(text: str, *, home: str | None = None) -> str:
     home_path = home if home is not None else str(Path.home())
     if home_path:
         text = text.replace(home_path, "<HOME>")
+    text = _PEM_RE.sub("<PRIVATE-KEY-BLOCK>", text)
     text = _EMAIL_RE.sub("<EMAIL>", text)
+    text = _BEARER_RE.sub(lambda m: f"{m.group(1)} <SECRET>", text)
+    text = _ASSIGNED_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}<SECRET>", text)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub("<SECRET>", text)
     text = _HEX_RE.sub("<SECRET>", text)
@@ -293,6 +322,9 @@ def parse_transcript(path: Path) -> tuple[list[TranscriptEvent], int]:
             continue
         kind = event.get("type")
         if kind not in ("user", "assistant", "system"):
+            continue
+        if event.get("isSidechain") is True:
+            # Subagent events lack their originating context in this file.
             continue
         message = event.get("message")
         if isinstance(message, dict):

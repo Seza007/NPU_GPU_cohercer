@@ -209,6 +209,39 @@ class NPredictTests(_Base):
         self.assertEqual(self._rows()[0]["n_predict"], 256)
 
 
+class RedactionHardeningTests(_Base):
+    def test_pem_block_bearer_and_assigned_secrets(self) -> None:
+        text = (
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\nAAAA\n"
+            "-----END OPENSSH PRIVATE KEY-----\n"
+            "Authorization: Bearer abc.def-123456789\n"
+            "API_KEY=hunter2secret\npassword: p4ssw0rd!x\n"
+        )
+        out = self.ft.redact_text(text, home="/nohome")
+        for leaked in ("b3Blbn", "AAAA", "BEGIN OPENSSH", "abc.def-123456789",
+                       "hunter2secret", "p4ssw0rd!x"):
+            self.assertNotIn(leaked, out)
+        self.assertIn("<PRIVATE-KEY-BLOCK>", out)
+
+    def test_unterminated_pem_block_is_redacted_to_end(self) -> None:
+        out = self.ft.redact_text("x\n-----BEGIN RSA PRIVATE KEY-----\nshort\n", home="/nohome")
+        self.assertNotIn("short", out)
+
+    def test_sidechain_events_are_skipped(self) -> None:
+        side = _assistant("subagent reply")
+        side["isSidechain"] = True
+        path = self._write([_user("hello"), side])
+        events, _skipped = self.ft.parse_transcript(path)
+        self.assertEqual([e.role for e in events], ["user"])
+
+    def test_non_text_tool_result_blocks_are_marked(self) -> None:
+        text = self.ft._tool_result_text(
+            {"content": [{"type": "image", "source": {}}, {"type": "text", "text": "ok"}]}
+        )
+        self.assertIn("[image omitted]", text)
+        self.assertIn("ok", text)
+
+
 class RedactionTests(_Base):
     def test_default_redacts_email_secrets_and_home(self) -> None:
         home = str(Path.home())
