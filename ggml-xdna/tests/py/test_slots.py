@@ -82,8 +82,10 @@ class SlotDirSafetyTests(unittest.TestCase):
             self.assertIn("slot_dir", preset, key)
             self.assertIsNone(preset["slot_dir"], key)
         self.assertEqual(self.coh.PRESETS["qwen4-35b"]["ctx_checkpoints"], 32)
-        for key in ("27b", "9b", "9b-npu", "inkling"):
-            self.assertIsNone(self.coh.PRESETS[key].get("ctx_checkpoints"), key)
+        self.assertEqual(self.coh.PRESETS["27b"]["ctx_checkpoints"], 2)
+        for key in ("9b", "9b-npu"):
+            self.assertEqual(self.coh.PRESETS[key]["ctx_checkpoints"], 8, key)
+        self.assertIsNone(self.coh.PRESETS["inkling"].get("ctx_checkpoints"))
 
     def test_slot_fstype_probes_findmnt_on_nearest_ancestor(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cohercer_slot_probe_") as td:
@@ -472,7 +474,9 @@ class SlotArgvAndServeTests(unittest.TestCase):
         self.assertEqual(rc, 0, err.getvalue())
         plan = json.loads(out.getvalue())
         self.assertTrue(_has_pair(plan["argv"], "--slot-save-path", str(target.resolve())))
-        self.assertNotIn("--ctx-checkpoints", plan["argv"])
+        # 27b pins a small checkpoint count (each ~150 MiB) and always emits it.
+        self.assertEqual(plan["argv"].count("--ctx-checkpoints"), 1)
+        self.assertTrue(_has_pair(plan["argv"], "--ctx-checkpoints", "2"))
 
 
 class SlotSaveRestoreTests(unittest.TestCase):

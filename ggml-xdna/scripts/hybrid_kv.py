@@ -43,6 +43,7 @@ __all__ = [
     "KV_BPE",
     "RS_REPLAY_ARCHES",
     "estimate",
+    "estimate_checkpoint",
     "estimate_mtp",
 ]
 
@@ -555,3 +556,138 @@ def estimate_mtp(
         "indexer_layers": indexer_layers,
         "total_bytes": kv_bytes + indexer_bytes,
     }
+
+
+def estimate_checkpoint(
+    meta: dict[str, Any],
+    kv_type: str = "q8_0",
+    *,
+    swa_full: bool = False,
+    spec_n_max: int = 0,
+) -> dict[str, int]:
+    """Estimate the RAM one llama-server context checkpoint holds.
+
+    llama-server saves checkpoints with
+    ``llama_state_seq_get_size_ext(..., LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)``
+    (``common/common.cpp:2454-2470``, ``src/llama-context.cpp:4141-4147``) and
+    keeps up to ``n_ctx_checkpoints`` of them per slot
+    (``tools/server/server-context.cpp:2712-2780``). That serialization writes:
+
+    * one recurrent cell per sequence for every recurrent layer, all F32
+      (``llama_memory_recurrent::state_write``,
+      ``src/llama-memory-recurrent.cpp:846-1080``), plus its PLE conv history;
+    * for SWA layers only, the K/V cells inside the sliding window
+      (``llama_kv_cache::state_write``; full-attention caches write nothing
+      under ``PARTIAL_ONLY``, ``src/llama-kv-cache.cpp:2361-2376``). The
+      qwen4exp indexer cache is a full-attention ``llama_kv_cache`` and is
+      skipped the same way (``src/llama-memory-hybrid-idx.cpp:254-261``).
+
+    Checkpoints are independent of ``--cache-ram``: they live in the slot's
+    prompt, and prompt-cache entries reference them, so their bytes are charged
+    on top of the prompt-cache limit. Models without recurrent layers and
+    without SWA never create checkpoints (``common_context_can_seq_rm`` stays
+    ``PART``, ``tools/server/server-context.cpp:4366-4380``) and estimate 0.
+    """
+    if kv_type not in KV_BPE:
+        raise ValueError(f"Unsupported kv_type {kv_type!r}; expected one of {tuple(KV_BPE)}")
+    if spec_n_max < 0:
+        raise ValueError(f"spec_n_max must be non-negative, got {spec_n_max}")
+
+    raw_meta = _unwrap_meta(meta)
+    arch = str(raw_meta.get("general.architecture", "llama"))
+    n_layer_all = int(raw_meta.get(f"{arch}.block_count", 0) or 0)
+    if n_layer_all <= 0:
+        raise ValueError(f"GGUF metadata lacks a positive {arch}.block_count")
+    n_layer_nextn = int(raw_meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
+    if n_layer_nextn < 0 or n_layer_nextn > n_layer_all:
+        raise ValueError(f"Invalid {arch}.nextn_predict_layers={n_layer_nextn} for block_count={n_layer_all}")
+    n_layer = n_layer_all - n_layer_nextn
+
+    is_recr = _resolve_recurrent_flags(raw_meta, arch, n_layer)
+    if not any(is_recr) and not _has_swa_layers(raw_meta, arch, n_layer, is_recr, swa_full):
+        return {
+            "recurrent_bytes": 0,
+            "ple_conv_bytes": 0,
+            "swa_bytes": 0,
+            "recurrent_layers": 0,
+            "swa_layers": 0,
+            "total_bytes": 0,
+        }
+
+    slots = list(range(n_layer))
+    if arch == "inkling2_loop" and not any(is_recr):
+        # Same layer-slot expansion as estimate(): looped blocks are visited
+        # once per pass, so their SWA caches exist once per pass.
+        start = int(raw_meta.get(f"{arch}.loop.start", 0) or 0)
+        end = int(raw_meta.get(f"{arch}.loop.end", 0) or 0)
+        passes = int(raw_meta.get(f"{arch}.loop.count", 1) or 1)
+        if 0 <= start < end <= n_layer:
+            slots.extend(list(range(start, end)) * max(passes - 1, 0))
+
+    recurrent_layers = sum(1 for layer in slots if is_recr[layer])
+    recurrent_bytes = 0
+    ple_conv_bytes = 0
+    if recurrent_layers > 0:
+        n_embd_r, n_embd_s, _ssm_d_conv, _n_k, _n_v, _n_gb = _compute_recurrent_dims(raw_meta, arch)
+        if n_embd_r + n_embd_s <= 0:
+            raise ValueError(f"{arch} has recurrent layers but no ssm/conv state dimensions")
+        # One cell carries one row of r/s state plus, with rs_replay, its
+        # pending delta/decay rows (state_write_data per cell range).
+        per_layer = (n_embd_r + n_embd_s + _rs_replay_cell_elements(raw_meta, arch, spec_n_max)) * _F32_BYTES
+        recurrent_bytes = recurrent_layers * per_layer
+
+        ple_conv_state, _ple_win, ple_layer_set = _compute_ple_conv_state(raw_meta, arch, n_layer)
+        ple_layers = sum(1 for layer in slots if is_recr[layer] and layer in ple_layer_set)
+        ple_conv_bytes = ple_layers * ple_conv_state * _F32_BYTES
+
+    bpe = KV_BPE[kv_type]
+    sliding_window = int(raw_meta.get(f"{arch}.attention.sliding_window", 0) or 0)
+    swa_pattern = raw_meta.get(f"{arch}.attention.sliding_window_pattern")
+    swa_bytes = 0
+    swa_layers = 0
+    if sliding_window > 0 and not swa_full and isinstance(swa_pattern, list):
+        for layer in slots:
+            if is_recr[layer] or layer >= len(swa_pattern) or not bool(swa_pattern[layer]):
+                continue
+            heads = _layer_value(raw_meta, arch, "attention.head_count", layer, 0)
+            heads_kv = _layer_value(raw_meta, arch, "attention.head_count_kv", layer, heads)
+            head_dim = (int(raw_meta.get(f"{arch}.embedding_length", 0) or 0) // heads) if heads > 0 else 128
+            key_len = _layer_value(raw_meta, arch, "attention.key_length_swa", layer, head_dim)
+            value_len = _layer_value(raw_meta, arch, "attention.value_length_swa", layer, key_len)
+            # state_write keeps only unmasked (in-window) cells of one stream.
+            swa_bytes += int(math.ceil(sliding_window * heads_kv * (key_len + value_len) * bpe))
+            swa_layers += 1
+
+    return {
+        "recurrent_bytes": int(recurrent_bytes),
+        "ple_conv_bytes": int(ple_conv_bytes),
+        "swa_bytes": int(swa_bytes),
+        "recurrent_layers": recurrent_layers,
+        "swa_layers": swa_layers,
+        "total_bytes": int(recurrent_bytes + ple_conv_bytes + swa_bytes),
+    }
+
+
+def _has_swa_layers(
+    raw_meta: dict[str, Any],
+    arch: str,
+    n_layer: int,
+    is_recr: list[bool],
+    swa_full: bool,
+) -> bool:
+    """True when at least one non-recurrent trunk layer uses a sliding window."""
+    if swa_full:
+        return False
+    sliding_window = int(raw_meta.get(f"{arch}.attention.sliding_window", 0) or 0)
+    pattern = raw_meta.get(f"{arch}.attention.sliding_window_pattern")
+    if sliding_window <= 0 or not isinstance(pattern, list):
+        return False
+    return any((not is_recr[layer]) and layer < len(pattern) and bool(pattern[layer]) for layer in range(n_layer))
+
+
+def _rs_replay_cell_elements(raw_meta: dict[str, Any], arch: str, spec_n_max: int) -> int:
+    """Pending rs_replay elements written per checkpoint cell (0 without MTP)."""
+    if spec_n_max <= 0 or arch not in RS_REPLAY_ARCHES:
+        return 0
+    _n_embd_r, _n_embd_s, _ssm_d_conv, n_k, n_v, n_gb = _compute_recurrent_dims(raw_meta, arch)
+    return n_k + n_v + 2 * n_gb

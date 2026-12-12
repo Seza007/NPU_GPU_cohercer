@@ -59,6 +59,15 @@ PRESETS: dict[str, dict[str, Any]] = {
         "llama_tree_xdna_only": True,
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
+        # Host prompt cache (llama-server --cache-ram) budget. Upstream defaults
+        # to 8192 MiB, which does not fit a dense preset beside its weights.
+        # 27b min MemAvailable was 2.1-2.5 GiB at ngl 36 / ctx 4096 (2026-12-12),
+        # and the launch-guard floor has <0.5 GiB slack, so the host prompt
+        # cache is off and only two context checkpoints are kept.
+        "cache_ram_mib": 0,
+        # Each 27b context checkpoint is ~150 MiB (recurrent state); the
+        # upstream 32 would hold 4.7 GiB. Always emitted by cohercer.
+        "ctx_checkpoints": 2,
         # WP-O5: KV slot persistence stays off until K-S1 passes.
         "slot_dir": None,
         # WP-L1a: MTP/NextN speculative decoding with the draft block's expert
@@ -78,6 +87,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "xdna": False,
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
+        "cache_ram_mib": 512,
+        # ~50 MiB per 9b context checkpoint; cap the upstream 32.
+        "ctx_checkpoints": 8,
         "slot_dir": None,
         # WP-L1a: MTP/NextN speculative decoding with the draft block's expert
         # weights on the CPU. Off by default; --mtp turns it on for one launch.
@@ -98,6 +110,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "llama_tree_xdna_only": True,
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
+        "cache_ram_mib": 512,
+        # ~50 MiB per 9b context checkpoint; cap the upstream 32.
+        "ctx_checkpoints": 8,
         "slot_dir": None,
         # WP-L1a: MTP/NextN speculative decoding with the draft block's expert
         # weights on the CPU. Off by default; --mtp turns it on for one launch.
@@ -123,6 +138,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "ubatch": 512, "batch": 2048, "flash_attn": "on", "xdna": True,
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
+        "cache_ram_mib": 1024,
         "cpu_moe_layers": None,
         "slot_dir": None,
         # WP-L1a: MTP/NextN speculative decoding with the draft block's expert
@@ -161,6 +177,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "alias": "qwen4-35b-a3b",
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
+        "cache_ram_mib": 1024,
         # WP-L4a: None keeps --n-cpu-moe first-N placement; a spec like "10-21"
         # selects an explicit expert-layer set and emits -ot instead.
         "cpu_moe_layers": None,
@@ -322,8 +339,28 @@ GTT_STOP_BYTES = int(10.88 * _GIB)
 # size plus this slack to gtt_need (plan §6, K-C1 cells).
 MOE_CACHE_SLACK_BYTES = 64 * _MIB
 MOE_CACHE_FLAGS = ("--moe-cache-mib", "--moe-cache-cpu-share")
+# llama-server's host prompt cache (-cram/--cache-ram, default 8192 MiB in
+# ~/llama.cpp-qwen4 common/common.h:664-666) and its context checkpoints
+# (-ctxcp/--ctx-checkpoints, default 32 per slot, common/common.h:661-662) are
+# anonymous RAM held for the server's whole lifetime. Neither was budgeted
+# before, so a long /completion session grew anon RAM by ~10 GiB on this
+# 22.75 GiB UMA host until xdna-memguard killed the server.
+CACHE_RAM_FLAGS = ("-cram", "--cache-ram")
+CACHE_RAM_ENV = "LLAMA_ARG_CACHE_RAM"
+# Cohercer's budget when the model has no preset (the MoE preset value).
+# Upstream's own default is 8192 MiB (common/common.h:664-666), which is what
+# cohercer must never let a launch inherit silently.
+CACHE_RAM_DEFAULT_MIB = 1024
+CTX_CHECKPOINT_FLAGS = ("-ctxcp", "--ctx-checkpoints", "--swa-checkpoints")
+CTX_CHECKPOINT_ENV = "LLAMA_ARG_CTX_CHECKPOINTS"
+CTX_CHECKPOINTS_DEFAULT = 32
+# Used only when a GGUF names recurrent/SWA state that the estimator cannot
+# size. Sized just above the measured qwen4exp checkpoint (63.1 MiB): 30
+# recurrent layers x (conv 24,576 + ssm 524,288) F32 elements.
+CTX_CHECKPOINT_FALLBACK_BYTES = 64 * _MIB
 # "<llama-server> --help" flags found per resolved binary path (WP-O1 detection cache).
 _MOE_CACHE_FLAG_SUPPORT_CACHE: dict[str, frozenset[str]] = {}
+_CACHE_RAM_FLAG_SUPPORT_CACHE: dict[str, bool] = {}
 MOE_RAM_MARGIN_BYTES = _GIB // 2
 DEFAULT_UMA_BUDGET_BYTES = int(18.25 * _GIB)
 GUARD_MARGIN_BYTES = _GIB
@@ -1474,6 +1511,18 @@ def _extra_has_flag(extra_args: list[str] | None, flag: str) -> bool:
     return False
 
 
+def _extra_has_any_flag(extra_args: list[str] | None, flags: tuple[str, ...] | list[str]) -> bool:
+    """True when passthrough args carry any flag spelling from ``flags`` (short forms too)."""
+    norm_flags = {f.replace("_", "-") if f.startswith("--") else f for f in flags}
+    for token in extra_args or []:
+        name = token.partition("=")[0]
+        if name.startswith("--"):
+            name = name.replace("_", "-")
+        if name in norm_flags:
+            return True
+    return False
+
+
 def _coerce_moe_cache_cpu_share(value: Any) -> float | None:
     """Validate ``--moe-cache-cpu-share``: 0.0..1.0 inclusive, or None."""
     if value is None:
@@ -1666,12 +1715,18 @@ def compute_ctx_budget(
     tiers: tuple[int, ...] = DEFAULT_CTX_TIERS,
     mem_available_bytes: int | None = None,
     vulkan_host: bool = False,
+    *,
+    prompt_cache_bytes: int = 0,
+    ctx_checkpoint_bytes: int = 0,
 ) -> dict[str, Any]:
     """Compute exact hybrid DeltaNet+GQA vs dense KV/state memory budgets across context tiers.
 
     ``vulkan_host`` models llama.cpp's default stock-Vulkan host buffer: without
     ``--no-host`` the weights of CPU-listed layers land in ``Vulkan_Host``, a
     pinned GTT buffer, so they count toward GTT instead of anonymous RAM.
+    ``prompt_cache_bytes`` / ``ctx_checkpoint_bytes`` are the llama-server host
+    prompt cache and its context checkpoints: anonymous RAM held for the whole
+    server lifetime, charged to the UMA total in every tier.
     """
     if "metadata" in gguf_meta and isinstance(gguf_meta["metadata"], dict):
         meta = gguf_meta["metadata"]
@@ -1740,6 +1795,10 @@ def compute_ctx_budget(
     if not active_tiers and context_length > 0:
         active_tiers = [context_length]
 
+    prompt_cache_bytes = max(int(prompt_cache_bytes), 0)
+    ctx_checkpoint_bytes = max(int(ctx_checkpoint_bytes), 0)
+    host_cache_bytes = prompt_cache_bytes + ctx_checkpoint_bytes
+
     def _eval_kv(kv_t: str) -> dict[str, Any]:
         if kv_t not in KV_BPE:
             raise CohercerError(f"Unsupported kv_type {kv_t!r}; expected one of {tuple(KV_BPE)}")
@@ -1753,7 +1812,9 @@ def compute_ctx_budget(
             kv_total_bytes = int(round(ctx * kv_bytes_per_token))
             gpu_kv_state_bytes = int(round((kv_total_bytes + fixed_state_bytes) * gpu_layer_frac))
             gpu_gtt_bytes = gtt_weights_bytes + gpu_kv_state_bytes + overhead_bytes
-            uma_total_bytes = fsize + kv_total_bytes + fixed_state_bytes + overhead_bytes
+            uma_total_bytes = (
+                fsize + kv_total_bytes + fixed_state_bytes + overhead_bytes + host_cache_bytes
+            )
 
             gtt_oom = gtt_limit is not None and gpu_gtt_bytes > gtt_limit
             uma_oom = uma_limit is not None and uma_total_bytes > uma_limit
@@ -1849,6 +1910,8 @@ def compute_ctx_budget(
             "mem_total_bytes": mem_total_bytes,
             "mem_available_bytes": mem_available_bytes,
             "uma_limit_bytes": uma_limit,
+            "prompt_cache_bytes": prompt_cache_bytes,
+            "ctx_checkpoint_bytes": ctx_checkpoint_bytes,
         },
         "evaluations": evaluations,
         "recommendations": recommendations,
@@ -1864,12 +1927,17 @@ def check_serve_memory_preflight(
     gtt_total_bytes: int | None = None,
     swap_free_bytes: int | None = None,
     vulkan_host: bool = False,
+    *,
+    prompt_cache_bytes: int = 0,
+    ctx_checkpoint_bytes: int = 0,
 ) -> dict[str, Any]:
     """Verify live MemAvailable and GTT headroom before launching llama-server.
 
     ``vulkan_host`` counts the weights of CPU-listed layers as GTT for a stock
     Vulkan launch without ``--no-host`` (they land in the pinned Vulkan_Host
     buffer). Without it they are anonymous RAM, as with ``--no-host``.
+    ``prompt_cache_bytes`` / ``ctx_checkpoint_bytes`` add llama-server's host
+    prompt cache and context checkpoints to the UMA total that is checked here.
     """
     if mem_available_bytes is None:
         meminfo = read_proc_meminfo()
@@ -1888,6 +1956,8 @@ def check_serve_memory_preflight(
         tiers=(ctx,),
         mem_available_bytes=mem_available_bytes,
         vulkan_host=vulkan_host,
+        prompt_cache_bytes=prompt_cache_bytes,
+        ctx_checkpoint_bytes=ctx_checkpoint_bytes,
     )
     tiers = budget["evaluations"][kv_type]["tiers"]
     if not tiers:
@@ -1896,6 +1966,7 @@ def check_serve_memory_preflight(
     gpu_gtt_bytes = int(row["gpu_gtt_bytes"])
     uma_total_bytes = int(row["uma_total_bytes"])
     host_gtt_total = budget["host"]["gtt_total_bytes"]
+    host_cache_bytes = int(prompt_cache_bytes) + int(ctx_checkpoint_bytes)
 
     gtt_limit = (host_gtt_total - 512 * _MIB) if host_gtt_total is not None else None
     if gtt_limit is not None and gpu_gtt_bytes > gtt_limit:
@@ -1917,10 +1988,17 @@ def check_serve_memory_preflight(
             swap_hint = (
                 f" SwapFree: {_fmt_gib(swap_free_bytes)} — pass --force to allow swapping idle desktop pages."
             )
+        cache_hint = ""
+        if host_cache_bytes > 0:
+            cache_hint = (
+                f" Of that, {_fmt_gib(host_cache_bytes)} is llama-server's host prompt cache plus "
+                f"its context checkpoints (lower --cache-ram, or remove them with "
+                f"--cache-ram 0 / --extra-arg=--ctx-checkpoints=0)."
+            )
         raise CohercerError(
             f"Preflight OOM check failed: estimated UMA {_fmt_gib(uma_total_bytes)} exceeds "
             f"safe live MemAvailable headroom {_fmt_gib(uma_safe_limit)} "
-            f"(free RAM {_fmt_gib(mem_available_bytes)} - 768 MiB guard). "
+            f"(free RAM {_fmt_gib(mem_available_bytes)} - 768 MiB guard).{cache_hint} "
             f"Proceeding risks Linux OOM-killing active desktop/IDE processes. "
             f"Try './cohercer serve --preset 9b --ctx 32768', close heavy apps, "
             f"lower --ctx, or pass --force to override.{swap_hint}"
@@ -1937,6 +2015,8 @@ def check_serve_memory_preflight(
         "gtt_total_bytes": host_gtt_total,
         "gtt_limit_bytes": gtt_limit,
         "uma_total_bytes": uma_total_bytes,
+        "prompt_cache_bytes": int(prompt_cache_bytes),
+        "ctx_checkpoint_bytes": int(ctx_checkpoint_bytes),
         "mem_available_bytes": mem_available_bytes,
         "swap_free_bytes": swap_free_bytes,
         "uma_safe_limit_bytes": uma_safe_limit,
@@ -2103,6 +2183,87 @@ def detect_moe_cache_flags(
     return _moe_cache_flags_from_help(llama_server, runner) >= set(MOE_CACHE_FLAGS)
 
 
+def _server_build_contains(llama_server: str | Path, needle: bytes) -> bool:
+    """True when the built llama-server or its option-parsing libraries carry ``needle``.
+
+    Shared builds keep the option table in libllama-common / libllama-server-impl
+    beside the executable, so the executable alone does not contain flag spellings.
+    """
+    exe = Path(llama_server)
+    candidates = [exe]
+    for pattern in ("libllama-common.so*", "libllama-server-impl.so*", "libcommon.so*"):
+        candidates.extend(sorted(exe.parent.glob(pattern)))
+    return any(path.is_file() and _file_contains(path, needle) for path in candidates)
+
+
+def _file_contains(path: str | Path, needle: bytes, chunk: int = 1 << 20) -> bool:
+    """True when ``needle`` appears in the file; chunked so large binaries stay cheap."""
+    overlap = max(len(needle) - 1, 0)
+    tail = b""
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                block = fh.read(chunk)
+                if not block:
+                    return False
+                data = tail + block
+                if needle in data:
+                    return True
+                tail = data[-overlap:] if overlap else b""
+    except OSError:
+        return False
+
+
+def detect_cache_ram_flag(
+    llama_server: str | Path | None,
+    runner: Any = None,
+) -> bool:
+    """True when the llama.cpp tree behind ``llama-server`` implements ``--cache-ram``.
+
+    Both trees in use here have the flag (``-cram``/``--cache-ram`` in
+    ~/llama.cpp-qwen4 and ~/llama.cpp-inkling ``common/arg.cpp``), but it is
+    only emitted for trees that have it, so an older checkout never receives an
+    unknown argument. The tree is found the same way ``probe_vulkan_nvfp4_scale``
+    finds the Vulkan sources: by walking up from the binary and reading
+    ``common/arg.cpp``. A binary installed without sources falls back to a
+    literal scan of the executable (llama.cpp compiles the flag spelling into
+    it). Neither path spawns a process, so preflight and ``--dry-run`` stay
+    side-effect free. ``runner`` is injectable for tests:
+    ``runner(argv) -> (rc, stdout, stderr)`` is used instead when given.
+    """
+    if llama_server is None:
+        return False
+    key = str(Path(llama_server).expanduser())
+    cached = _CACHE_RAM_FLAG_SUPPORT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    supported = False
+    if runner is not None:
+        rc, out, err = runner([key, "--help"])
+        supported = rc == 0 and "--cache-ram" in ((out or "") + "\n" + (err or ""))
+    else:
+        source_found = False
+        for parent in Path(key).resolve().parents:
+            arg_cpp = parent / "common" / "arg.cpp"
+            if not arg_cpp.is_file():
+                continue
+            source_found = True
+            try:
+                text = arg_cpp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                supported = False
+            else:
+                supported = "-cram" in text and "--cache-ram" in text
+            break
+        # The source tree can be newer than the selected binary (stale build);
+        # the executable must carry the flag spelling too.
+        if supported or not source_found:
+            supported = _server_build_contains(key, b"--cache-ram")
+    _CACHE_RAM_FLAG_SUPPORT_CACHE[key] = supported
+    return supported
+
+
 def effective_server_setting(
     flag_names: tuple[str, ...] | list[str],
     env_names: tuple[str, ...] | list[str],
@@ -2207,6 +2368,151 @@ def resolve_moe_cache(
     )
     share = _coerce_moe_cache_cpu_share(share_setting["value"])
     return moe_cache_mib, share
+
+
+class CacheRamPlan(NamedTuple):
+    """Resolved llama-server host prompt-cache budget (``--cache-ram``)."""
+
+    mib: int | None
+    source: str
+    emit: bool
+
+    @property
+    def bytes(self) -> int:
+        """Anonymous RAM the prompt cache may hold (0 when the tree lacks the flag)."""
+        return 0 if self.mib is None else max(int(self.mib), 0) * _MIB
+
+
+def resolve_cache_ram(
+    preset: dict[str, Any] | None,
+    cli_mib: int | None,
+    *,
+    llama_server: str | Path | None,
+    extra_args: list[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    runner: Any = None,
+) -> CacheRamPlan:
+    """Resolve the prompt-cache size and whether cohercer must emit ``--cache-ram``.
+
+    Upstream defaults to 8192 MiB (``~/llama.cpp-qwen4 common/common.h:664-666``),
+    which is what OOM-killed the qwen4 launch, so every capable tree gets an
+    explicit budget: preset ``cache_ram_mib``, else ``CACHE_RAM_DEFAULT_MIB``.
+
+    A passthrough ``-cram``/``--cache-ram`` or ``LLAMA_ARG_CACHE_RAM`` is the
+    user's own setting: it is not duplicated in argv, but its value is still
+    charged to the memory budget. A cohercer ``--cache-ram`` is emitted and
+    overrides the environment, exactly like the other cohercer serve flags.
+    """
+    env_map = os.environ if env is None else env
+    extra_tokens = list(extra_args or [])
+    supported = detect_cache_ram_flag(llama_server, runner)
+
+    raw: Any = None
+    source = "default"
+    if _extra_has_any_flag(extra_tokens, CACHE_RAM_FLAGS):
+        raw = _last_flag_value(extra_tokens, CACHE_RAM_FLAGS, None)
+        source = "extra_arg"
+    elif cli_mib is not None:
+        raw, source = cli_mib, "cli"
+    elif str(env_map.get(CACHE_RAM_ENV, "") or "").strip():
+        raw, source = str(env_map[CACHE_RAM_ENV]).strip(), "env"
+    elif not supported:
+        return CacheRamPlan(None, "unsupported", False)
+    else:
+        preset_value = (preset or {}).get("cache_ram_mib")
+        if preset_value is not None:
+            raw, source = preset_value, "preset"
+        else:
+            raw = CACHE_RAM_DEFAULT_MIB
+
+    try:
+        mib = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise CohercerError(f"--cache-ram expects an integer number of MiB, got {raw!r}") from exc
+    if mib < 0:
+        raise CohercerError(
+            "--cache-ram -1 (no limit) cannot be budgeted: an unbounded host prompt cache "
+            "is what this guard exists to prevent. Pass a MiB limit (0 disables the cache)."
+        )
+    return CacheRamPlan(mib, source, emit=supported and source in ("cli", "preset", "default"))
+
+
+def resolve_ctx_checkpoints(
+    preset: dict[str, Any] | None,
+    *,
+    extra_args: list[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Effective ``--ctx-checkpoints`` count (upstream default 32 per slot).
+
+    Checkpoints are created regardless of slot persistence and of the cohercer
+    CLI, so the count is resolved from passthrough, the preset and
+    ``LLAMA_ARG_CTX_CHECKPOINTS`` even though cohercer only emits the flag for
+    ``--slot-dir`` launches.
+    """
+    env_map = os.environ if env is None else env
+    setting = effective_server_setting(
+        CTX_CHECKPOINT_FLAGS,
+        (CTX_CHECKPOINT_ENV,),
+        extra_args=extra_args,
+        env=env_map,
+        preset_value=(preset or {}).get("ctx_checkpoints"),
+    )
+    raw = setting["value"]
+    if raw is None:
+        return CTX_CHECKPOINTS_DEFAULT
+    try:
+        count = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise CohercerError(f"--ctx-checkpoints expects an integer, got {raw!r}") from exc
+    if count < 0:
+        raise CohercerError(f"--ctx-checkpoints needs a non-negative integer, got {count}")
+    return count
+
+
+def estimate_ctx_checkpoint_bytes(
+    gguf_meta: dict[str, Any],
+    kv_type: str = "q8_0",
+    *,
+    swa_full: bool = False,
+    spec_n_max: int = 0,
+) -> int:
+    """Bytes one context checkpoint holds, or the documented fallback constant.
+
+    Sized from the GGUF header via ``hybrid_kv.estimate_checkpoint`` (recurrent
+    state + SWA window K/V). A header that names such state but cannot be sized
+    falls back to ``CTX_CHECKPOINT_FALLBACK_BYTES`` rather than budgeting zero.
+    """
+    hybrid_kv = _load_sibling_module("hybrid_kv")
+    try:
+        est = hybrid_kv.estimate_checkpoint(
+            gguf_meta, kv_type, swa_full=swa_full, spec_n_max=spec_n_max
+        )
+    except (ValueError, KeyError, TypeError, ZeroDivisionError):
+        return CTX_CHECKPOINT_FALLBACK_BYTES
+    return max(int(est.get("total_bytes", 0)), 0)
+
+
+def ctx_checkpoint_budget(
+    model_path: str | Path | None,
+    kv_type: str,
+    count: int,
+    *,
+    swa_full: bool = False,
+) -> tuple[int, int]:
+    """Return (bytes per checkpoint, total bytes for ``count`` checkpoints).
+
+    Unreadable headers estimate 0: the dense/MoE preflights that need the
+    number already read the same header and fail or fall back there.
+    """
+    if count <= 0 or model_path is None or not Path(model_path).is_file():
+        return 0, 0
+    try:
+        meta = parse_gguf_metadata(model_path)
+    except CohercerError:
+        return 0, 0
+    each = estimate_ctx_checkpoint_bytes(meta, kv_type, swa_full=swa_full)
+    return each, each * int(count)
 
 
 MTP_SPEC_TYPE: str = "draft-mtp"
@@ -2601,6 +2907,8 @@ def compute_moe_preflight(
     moe_cache_mib: int = 0,
     cpu_moe_layers: frozenset[int] | None = None,
     mtp_kv_type: str = "f16",
+    cache_ram_bytes: int = 0,
+    ctx_checkpoints: int = 0,
 ) -> dict[str, Any]:
     """Estimate GTT/RAM needs for every ``--n-cpu-moe`` N and pick the smallest that fits.
 
@@ -2614,10 +2922,16 @@ def compute_moe_preflight(
     first-N rule; its row is reported under ``layer_set`` and drives ``fits``.
     ``mtp_experts_cpu`` additionally places the MTP layer's experts on the CPU;
     both placements union and each layer is counted once.
+    ``cache_ram_bytes`` (llama-server ``--cache-ram``) and ``ctx_checkpoints``
+    (``--ctx-checkpoints``, sized per checkpoint by
+    ``hybrid_kv.estimate_checkpoint``) are host RAM held for the server's whole
+    lifetime and are charged to every row's ``anon_need``.
     Returns ``{"applicable": False}`` without MoE expert tensors.
     """
     if moe_cache_mib < 0:
         raise CohercerError(f"--moe-cache-mib needs a non-negative integer, got {moe_cache_mib}")
+    if ctx_checkpoints < 0:
+        raise CohercerError(f"--ctx-checkpoints needs a non-negative integer, got {ctx_checkpoints}")
     if cpu_moe_layers is not None and explicit_n is not None:
         raise CohercerError(
             "--cpu-moe-layers is mutually exclusive with --n-cpu-moe/--cpu-moe; "
@@ -2726,6 +3040,23 @@ def compute_moe_preflight(
     if moe_cache_mib > 0:
         moe_cache_bytes = int(moe_cache_mib) * _MIB + MOE_CACHE_SLACK_BYTES
 
+    # llama-server's host prompt cache (--cache-ram) and its per-slot context
+    # checkpoints are anonymous RAM for the whole server lifetime: charge both
+    # to every row's anon_need. Checkpoints exist even without a prompt cache
+    # and even when cohercer does not emit --ctx-checkpoints (the upstream
+    # default is 32), and a hybrid/SWA model's checkpoint is its full
+    # recurrent state, so this is not a rounding term.
+    prompt_cache_bytes = max(int(cache_ram_bytes), 0)
+    checkpoint_each_bytes = 0
+    ctx_checkpoint_bytes = 0
+    if ctx_checkpoints > 0:
+        checkpoint_each_bytes = estimate_ctx_checkpoint_bytes(
+            gguf, kv_type, swa_full=swa_full, spec_n_max=spec_n_max
+        )
+        # --ctx-checkpoints is a per-slot maximum (server-context.cpp).
+        ctx_checkpoint_bytes = checkpoint_each_bytes * int(ctx_checkpoints) * max(int(parallel), 1)
+    host_cache_bytes = prompt_cache_bytes + ctx_checkpoint_bytes
+
     # WP-L1a: llama.cpp serves MTP from a *second* context that holds only the
     # NextN block (common/speculative.cpp:3243-3251; llama-model.cpp:3489-3498),
     # so its attention/indexer KV is additional to the trunk estimate.  It is
@@ -2817,6 +3148,7 @@ def compute_moe_preflight(
             + kv["cpu_bytes"]
             + mtp_kv_cpu_bytes
             + MOE_RAM_MARGIN_BYTES
+            + host_cache_bytes
         )
         hot_cpu_file = placed["hot_cpu_file"]
         cpu_total = placed["cpu_anon"] + placed["cpu_repack_anon"] + placed["cpu_file"]
@@ -2914,6 +3246,24 @@ def compute_moe_preflight(
             f"--moe-cache-mib {int(moe_cache_mib)}: the Vulkan0 expert cache adds "
             f"{_fmt_mib(moe_cache_bytes)} to GTT need ({moe_cache_mib} MiB + "
             f"{_fmt_mib(MOE_CACHE_SLACK_BYTES)} slack) in every row."
+        )
+
+    if host_cache_bytes:
+        parts: list[str] = []
+        if prompt_cache_bytes:
+            parts.append(
+                f"--cache-ram {prompt_cache_bytes // _MIB} MiB ({_fmt_gib(prompt_cache_bytes)})"
+            )
+        if ctx_checkpoint_bytes:
+            parts.append(
+                f"{int(ctx_checkpoints)} context checkpoints/slot x {max(int(parallel), 1)} slot(s) "
+                f"x {_fmt_mib(checkpoint_each_bytes)} ({_fmt_gib(ctx_checkpoint_bytes)})"
+            )
+        notes.append(
+            "host prompt cache/context checkpoints: " + " + ".join(parts)
+            + f" = {_fmt_gib(host_cache_bytes)} of anonymous RAM held for the whole server run, "
+            "charged to RAM need in every row (llama.cpp keeps it outside the KV cache); "
+            "--cache-ram 0 and --extra-arg=--ctx-checkpoints=0 remove them."
         )
 
     if layer_set is not None and layer_set_row is not None:
@@ -3040,6 +3390,11 @@ def compute_moe_preflight(
         "ram_margin_bytes": MOE_RAM_MARGIN_BYTES,
         "moe_cache_bytes": moe_cache_bytes,
         "moe_cache_mib": int(moe_cache_mib),
+        "cache_ram_bytes": prompt_cache_bytes,
+        "cache_ram_mib": prompt_cache_bytes // _MIB,
+        "ctx_checkpoints": int(ctx_checkpoints),
+        "ctx_checkpoint_bytes": ctx_checkpoint_bytes,
+        "ctx_checkpoint_each_bytes": checkpoint_each_bytes,
         "gtt_free_bytes": gtt_free_bytes,
         "mem_available_bytes": mem_available_bytes,
         "rows": rows,
@@ -3070,11 +3425,22 @@ def format_moe_preflight(report: dict[str, Any]) -> str:
         f"ggml-xdna={'yes' if report['xdna'] else 'no'}",
         f"  margins: GTT +{_fmt_gib(report['compute_margin_bytes'])}, RAM +{_fmt_gib(report['ram_margin_bytes'])}"
         f" | free: GTT {_fmt_gib(report['gtt_free_bytes'])}, MemAvailable {_fmt_gib(report['mem_available_bytes'])}",
+    ]
+    cache_ram_bytes = int(report.get("cache_ram_bytes") or 0)
+    ctx_checkpoint_bytes = int(report.get("ctx_checkpoint_bytes") or 0)
+    if cache_ram_bytes or ctx_checkpoint_bytes:
+        lines.append(
+            f"  host cache: --cache-ram {int(report.get('cache_ram_mib') or 0)} MiB "
+            f"({_fmt_gib(cache_ram_bytes)}) + {int(report.get('ctx_checkpoints') or 0)} context "
+            f"checkpoints x {_fmt_mib(report.get('ctx_checkpoint_each_bytes') or 0)} "
+            f"({_fmt_gib(ctx_checkpoint_bytes)}) in RAM need"
+        )
+    lines.extend([
         "  Vulkan0/Vk_Host/XDNA_Host/CPU = model buffers; GTT need and RAM need add KV and margins "
         "and share physical memory.",
         f"  {'N':>3}  {'Vulkan0':>10}  {'Vk_Host':>10}  {'XDNA_Host':>10}  {'CPU':>10}  "
         f"{'GTT need':>10}  {'RAM need':>10}  fit",
-    ]
+    ])
 
     def _verdict(row: dict[str, Any]) -> str:
         if row["fits"]:
@@ -3360,6 +3726,7 @@ def build_serve_command(
     op_offload: bool | None = None,
     moe_cache_mib: int = 0,
     moe_cache_cpu_share: float | None = None,
+    cache_ram_mib: int | None = None,
     slot_save_path: str | Path | None = None,
     ctx_checkpoints: int | None = None,
     mtp_experts_cpu: bool = False,
@@ -3428,6 +3795,16 @@ def build_serve_command(
             extra_args, "--moe-cache-cpu-share"
         ):
             argv.extend(["--moe-cache-cpu-share", _fmt_share(moe_cache_cpu_share)])
+    # llama-server's host prompt cache defaults to 8192 MiB upstream. Emit an
+    # explicit budget unless the tree lacks the flag or the user already set it
+    # (passthrough -cram/--cache-ram or LLAMA_ARG_CACHE_RAM, which argv would
+    # otherwise silently override).
+    if (
+        cache_ram_mib is not None
+        and not _extra_has_any_flag(extra_args, CACHE_RAM_FLAGS)
+        and not str((env if env is not None else os.environ).get(CACHE_RAM_ENV, "") or "").strip()
+    ):
+        argv.extend(["--cache-ram", str(int(cache_ram_mib))])
     if mtp_experts_cpu:
         # WP-L1a: ``--spec-type draft-mtp`` is what makes llama-server load the
         # MTP block (common/common.cpp:1727 sets mparams.load_mtp for the
@@ -4328,6 +4705,8 @@ def _resolve_serve_cpu_moe(
     batch: int = 2048,
     xdna: bool | None = None,
     preset: dict[str, Any] | None = None,
+    cache_ram_bytes: int = 0,
+    ctx_checkpoints: int = 0,
 ) -> tuple[int | None, dict[str, Any] | None]:
     """Return (``--n-cpu-moe`` value to add, MoE preflight report or None for non-MoE).
 
@@ -4442,6 +4821,8 @@ def _resolve_serve_cpu_moe(
                 repack=not no_repack,
                 moe_cache_mib=moe_cache_mib,
                 cpu_moe_layers=layer_set,
+                cache_ram_bytes=cache_ram_bytes,
+                ctx_checkpoints=ctx_checkpoints,
             )
         except GgufMetadataError as exc:
             # Unreadable header: MoE presets fail closed; other models defer to llama-server.
@@ -4548,6 +4929,16 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         env=os.environ,
     )
     require_moe_cache_flags(server, moe_cache_mib, preset=preset, cpu_share=moe_cache_share)
+    cache_ram_plan = resolve_cache_ram(
+        preset,
+        getattr(args, "cache_ram", None),
+        llama_server=server,
+        extra_args=getattr(args, "extra_arg", None),
+        env=os.environ,
+    )
+    ctx_checkpoints = resolve_ctx_checkpoints(
+        preset, extra_args=getattr(args, "extra_arg", None), env=os.environ
+    )
     explicit_n = _user_cpu_moe_from_args(args.n_cpu_moe, [])
     cpu_moe_layers_spec = _cpu_moe_layers_from_args(args, preset)
     if cpu_moe_layers_spec is not None and explicit_n is not None:
@@ -4581,10 +4972,13 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         explicit_n=explicit_n,
         moe_cache_mib=moe_cache_mib,
         cpu_moe_layers=layer_set,
+        cache_ram_bytes=cache_ram_plan.bytes,
+        ctx_checkpoints=ctx_checkpoints,
         **placement,
     )
     if report["applicable"]:
         report["vulkan_probe"] = reason
+        report["cache_ram_source"] = cache_ram_plan.source
         if not xdna:
             report.setdefault("notes", []).append(
                 "ggml-xdna backend is not modeled: --no-xdna, the preset xdna=false key, "
@@ -4630,18 +5024,22 @@ def _dense_guard_needs(
     mem_avail: int | None,
     *,
     vulkan_host: bool = False,
+    prompt_cache_bytes: int = 0,
+    ctx_checkpoint_bytes: int = 0,
 ) -> tuple[int, int]:
     """Return (gtt_need_bytes, anon_need_bytes) for dense modes via ctx_budget.
 
     ``vulkan_host`` charges the CPU-side layer weights to GTT (Vulkan_Host);
-    otherwise they are anonymous RAM (``--no-host``).
+    otherwise they are anonymous RAM (``--no-host``). ``prompt_cache_bytes`` /
+    ``ctx_checkpoint_bytes`` are llama-server's lifetime host cache and are
+    charged to the anonymous need.
     """
     if not model_path.is_file():
-        return 0, 0
+        return 0, prompt_cache_bytes + ctx_checkpoint_bytes
     try:
         gguf_meta = parse_gguf_metadata(model_path)
     except CohercerError:
-        return 0, 0
+        return 0, prompt_cache_bytes + ctx_checkpoint_bytes
     budget = compute_ctx_budget(
         gguf_meta,
         ngl=ngl,
@@ -4649,6 +5047,8 @@ def _dense_guard_needs(
         tiers=(ctx,),
         mem_available_bytes=mem_avail,
         vulkan_host=vulkan_host,
+        prompt_cache_bytes=prompt_cache_bytes,
+        ctx_checkpoint_bytes=ctx_checkpoint_bytes,
     )
     tiers = budget["evaluations"][kv_type]["tiers"]
     if not tiers:
@@ -4847,6 +5247,42 @@ def cmd_serve(args: argparse.Namespace) -> int:
     llama_server, backend_so = select_serve_toolchain(
         preset, repo_root, notices=notices, load_xdna=load_xdna
     )
+    # Host prompt cache and context checkpoints: both are anonymous RAM for the
+    # whole server run, so they are resolved before any preflight or guard runs.
+    cache_ram_plan = resolve_cache_ram(
+        preset,
+        getattr(args, "cache_ram", None),
+        llama_server=llama_server,
+        extra_args=args.extra_arg,
+        env=os.environ,
+    )
+    ctx_checkpoints = resolve_ctx_checkpoints(
+        preset, extra_args=args.extra_arg, env=os.environ
+    )
+    try:
+        serve_parallel = max(
+            int(_last_flag_value(args.extra_arg or [], ("-np", "--parallel"), str(args.parallel))), 1
+        )
+    except ValueError as exc:
+        raise CohercerError(f"Invalid --parallel value: {exc}") from exc
+    # --ctx-checkpoints is a per-slot maximum, so the total scales with slots.
+    checkpoint_each_bytes, ctx_checkpoint_bytes = ctx_checkpoint_budget(
+        model_path, kv_type, ctx_checkpoints * serve_parallel,
+        swa_full=_extra_has_flag(args.extra_arg, "--swa-full"),
+    )
+    cache_ram_bytes = cache_ram_plan.bytes
+    if cache_ram_plan.mib is not None:
+        notices.append(
+            f"host prompt cache: llama-server --cache-ram {cache_ram_plan.mib} MiB "
+            f"({_fmt_gib(cache_ram_bytes)}, {cache_ram_plan.source}); charged to RAM need "
+            "(upstream default is 8192 MiB)."
+        )
+    if ctx_checkpoint_bytes:
+        notices.append(
+            f"context checkpoints: up to {ctx_checkpoints} per slot x {serve_parallel} slot(s) x "
+            f"{_fmt_mib(checkpoint_each_bytes)} = {_fmt_gib(ctx_checkpoint_bytes)} of anonymous "
+            "RAM for the whole run (llama-server --ctx-checkpoints)."
+        )
     moe_mode = is_moe_model_mode(preset, model_path)
     user_no_host = _extra_has_flag(args.extra_arg, "--no-host") or _llama_env_truthy(
         os.environ.get("LLAMA_ARG_NO_HOST")
@@ -4889,6 +5325,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             backend_so=backend_so, ubatch=ubatch, batch=batch,
             xdna=load_xdna and xdna_backend_active(backend_so),
             preset=preset,
+            cache_ram_bytes=cache_ram_bytes,
+            ctx_checkpoints=ctx_checkpoints,
         )
     else:
         # Non-MoE model modes (Qwen presets, dense GGUFs): skip the expert-aware
@@ -4925,6 +5363,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             ctx=ctx,
             kv_type=kv_type,
             vulkan_host=dense_vulkan_host,
+            prompt_cache_bytes=cache_ram_bytes,
+            ctx_checkpoint_bytes=ctx_checkpoint_bytes,
         )
 
     if load_xdna and not backend_so.is_file() and not args.dry_run:
@@ -4951,6 +5391,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
     slot_dir: Path | None = None
     slot_ctx_checkpoints: int | None = None
     resolved_slot_dir = resolve_slot_dir(getattr(args, "slot_dir", None), preset)
+    # A preset-pinned checkpoint count is always emitted (it is charged to the
+    # RAM budget), unless the user sets it via passthrough or the env var.
+    if preset and preset.get("ctx_checkpoints") is not None:
+        user_ctxcp = any(
+            token.partition("=")[0] in CTX_CHECKPOINT_FLAGS for token in (args.extra_arg or [])
+        ) or bool(os.environ.get(CTX_CHECKPOINT_ENV, "").strip())
+        # A value equal to the upstream default is only emitted with --slot-dir,
+        # so stock launches stay byte-identical (WP-O5).
+        preset_ctxcp = int(preset["ctx_checkpoints"])
+        if not user_ctxcp and (
+            preset_ctxcp != CTX_CHECKPOINTS_DEFAULT or resolved_slot_dir is not None
+        ):
+            slot_ctx_checkpoints = preset_ctxcp
     if resolved_slot_dir is not None:
         quota_mib = int(getattr(args, "slot_quota_mib", SLOT_QUOTA_MIB_DEFAULT))
         if quota_mib < 0:
@@ -4974,7 +5427,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 notices.append(
                     f"slot quota: removed {len(pruned)} old slot file(s) from {slot_dir}"
                 )
-        slot_ctx_checkpoints = preset.get("ctx_checkpoints") if preset else None
+        # slot_ctx_checkpoints was resolved above from the preset (user wins).
 
     plan = build_serve_command(
         llama_server=llama_server,
@@ -5012,6 +5465,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         op_offload=(preset.get("op_offload") if preset else None),
         moe_cache_mib=moe_cache_mib,
         moe_cache_cpu_share=moe_cache_cpu_share,
+        cache_ram_mib=cache_ram_plan.mib if cache_ram_plan.emit else None,
         slot_save_path=slot_dir,
         ctx_checkpoints=slot_ctx_checkpoints,
         mtp_experts_cpu=mtp_plan.enabled,
@@ -5038,10 +5492,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     if moe_mode:
         gtt_need, anon_need, hot_cpu_file = _moe_guard_needs(moe_report, n_cpu_moe)
+        # The MoE report already charges the host prompt cache and checkpoints;
+        # a report-less fallback (no expert tensors / unreadable header) does not.
+        if moe_report is None:
+            anon_need += cache_ram_bytes + ctx_checkpoint_bytes
     else:
         gtt_need, anon_need = _dense_guard_needs(
             model_path, ngl=ngl, ctx=ctx, kv_type=kv_type, mem_avail=mem_avail,
             vulkan_host=dense_vulkan_host,
+            prompt_cache_bytes=cache_ram_bytes,
+            ctx_checkpoint_bytes=ctx_checkpoint_bytes,
         )
         hot_cpu_file = 0
 
@@ -5145,6 +5605,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
         notices.append(guarded.fallback_reason)
 
     if args.dry_run:
+        if moe_report is not None:
+            # The MoE report sized the checkpoints from the same header it read;
+            # prefer its numbers so the plan matches the row it reported.
+            checkpoint_each_bytes = int(
+                moe_report.get("ctx_checkpoint_each_bytes", checkpoint_each_bytes)
+            )
+            ctx_checkpoint_bytes = int(moe_report.get("ctx_checkpoint_bytes", ctx_checkpoint_bytes))
         summary = {
             "schema": "cohercer/serve-plan/v1",
             "dry_run": True,
@@ -5163,6 +5630,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "vulkan_host": bool(dense_vulkan_host),
             "env": plan["env"],
             "argv": plan["argv"],
+            "cache_ram_mib": cache_ram_plan.mib,
+            "cache_ram_bytes": cache_ram_bytes,
+            "cache_ram_source": cache_ram_plan.source,
+            "ctx_checkpoints": ctx_checkpoints,
+            "ctx_checkpoint_each_bytes": checkpoint_each_bytes,
+            "ctx_checkpoint_bytes": ctx_checkpoint_bytes,
             "slot": {
                 "dir": str(slot_dir) if slot_dir is not None else None,
                 "quota_mib": int(getattr(args, "slot_quota_mib", SLOT_QUOTA_MIB_DEFAULT)),
@@ -5894,6 +6367,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Upstream --moe-cache-cpu-share 0..1 to model (default: preset, else llama.cpp 0.0).",
     )
     p_pre.add_argument(
+        "--cache-ram", type=int, default=None, metavar="MIB",
+        help="Model llama-server's host prompt cache (--cache-ram; default: preset cache_ram_mib, "
+        "else 1024 MiB). A passthrough -cram/--cache-ram or LLAMA_ARG_CACHE_RAM is honoured.",
+    )
+    p_pre.add_argument(
         "--pair-search", action="store_true",
         help="List the feasible K-C1 (N, --moe-cache-mib) pairs at the GTT stop line.",
     )
@@ -6019,6 +6497,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument(
         "--moe-cache-cpu-share", type=float, default=None,
         help="Share of moe-cache misses the CPU computes, 0..1 (llama.cpp --moe-cache-cpu-share; default: preset, else 0.0).",
+    )
+    p_srv.add_argument(
+        "--cache-ram", type=int, default=None, metavar="MIB",
+        help="llama-server host prompt cache size in MiB (llama.cpp --cache-ram; default: preset "
+        "cache_ram_mib, else 1024 MiB; upstream defaults to 8192 MiB). 0 disables it. Not emitted "
+        "when the tree lacks the flag or the user already passes -cram/--cache-ram or "
+        "LLAMA_ARG_CACHE_RAM.",
     )
     p_srv.add_argument(
         "--slot-dir",
