@@ -617,6 +617,158 @@ class CohercerServeDryRunTests(unittest.TestCase):
             self.assertIn("Live desktop RAM leaves 14.50 GiB free", out)
 
 
+class CohercerServeInhibitTests(unittest.TestCase):
+    """systemd-inhibit wrapping of the serve command (2026-12-12 27b freeze)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.coh = _load_cohercer()
+
+    def _plan(
+        self,
+        *,
+        serve_args: list[str] | None = None,
+        inhibit_available: bool = True,
+        systemd_available: bool = True,
+    ) -> tuple[dict, str]:
+        preset = self.coh.PRESETS["27b"]
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(
+                self.coh, "resolve_model_and_preset",
+                return_value=(Path("/models/fake.gguf"), preset),
+            ),
+            mock.patch.object(
+                self.coh, "select_serve_toolchain",
+                return_value=(Path("llama-server"), Path("/repo/libggml-xdna.so")),
+            ),
+            mock.patch.object(self.coh, "read_mem_available_bytes", return_value=20 * GIB),
+            mock.patch.object(self.coh, "probe_systemd_run", return_value=systemd_available),
+            mock.patch.object(self.coh, "probe_systemd_inhibit", return_value=inhibit_available),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = self.coh.main(
+                ["serve", "--preset", "27b", "--dry-run", "--json", *(serve_args or [])]
+            )
+        self.assertEqual(rc, 0, err.getvalue())
+        return json.loads(out.getvalue()), err.getvalue()
+
+    def test_available_wraps_outside_systemd_run(self) -> None:
+        plan, _ = self._plan()
+        argv = plan["argv"]
+        self.assertTrue(plan["inhibit"])
+        self.assertEqual(argv[0], "systemd-inhibit")
+        self.assertIn("--what=sleep:idle:handle-lid-switch", argv)
+        self.assertIn("--mode=block", argv)
+        self.assertIn("--who=cohercer", argv)
+        self.assertIn("--why=llama-server 27b", argv)
+        run_at = argv.index("systemd-run")
+        self.assertEqual(argv[run_at - 1], "--why=llama-server 27b")
+        self.assertEqual(
+            argv[run_at:run_at + 4], ["systemd-run", "--user", "--scope", "--quiet"]
+        )
+        self.assertTrue(plan["guard"]["systemd_used"])
+
+    def test_no_inhibit_opt_out(self) -> None:
+        plan, _ = self._plan(serve_args=["--no-inhibit"])
+        self.assertFalse(plan["inhibit"])
+        self.assertNotIn("systemd-inhibit", plan["argv"])
+        self.assertEqual(plan["argv"][:4], ["systemd-run", "--user", "--scope", "--quiet"])
+
+    def test_unavailable_adds_no_wrapper_and_notice(self) -> None:
+        plan, _ = self._plan(inhibit_available=False)
+        self.assertFalse(plan["inhibit"])
+        self.assertNotIn("systemd-inhibit", plan["argv"])
+        self.assertEqual(plan["argv"][:4], ["systemd-run", "--user", "--scope", "--quiet"])
+        self.assertTrue(
+            any("systemd-inhibit is unavailable" in n for n in plan.get("notices", [])),
+            plan.get("notices"),
+        )
+
+    def test_systemd_run_fallback_is_still_inhibited(self) -> None:
+        plan, _ = self._plan(systemd_available=False)
+        argv = plan["argv"]
+        self.assertTrue(plan["inhibit"])
+        self.assertFalse(plan["guard"]["systemd_used"])
+        self.assertEqual(argv[0], "systemd-inhibit")
+        self.assertNotIn("systemd-run", argv)
+        sh_at = argv.index("sh")
+        self.assertEqual(argv[sh_at:sh_at + 2], ["sh", "-c"])
+
+    def test_resolve_inhibited_pid_reads_the_inhibit_child(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_inhibit_proc_") as td:
+            root = Path(td)
+            task = root / "1111" / "task" / "1111"
+            task.mkdir(parents=True)
+            (task / "children").write_text("4242\n", encoding="utf-8")
+            self.assertEqual(self.coh._launched_child_pid(1111, root), 4242)
+            self.assertEqual(self.coh.resolve_inhibited_pid(1111, proc_root=root), 4242)
+            # No child and a dead parent (poll returns) fall back to the Popen PID.
+            self.assertIsNone(self.coh._launched_child_pid(9999, root))
+            self.assertEqual(
+                self.coh.resolve_inhibited_pid(
+                    9999, proc_root=root, timeout=0.0, poll=lambda: 1
+                ),
+                9999,
+            )
+
+    def test_daemon_records_the_inhibit_child_pid(self) -> None:
+        preset = self.coh.PRESETS["9b"]
+        with tempfile.TemporaryDirectory(prefix="cohercer_inhibit_pid_") as td:
+            state_dir = Path(td) / "state"
+            popen_argv: list[str] = []
+
+            class _Proc:
+                pid = 1111
+
+                def poll(self):
+                    return None
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def _fake_popen(argv, **kwargs):
+                popen_argv.extend(argv)
+                return _Proc()
+
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"COHERCER_STATE_DIR": str(state_dir)}),
+                mock.patch.object(
+                    self.coh, "resolve_model_and_preset",
+                    return_value=(Path("/models/fake.gguf"), preset),
+                ),
+                mock.patch.object(
+                    self.coh, "select_serve_toolchain",
+                    return_value=(Path("llama-server"), Path("/repo/libggml-xdna.so")),
+                ),
+                mock.patch.object(self.coh, "read_mem_available_bytes", return_value=20 * GIB),
+                mock.patch.object(self.coh, "probe_systemd_run", return_value=True),
+                mock.patch.object(self.coh, "probe_systemd_inhibit", return_value=True),
+                mock.patch.object(
+                    self.coh, "check_serve_memory_preflight", return_value={"ok": True}
+                ),
+                mock.patch.object(self.coh, "resolve_inhibited_pid", return_value=2222),
+                mock.patch.object(self.coh.subprocess, "Popen", side_effect=_fake_popen),
+                mock.patch.object(self.coh, "_http_get_json", return_value=(200, {"status": "ok"})),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = self.coh.main(["serve", "--preset", "9b", "--daemon"])
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(popen_argv[0], "systemd-inhibit")
+            self.assertEqual((state_dir / "server.pid").read_text().strip(), "2222")
+            meta = json.loads((state_dir / "server.json").read_text())
+            self.assertEqual(meta["pid"], 2222)
+
+
 class CohercerInstallDoctorStatusChatTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -1419,6 +1571,7 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
         *,
         gtt_free_bytes: int = int(10.0 * GIB),
         systemd_available: bool = True,
+        inhibit_available: bool = False,
     ) -> tuple[int, dict, str]:
         hdr = self._fixture(fixture_name)
         out, err = io.StringIO(), io.StringIO()
@@ -1444,6 +1597,9 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
                 ),
                 mock.patch.object(
                     self.coh, "probe_systemd_run", return_value=systemd_available
+                ),
+                mock.patch.object(
+                    self.coh, "probe_systemd_inhibit", return_value=inhibit_available
                 ),
                 mock.patch.object(
                     self.coh,
@@ -1500,6 +1656,7 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
                 with (
                     mock.patch.object(self.coh, "read_mem_available_bytes", return_value=20 * GIB),
                     mock.patch.object(self.coh, "probe_systemd_run", return_value=True),
+                    mock.patch.object(self.coh, "probe_systemd_inhibit", return_value=False),
                     mock.patch.object(
                         self.coh, "select_serve_toolchain",
                         return_value=(Path("llama-server"), Path("/repo/build/libggml-xdna.so")),
@@ -1524,6 +1681,7 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
             with (
                 mock.patch.object(self.coh, "read_mem_available_bytes", return_value=int(12.5 * GIB)),
                 mock.patch.object(self.coh, "probe_systemd_run", return_value=True),
+                mock.patch.object(self.coh, "probe_systemd_inhibit", return_value=False),
                 mock.patch.object(
                     self.coh, "select_serve_toolchain",
                     return_value=(Path("llama-server"), Path("/repo/build/libggml-xdna.so")),
@@ -1542,6 +1700,7 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
             with (
                 mock.patch.object(self.coh, "read_mem_available_bytes", return_value=int(12.5 * GIB)),
                 mock.patch.object(self.coh, "probe_systemd_run", return_value=True),
+                mock.patch.object(self.coh, "probe_systemd_inhibit", return_value=False),
                 mock.patch.object(
                     self.coh, "select_serve_toolchain",
                     return_value=(Path("llama-server"), Path("/repo/build/libggml-xdna.so")),
