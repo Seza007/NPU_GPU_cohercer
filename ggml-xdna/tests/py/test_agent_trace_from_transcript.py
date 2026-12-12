@@ -223,6 +223,29 @@ class RedactionHardeningTests(_Base):
             self.assertNotIn(leaked, out)
         self.assertIn("<PRIVATE-KEY-BLOCK>", out)
 
+    def test_ordinary_code_identifiers_survive(self) -> None:
+        code = (
+            "tokens = tokenize(x)\n"
+            "def password_hash(value):\n"
+            "    token_count = len(tokens)\n"
+            "secret_sauce = compute_secret(seed)\n"
+            "the token budget is large\n"
+        )
+        self.assertEqual(self.ft.redact_text(code, home="/nohome"), code)
+
+    def test_quoted_literal_and_env_secrets_redacted(self) -> None:
+        out = self.ft.redact_text(
+            'db_password = "hunter2hunter2"\nGITHUB_TOKEN: abcdef123456\n', home="/nohome"
+        )
+        self.assertNotIn("hunter2hunter2", out)
+        self.assertNotIn("abcdef123456", out)
+
+    def test_dict_tool_result_is_capped(self) -> None:
+        big = {"data": "x" * (self.ft._FLATTEN_CAP_CHARS + 10)}
+        self.assertLessEqual(len(self.ft._tool_result_text({"content": big})), self.ft._FLATTEN_CAP_CHARS)
+        big_text = {"text": "y" * (self.ft._FLATTEN_CAP_CHARS + 10)}
+        self.assertLessEqual(len(self.ft._tool_result_text({"content": big_text})), self.ft._FLATTEN_CAP_CHARS)
+
     def test_unterminated_pem_block_is_redacted_to_end(self) -> None:
         out = self.ft.redact_text("x\n-----BEGIN RSA PRIVATE KEY-----\nshort\n", home="/nohome")
         self.assertNotIn("short", out)

@@ -76,10 +76,25 @@ _SECRET_PATTERNS = (
 _PEM_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\Z)", re.DOTALL
 )
-_BEARER_RE = re.compile(r"(?i)\b(bearer|token|authorization:)\s+[A-Za-z0-9._~+/=-]{8,}")
-_ASSIGNED_SECRET_RE = re.compile(
-    r"(?i)\b([A-Z0-9_]*(?:api[_-]?key|secret|password|passwd|token)[A-Z0-9_]*)"
-    r"(\s*[:=]\s*)[\"']?[^\s\"']{6,}"
+_BEARER_RE = re.compile(
+    r"(?i)\b(bearer|authorization:(?:\s*bearer)?)\s+[A-Za-z0-9._~+/=-]{8,}"
+)
+# Env-style names (API_KEY=..., GITHUB_TOKEN: ...) redact any value; ordinary
+# lowercase identifiers (tokens = tokenize(x), password_hash(...)) only when
+# assigned a quoted string literal, so code the n-gram test needs survives.
+_ENV_SECRET_RE = re.compile(
+    r"\b([A-Z0-9_]*(?:API_?KEY|SECRET|PASSWORD|PASSWD|TOKEN)[A-Z0-9_]*)(\s*[:=]\s*)[^\s,;]{6,}"
+)
+# Config-style unquoted values (``password: p4ss!x``, ``api_key=ab12cd34``):
+# the value must contain a digit or symbol and no call/punctuation, so
+# ``tokens = tokenize(x)`` and ``n = len(tokens)`` are left alone.
+_CONFIG_SECRET_RE = re.compile(
+    r"(?i)\b([a-z0-9_]*(?:api_?key|secret|password|passwd|token)[a-z0-9_]*)"
+    r"(\s*[:=]\s*)(?=[^\s(),;]*[0-9!@#$%^&*])[^\s(),;\"']{6,}(?![\w(])"
+)
+_LITERAL_SECRET_RE = re.compile(
+    r"(?i)\b([a-z0-9_]*(?:api_?key|secret|password|passwd|token)[a-z0-9_]*)"
+    r"(\s*[:=]\s*)(\"[^\"\n]{6,}\"|'[^'\n]{6,}')"
 )
 _HEX_RE = re.compile(r"(?<![A-Za-z0-9])[0-9A-Fa-f]{33,}(?![A-Za-z0-9])")
 _BASE64_RE = re.compile(
@@ -157,9 +172,9 @@ def _tool_result_text(block: dict[str, Any]) -> str:
         return "\n".join(parts)[:_FLATTEN_CAP_CHARS]
     if isinstance(content, dict):
         if isinstance(content.get("text"), str):
-            return content["text"]
-        return json.dumps(content, ensure_ascii=False, sort_keys=True)
-    return "" if content is None else str(content)
+            return content["text"][:_FLATTEN_CAP_CHARS]
+        return json.dumps(content, ensure_ascii=False, sort_keys=True)[:_FLATTEN_CAP_CHARS]
+    return "" if content is None else str(content)[:_FLATTEN_CAP_CHARS]
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -291,7 +306,9 @@ def redact_text(text: str, *, home: str | None = None) -> str:
     text = _PEM_RE.sub("<PRIVATE-KEY-BLOCK>", text)
     text = _EMAIL_RE.sub("<EMAIL>", text)
     text = _BEARER_RE.sub(lambda m: f"{m.group(1)} <SECRET>", text)
-    text = _ASSIGNED_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}<SECRET>", text)
+    text = _ENV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}<SECRET>", text)
+    text = _CONFIG_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}<SECRET>", text)
+    text = _LITERAL_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}<SECRET>", text)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub("<SECRET>", text)
     text = _HEX_RE.sub("<SECRET>", text)
