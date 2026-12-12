@@ -627,7 +627,7 @@ class PreflightCliTests(_Base):
         model = str(self._model())
         notice = "llama_tree=qwen4: fallback notice"
 
-        def fake_select(preset, repo_root, notices=None):
+        def fake_select(preset, repo_root, notices=None, load_xdna=None):
             if notices is not None:
                 notices.append(notice)
             return Path("llama-server"), Path("libggml-xdna.so")

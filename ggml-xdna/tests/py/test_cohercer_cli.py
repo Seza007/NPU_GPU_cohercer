@@ -1281,6 +1281,96 @@ class V3PresetAndRoutingTests(unittest.TestCase):
                 self.assertEqual(server, home / "llama.cpp" / "build" / "bin" / "llama-server")
                 self.assertEqual(backend, Path("/custom/libggml-xdna.so"))
 
+    @staticmethod
+    def _install_tree(home: Path, name: str) -> None:
+        bin_dir = home / name / "build" / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "llama-server").write_text("")
+
+    @staticmethod
+    def _install_plugin(repo: Path, build_dir: str) -> None:
+        plugin_dir = repo / "ggml-xdna" / build_dir
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "libggml-xdna.so").write_text("")
+
+    def test_dense_xdna_presets_use_the_inkling_tree_and_build_v3_plugin(self) -> None:
+        for key in ("27b", "9b-npu"):
+            preset = self.coh.PRESETS[key]
+            self.assertEqual(preset["llama_tree"], "inkling", key)
+            self.assertTrue(preset["llama_tree_xdna_only"], key)
+        with tempfile.TemporaryDirectory(prefix="cohercer_dense_trees_") as td:
+            home, repo = Path(td) / "home", Path(td) / "repo"
+            self._install_tree(home, "llama.cpp-inkling")
+            self._install_tree(home, "llama.cpp")
+            self._install_plugin(repo, "build-v3")
+            self._install_plugin(repo, "build")
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                for key in ("27b", "9b-npu"):
+                    notices: list[str] = []
+                    server, backend = self.coh.select_serve_toolchain(
+                        self.coh.PRESETS[key], repo, notices=notices, load_xdna=True
+                    )
+                    self.assertEqual(
+                        server,
+                        home / "llama.cpp-inkling" / "build" / "bin" / "llama-server",
+                        key,
+                    )
+                    self.assertEqual(
+                        backend, repo / "ggml-xdna" / "build-v3" / "libggml-xdna.so", key
+                    )
+                    self.assertEqual(notices, [], key)
+
+    def test_dense_xdna_env_overrides_win_over_the_inkling_tree(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_dense_env_") as td:
+            home, repo = Path(td) / "home", Path(td) / "repo"
+            self._install_tree(home, "llama.cpp")
+            repo.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {
+                "HOME": str(home),
+                "LLAMA_CPP_DIR": str(home / "llama.cpp"),
+                "GGML_BACKEND_PATH": "/custom/libggml-xdna.so",
+            }):
+                notices: list[str] = []
+                server, backend = self.coh.select_serve_toolchain(
+                    self.coh.PRESETS["27b"], repo, notices=notices, load_xdna=True
+                )
+            self.assertEqual(server, home / "llama.cpp" / "build" / "bin" / "llama-server")
+            self.assertEqual(backend, Path("/custom/libggml-xdna.so"))
+            self.assertEqual(notices, [])
+
+    def test_dense_xdna_missing_build_v3_falls_back_with_a_notice(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_dense_fb_") as td:
+            home, repo = Path(td) / "home", Path(td) / "repo"
+            self._install_tree(home, "llama.cpp-inkling")
+            self._install_tree(home, "llama.cpp")
+            self._install_plugin(repo, "build")
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                notices: list[str] = []
+                server, backend = self.coh.select_serve_toolchain(
+                    self.coh.PRESETS["27b"], repo, notices=notices, load_xdna=True
+                )
+            self.assertEqual(server, home / "llama.cpp" / "build" / "bin" / "llama-server")
+            self.assertEqual(backend, repo / "ggml-xdna" / "build" / "libggml-xdna.so")
+            self.assertTrue(any("llama_tree=inkling" in n for n in notices), notices)
+            self.assertTrue(any("build-v3" in n for n in notices), notices)
+            self.assertTrue(any("falling back" in n for n in notices), notices)
+
+    def test_dense_27b_no_xdna_keeps_the_default_tree_and_plugin(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cohercer_dense_noxdna_") as td:
+            home, repo = Path(td) / "home", Path(td) / "repo"
+            self._install_tree(home, "llama.cpp-inkling")
+            self._install_tree(home, "llama.cpp")
+            self._install_plugin(repo, "build-v3")
+            self._install_plugin(repo, "build")
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                notices: list[str] = []
+                server, backend = self.coh.select_serve_toolchain(
+                    self.coh.PRESETS["27b"], repo, notices=notices, load_xdna=False
+                )
+            self.assertEqual(server, home / "llama.cpp" / "build" / "bin" / "llama-server")
+            self.assertEqual(backend, repo / "ggml-xdna" / "build" / "libggml-xdna.so")
+            self.assertEqual(notices, [])
+
 
 class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
     """WP-W1 dry-run contracts for 27B/9B, Inkling, Qwen4, Rule 6 guard, and globs."""

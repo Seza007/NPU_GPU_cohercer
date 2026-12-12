@@ -55,6 +55,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "kv_type": "q8_0",
         "alias": "qwen3.8-27b",
         "moe": False,
+        "llama_tree": "inkling",
+        "llama_tree_xdna_only": True,
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
         # WP-O5: KV slot persistence stays off until K-S1 passes.
@@ -92,6 +94,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "alias": "qwen3.5-9b",
         "moe": False,
         "xdna": True,
+        "llama_tree": "inkling",
+        "llama_tree_xdna_only": True,
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
         "slot_dir": None,
@@ -518,13 +522,18 @@ def select_serve_toolchain(
     preset: dict[str, Any] | None,
     repo_root: Path,
     notices: list[str] | None = None,
+    load_xdna: bool | None = None,
 ) -> tuple[Path | None, Path]:
     """Return (llama-server, backend .so) for serving; the pair must share a backend API.
 
     ``llama_tree`` selects the checkout: ``inkling`` → ~/llama.cpp-inkling and
     ``qwen4`` → ~/llama.cpp-qwen4, both with ggml-xdna/build-v3. A ``qwen4``
     tree without a built llama-server falls back to the inkling tree with a
-    notice. LLAMA_CPP_DIR and GGML_BACKEND_PATH still override either half.
+    notice. A preset with ``llama_tree_xdna_only`` requests its tree only while
+    ggml-xdna loads (``load_xdna``): a ``--no-xdna`` run keeps the default tree,
+    and a missing inkling tree or build-v3 plugin falls back to the default
+    tree and plugin with a notice. LLAMA_CPP_DIR and GGML_BACKEND_PATH still
+    override either half.
     """
     llama_dir: Path | None = None
     backend_so = discover_backend_so(repo_root=repo_root)
@@ -535,6 +544,8 @@ def select_serve_toolchain(
     tree = str(preset.get("llama_tree") or "") if preset else ""
     if preset and preset.get("name") == "inkling":
         tree = "inkling"
+    if tree and load_xdna is False and preset and preset.get("llama_tree_xdna_only"):
+        tree = ""
     if tree == "qwen4" and not (qwen4_dir / "build" / "bin" / "llama-server").is_file():
         if notices is not None:
             notices.append(
@@ -542,16 +553,31 @@ def select_serve_toolchain(
                 "falling back to the inkling tree (~/llama.cpp-inkling)"
             )
         tree = "inkling"
+    v3_backend = repo_root / "ggml-xdna" / "build-v3" / "libggml-xdna.so"
+    if tree == "inkling" and preset and preset.get("llama_tree_xdna_only"):
+        missing: list[str] = []
+        if not env_llama and not (inkling_dir / "build" / "bin" / "llama-server").is_file():
+            missing.append("~/llama.cpp-inkling/build/bin/llama-server")
+        if not env_backend and not v3_backend.is_file():
+            missing.append("ggml-xdna/build-v3/libggml-xdna.so")
+        if missing:
+            if notices is not None:
+                notices.append(
+                    f"llama_tree=inkling requested but {' and '.join(missing)} "
+                    f"{'are' if len(missing) > 1 else 'is'} missing; falling back to the default "
+                    "llama.cpp tree and ggml-xdna/build plugin"
+                )
+            tree = ""
     if tree == "qwen4":
         if not env_llama:
             llama_dir = qwen4_dir
         if not env_backend:
-            backend_so = repo_root / "ggml-xdna" / "build-v3" / "libggml-xdna.so"
+            backend_so = v3_backend
     elif tree == "inkling" and (inkling_dir / "build" / "bin" / "llama-server").is_file():
         if not env_llama:
             llama_dir = inkling_dir
         if not env_backend:
-            backend_so = repo_root / "ggml-xdna" / "build-v3" / "libggml-xdna.so"
+            backend_so = v3_backend
     return discover_llama_binary("llama-server", repo_root=repo_root, llama_dir=llama_dir), backend_so
 
 
@@ -4486,8 +4512,13 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     batch = getattr(args, "batch", None)
     if batch is None:
         batch = int(preset["batch"]) if preset and preset.get("batch") is not None else 2048
+    # Model the same backend choice serve makes: --no-xdna and the preset's xdna
+    # key turn it off, otherwise the selected plugin must exist and not be disabled.
+    xdna_wanted = not args.no_xdna and not (preset and preset.get("xdna") is False)
     toolchain_notices: list[str] = []
-    server, backend_so = select_serve_toolchain(preset, get_repo_root(), notices=toolchain_notices)
+    server, backend_so = select_serve_toolchain(
+        preset, get_repo_root(), notices=toolchain_notices, load_xdna=xdna_wanted
+    )
     if args.assume_vulkan_nvfp4_scale:
         capable, reason = True, "--assume-vulkan-nvfp4-scale"
     else:
@@ -4497,7 +4528,6 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         capable, reason = probe_vulkan_nvfp4_scale(server)
     # Model the same backend choice serve makes: --no-xdna and the preset's xdna
     # key turn it off, otherwise the selected plugin must exist and not be disabled.
-    xdna_wanted = not args.no_xdna and not (preset and preset.get("xdna") is False)
     xdna = xdna_wanted and xdna_backend_active(backend_so)
     load_mode = str(preset.get("load_mode", "auto")) if preset else "auto"
     lazy_mode = str(preset.get("lazy_mode", "auto")) if preset else "auto"
@@ -4814,7 +4844,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
             f"--mtp appends {MTP_SPEC_TYPE} to the passthrough --spec-type list "
             f"({', '.join(mtp_plan.spec_types)}); llama-server accumulates types, so both run."
         )
-    llama_server, backend_so = select_serve_toolchain(preset, repo_root, notices=notices)
+    llama_server, backend_so = select_serve_toolchain(
+        preset, repo_root, notices=notices, load_xdna=load_xdna
+    )
     moe_mode = is_moe_model_mode(preset, model_path)
     user_no_host = _extra_has_flag(args.extra_arg, "--no-host") or _llama_env_truthy(
         os.environ.get("LLAMA_ARG_NO_HOST")
