@@ -82,7 +82,7 @@ class SlotDirSafetyTests(unittest.TestCase):
             self.assertIn("slot_dir", preset, key)
             self.assertIsNone(preset["slot_dir"], key)
         self.assertEqual(self.coh.PRESETS["qwen4-35b"]["ctx_checkpoints"], 32)
-        self.assertEqual(self.coh.PRESETS["27b"]["ctx_checkpoints"], 2)
+        self.assertEqual(self.coh.PRESETS["27b"]["ctx_checkpoints"], 1)
         for key in ("9b", "9b-npu"):
             self.assertEqual(self.coh.PRESETS[key]["ctx_checkpoints"], 8, key)
         self.assertIsNone(self.coh.PRESETS["inkling"].get("ctx_checkpoints"))
@@ -476,7 +476,7 @@ class SlotArgvAndServeTests(unittest.TestCase):
         self.assertTrue(_has_pair(plan["argv"], "--slot-save-path", str(target.resolve())))
         # 27b pins a small checkpoint count (each ~150 MiB) and always emits it.
         self.assertEqual(plan["argv"].count("--ctx-checkpoints"), 1)
-        self.assertTrue(_has_pair(plan["argv"], "--ctx-checkpoints", "2"))
+        self.assertTrue(_has_pair(plan["argv"], "--ctx-checkpoints", "1"))
 
 
 class SlotSaveRestoreTests(unittest.TestCase):

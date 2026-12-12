@@ -184,7 +184,7 @@ class PromptCacheResolutionTests(unittest.TestCase):
 
     def test_preset_defaults(self) -> None:
         for key, expected in (
-            ("qwen4-35b", 1024),
+            ("qwen4-35b", 512),
             ("inkling", 1024),
             ("27b", 0),
             ("9b", 512),

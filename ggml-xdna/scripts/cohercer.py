@@ -63,11 +63,12 @@ PRESETS: dict[str, dict[str, Any]] = {
         # to 8192 MiB, which does not fit a dense preset beside its weights.
         # 27b min MemAvailable was 2.1-2.5 GiB at ngl 36 / ctx 4096 (2026-12-12),
         # and the launch-guard floor has <0.5 GiB slack, so the host prompt
-        # cache is off and only two context checkpoints are kept.
+        # cache is off and a single context checkpoint is kept.
         "cache_ram_mib": 0,
         # Each 27b context checkpoint is ~150 MiB (recurrent state); the
-        # upstream 32 would hold 4.7 GiB. Always emitted by cohercer.
-        "ctx_checkpoints": 2,
+        # upstream 32 would hold 4.7 GiB, and 2 still left the launch-guard
+        # floor 0.11 GiB short at 19 GiB free. Always emitted by cohercer.
+        "ctx_checkpoints": 1,
         # WP-O5: KV slot persistence stays off until K-S1 passes.
         "slot_dir": None,
         # WP-L1a: MTP/NextN speculative decoding with the draft block's expert
@@ -177,7 +178,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "alias": "qwen4-35b-a3b",
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
-        "cache_ram_mib": 1024,
+        "cache_ram_mib": 512,  # 1024 left qwen4 N=11 0.14 GiB under the launch-guard floor at 19 GiB free (2026-12-12)
         # WP-L4a: None keeps --n-cpu-moe first-N placement; a spec like "10-21"
         # selects an explicit expert-layer set and emits -ot instead.
         "cpu_moe_layers": None,
