@@ -330,11 +330,19 @@ def _design(A, B, C, dtype, M, N, K, cols, m_core, n_core, fast_math=False):
                     c_tap = TensorAccessPattern((M, N), (rb * rows * m) * N + g * n_core,
                                                 [rows * m, n_core], [N, 1])
                     C_hs[col].drain(cc, tap=c_tap, wait=True, group=tg)
+                    # Every A/B push occupies a shim MM2S task-queue slot (depth 4) until a
+                    # completion token retires it. Unawaited fills never retire, so mlir-aie
+                    # inserts v0.1 MASKPOLL queue-space waits, which amdxdna rejects ("Unsupported
+                    # op 4"). Await the LAST fill of each channel per step: tokens retire in order,
+                    # so that retires the whole step. With TaskGroup depth 2 at most
+                    # 2 steps * 2 taps = 4 pushes are outstanding per channel.
                     if col < n_shim_a:
-                        for t in a_taps(rb, col):
-                            A_hs[col].fill(a, tap=t, group=tg)
-                    for t in b_taps(g):
-                        B_hs[col].fill(b, tap=t, group=tg)
+                        ats = a_taps(rb, col)
+                        for ti, t in enumerate(ats):
+                            A_hs[col].fill(a, tap=t, group=tg, wait=(ti == len(ats) - 1))
+                    bts = b_taps(g)
+                    for ti, t in enumerate(bts):
+                        B_hs[col].fill(b, tap=t, group=tg, wait=(ti == len(bts) - 1))
 
     rt = Runtime(sequence, [A, B, C, A_prods, B_prods, C_conses])
     return Program(iron.get_current_device(), rt, workers=flat_workers).resolve_program()
