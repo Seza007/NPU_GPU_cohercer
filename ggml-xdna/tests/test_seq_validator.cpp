@@ -980,6 +980,8 @@ static void test_accumulate_c_cache_isolation(const fs::path & cache, const fs::
 //   OP_WRITE      (0)   6 words : hdr, pad, RegOff.lo, RegOff.hi, Value, Size(=24)
 //   OP_BLOCKWRITE (1)   4 words + payload : hdr, pad, RegOff, Size, data...
 //   OP_MASKWRITE  (3)   7 words : hdr, pad, RegOff.lo, RegOff.hi, Value, Mask, Size(=28)
+//   OP_MASKPOLL   (4)   7 words : same layout as MASKWRITE (a read/poll)
+//   OP_NOOP       (5)   1 word
 //   OP_TCT        (128) 4 words : hdr, Size(=16), dir | row<<8 | col<<16,
 //                                 row_num<<8 | col_num<<16 | channel<<24
 //   OP_DDR_PATCH  (129) 12 words: hdr, Size(=48), 4 reserved, RegAddr(u64),
@@ -995,11 +997,14 @@ constexpr uint32_t HDR_W0           = 0x06040100u; // major 0, minor 1, DevGen 4
 constexpr uint32_t OP_WRITE         = 0;
 constexpr uint32_t OP_BLOCKWRITE    = 1;
 constexpr uint32_t OP_MASKWRITE     = 3;
+constexpr uint32_t OP_MASKPOLL      = 4;
+constexpr uint32_t OP_NOOP          = 5;
 constexpr uint32_t OP_TCT           = 128;
 constexpr uint32_t OP_DDR_PATCH     = 129;
 constexpr uint32_t BLOCK_HDR_WORDS  = 4; // hdr, pad, RegOff, Size
 constexpr uint32_t WRITE_WORDS      = 6;
 constexpr uint32_t MASK_WORDS       = 7;
+constexpr uint32_t NOOP_WORDS       = 1;
 constexpr uint32_t TCT_WORDS        = 4;
 constexpr uint32_t PATCH_WORDS      = 12;
 constexpr uint32_t BD_BASE          = 0x1D000;
@@ -1034,6 +1039,14 @@ struct V01Stream {
     }
     void maskwrite(uint32_t col, uint32_t reg, uint32_t value, uint32_t mask) {
         w.insert(w.end(), { v01::OP_MASKWRITE | (col << 8), 0u, reg, 0u, value, mask, v01::MASK_WORDS * 4 });
+        ++ops;
+    }
+    void maskpoll(uint32_t col, uint32_t reg, uint32_t value, uint32_t mask) {
+        w.insert(w.end(), { v01::OP_MASKPOLL | (col << 8), 0u, reg, 0u, value, mask, v01::MASK_WORDS * 4 });
+        ++ops;
+    }
+    void noop() {
+        w.push_back(v01::OP_NOOP);
         ++ops;
     }
     void tct(uint32_t col, uint32_t dir, uint32_t chan) {
@@ -1104,7 +1117,7 @@ static const V01Op * find_v01_op(const std::vector<V01Op> & ops, uint32_t op, in
 // Valid v0.1 stream: A(2048 B, arg 0) + B(1024 B, arg 1 @ +2048) read over MM2S,
 // C(4096 B, arg 2) written over S2MM. A and C tasks issue tokens and are retired
 // by OP_TCT; B is a non-token task, as real IRON bundles emit.
-static std::vector<uint32_t> make_v01_good() {
+static std::vector<uint32_t> make_v01_good(bool with_poll = false) {
     V01Stream s;
     const uint32_t a_payload[8] = { 512, 0, 0, 64, 64, 64, 1, v01::BD_VALID };
     const uint32_t b_payload[8] = { 256, 0, 0, 32, 32, 32, 1, v01::BD_VALID };
@@ -1123,6 +1136,12 @@ static std::vector<uint32_t> make_v01_good() {
     s.write32(0, v01::Q_MM2S_0, 1);                  // B, no token
     s.write32(0, v01::Q_S2MM_0, v01::Q_TOKEN | 2);   // C token
     s.tct(0, 0, 0);                                  // await S2MM0 on col 0
+    if (with_poll) {
+        // A status poll is a read: it must not count as a write on the register.
+        // Same shape as the real q6k 27b bundle: MM2S_0 status, mask bit 22, value 0.
+        s.maskpoll(0, 0x1D228, 0u, 0x00400000u);
+        s.noop();
+    }
     s.finish();
     return s.w;
 }
@@ -1180,6 +1199,71 @@ static void test_v01_synthetic_valid() {
     v1[0] = 0x00040001u | (6u << 24); // major 1, minor 0 -> not v0.1
     const XdnaBdValidationResult rv1 = validate_v01(v1);
     CHECK(!rv1.v01, "v1.0 header misdetected as v0.1");
+}
+
+// A MASKPOLL (opcode 4) is a read/poll with the MASKWRITE layout. The v0.1
+// validator must accept it (it was falling through to the unknown-opcode
+// branch and rejecting real 27b T1 bundles) without treating it as a register
+// write, and must still enforce its Size word and column bound.
+static void test_v01_maskpoll() {
+    std::printf("  v0.1 MASKPOLL op\n");
+    const std::vector<uint32_t> good = make_v01_good(true);
+    CHECK(good[0] == v01::HDR_W0, "poll fixture header 0x%08x", good[0]);
+    CHECK(good[3] == good.size() * 4, "poll fixture TxnSize %u != %zu words", good[3], good.size());
+
+    const size_t poll_off = good.size() - v01::MASK_WORDS - v01::NOOP_WORDS; // poll, then NOOP, then finish()
+    CHECK(good.back() == v01::OP_NOOP, "fixture tail is not NOOP: 0x%08x", good.back());
+    CHECK((good[poll_off] & 0xFFu) == v01::OP_MASKPOLL, "fixture tail opcode %u != MASKPOLL",
+          good[poll_off] & 0xFFu);
+
+    // A v0.1 stream containing one MASKPOLL validates OK.
+    const XdnaBdValidationResult r = validate_v01(good);
+    CHECK(r.ok, "MASKPOLL stream rejected: %s", r.error_msg.c_str());
+    CHECK(r.v01, "MASKPOLL stream not flagged v01");
+
+    // A MASKPOLL whose Size word is not 28 is corrupt.
+    {
+        std::vector<uint32_t> w = good;
+        w[poll_off + 6] = v01::MASK_WORDS * 4 - 4; // 24
+        const XdnaBdValidationResult rb = validate_v01(w);
+        CHECK(!rb.ok && contains(rb.error_msg, "corrupt MASKPOLL"), "MASKPOLL Size=24 accepted: %s",
+              rb.error_msg.c_str());
+        std::printf("  gate v0.1 MASKPOLL Size=24 -> %s\n", rb.error_msg.c_str());
+    }
+
+    // Polls on write-only targets (BD config word, task queue) or on a non-shim row are rejected.
+    {
+        const uint32_t bad_regs[] = { v01::BD_BASE, v01::Q_MM2S_0, (1u << 20) | 0x1D228u, 0x1D230u };
+        for (uint32_t reg : bad_regs) {
+            std::vector<uint32_t> w = good;
+            w[poll_off + 2] = reg;
+            const XdnaBdValidationResult rr = validate_v01(w);
+            CHECK(!rr.ok && contains(rr.error_msg, "not a ShimDMA channel status register"),
+                  "MASKPOLL reg 0x%x accepted: %s", reg, rr.error_msg.c_str());
+        }
+        std::printf("  gate v0.1 MASKPOLL on BD/queue/non-shim register -> rejected\n");
+    }
+
+    // An impossible condition (value bits outside mask) is rejected.
+    {
+        std::vector<uint32_t> w = good;
+        w[poll_off + 4] = 0x1u; // mask is 0x00400000
+        const XdnaBdValidationResult ri = validate_v01(w);
+        CHECK(!ri.ok && contains(ri.error_msg, "can never match"), "impossible MASKPOLL accepted: %s",
+              ri.error_msg.c_str());
+        std::printf("  gate v0.1 MASKPOLL impossible -> %s\n", ri.error_msg.c_str());
+    }
+
+    // A MASKPOLL targeting column >= NumCols is rejected.
+    {
+        std::vector<uint32_t> w = good;
+        w[poll_off + 2] = 9u << 25; // RegOff column 9 >= NumCols (8)
+        w[poll_off + 3] = 0;
+        const XdnaBdValidationResult rc = validate_v01(w);
+        CHECK(!rc.ok && contains(rc.error_msg, "MASKPOLL targets column index 9"), "MASKPOLL col 9 accepted: %s",
+              rc.error_msg.c_str());
+        std::printf("  gate v0.1 MASKPOLL col 9 -> %s\n", rc.error_msg.c_str());
+    }
 }
 
 // Golden read-only check against the real mlir-aie 1.4.5 bundles in the kernel
@@ -1370,7 +1454,7 @@ static void test_v01_negative() {
     // (7) Unsupported opcode in a v0.1 stream.
     {
         std::vector<uint32_t> w = good;
-        w[ops[0].off] = (w[ops[0].off] & ~0xFFu) | 0x05u; // OP_NOOP is not part of v0.1
+        w[ops[0].off] = (w[ops[0].off] & ~0xFFu) | 0x02u; // BLOCKSET (2) is not implemented
         const XdnaBdValidationResult r = validate_v01(w);
         CHECK(!r.ok && contains(r.error_msg, "unknown transaction opcode"), "(7) bad opcode: %s",
               r.error_msg.c_str());
@@ -1477,6 +1561,7 @@ int main() {
 
     // mlir-aie 1.4.5 (XAie_TxnHeader v0.1) stream validation.
     test_v01_synthetic_valid();
+    test_v01_maskpoll();
     test_v01_cache_golden();
     test_v01_negative();
     std::printf("  mlir-aie v0.1 stream validation: done\n");

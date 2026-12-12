@@ -63,6 +63,8 @@
 //   OP_WRITE      (0)   6 words : hdr, pad, RegOff.lo, RegOff.hi, Value, Size(=24)
 //   OP_BLOCKWRITE (1)   4 words + payload : hdr, pad, RegOff, Size(bytes incl. hdr), data...
 //   OP_MASKWRITE  (3)   7 words : hdr, pad, RegOff.lo, RegOff.hi, Value, Mask, Size(=28)
+//   OP_MASKPOLL   (4)   7 words : same layout as MASKWRITE (a read/poll, not a write)
+//   OP_NOOP       (5)   1 word
 //   OP_TCT        (128) 4 words : hdr, Size(=16), dir | row << 8 | col << 16,
 //                                 row_num << 8 | col_num << 16 | channel << 24
 //   OP_DDR_PATCH  (129) 12 words: hdr, Size(=48), 4 reserved, RegAddr (u64),
@@ -164,6 +166,11 @@ constexpr uint32_t SHIM_NUM_BDS         = 16;
 constexpr uint32_t SHIM_BD_WORDS        = 8;
 constexpr uint32_t BD_VALID_BIT         = 1u << 25;
 
+// ShimDMA channel status registers (aie-rt xaiemlgbl_params.h NOC_MODULE_DMA_*_STATUS_*):
+// S2MM_0 0x1D220, S2MM_1 0x1D224, MM2S_0 0x1D228, MM2S_1 0x1D22C. Hardware updates them,
+// so they are the only registers a v0.1 MASKPOLL may wait on.
+constexpr uint32_t SHIM_DMA_STATUS_FIRST = 0x1D220;
+constexpr uint32_t SHIM_DMA_STATUS_LAST  = 0x1D22C;
 constexpr uint32_t Q_S2MM_0             = 0x1D204;
 constexpr uint32_t Q_S2MM_1             = 0x1D20C;
 constexpr uint32_t Q_MM2S_0             = 0x1D214;
@@ -852,6 +859,34 @@ private:
             const uint64_t reg = uint64_t(w_[off + 2]) | (uint64_t(w_[off + 3]) << 32);
             return on_reg_write(reg, w_[off + 4], w_[off + 5], "MASKWRITE");
         }
+        case txn::OP_MASKPOLL: {
+            pkt = txn::MASK_WORDS;
+            if (!need(off, pkt, idx, op)) return false;
+            if (w_[off + 6] != txn::MASK_WORDS * 4) {
+                return fail(fmt_str("corrupt MASKPOLL op %u: Size=%u", idx, w_[off + 6]));
+            }
+            const uint64_t reg = uint64_t(w_[off + 2]) | (uint64_t(w_[off + 3]) << 32);
+            // A poll is a read: it must not register a write on the target register.
+            if (!check_col(reg >> txn::COL_SHIFT, "MASKPOLL")) return false;
+            // A poll that can never succeed stalls the transaction until the host
+            // dispatch timeout forces fault recovery. Allow only ShimDMA channel status
+            // registers (hardware-updated) and satisfiable conditions.
+            const uint32_t row      = uint32_t(reg >> txn::ROW_SHIFT) & txn::ROW_MASK;
+            const uint32_t tile_reg = uint32_t(reg) & txn::TILE_REG_MASK;
+            if (row != 0 || tile_reg < txn::SHIM_DMA_STATUS_FIRST || tile_reg > txn::SHIM_DMA_STATUS_LAST ||
+                (tile_reg - txn::SHIM_DMA_STATUS_FIRST) % 4 != 0) {
+                return fail(fmt_str("MASKPOLL op %u: row %u register 0x%x is not a ShimDMA channel status register",
+                                    idx, row, tile_reg));
+            }
+            if ((w_[off + 4] & ~w_[off + 5]) != 0) {
+                return fail(fmt_str("MASKPOLL op %u: value 0x%08x has bits outside mask 0x%08x and can never match",
+                                    idx, w_[off + 4], w_[off + 5]));
+            }
+            return true;
+        }
+        case txn::OP_NOOP:
+            pkt = txn::NOOP_WORDS;
+            return true;
         case txn::OP_TCT: {
             pkt = V01_TCT_WORDS;
             if (!need(off, pkt, idx, op)) return false;
