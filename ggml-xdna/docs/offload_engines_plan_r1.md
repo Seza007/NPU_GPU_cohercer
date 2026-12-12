@@ -568,7 +568,7 @@ Raw result directories are gitignored. The four committed notes below contain th
 | Queue row | Result | Decision / ranking change |
 |---|---|---|
 | 3 — K-W1 rerun | Warm-range read completed in 7.31 s (2.54 GiB), below 12 s; peak scope memory 6.02 GiB below MemoryHigh 6.75 GiB; first tg 99.3% of warm steady state. Major faults were 4,125 (27.1% of A), above the registered 10% ceiling; logs do not identify their mappings. | Warm-up now works as an opt-in mechanism. Full original pass gate remains partial pending mapping-level fault attribution or a refined criterion. [Note](notes/2026-12-12-KW1-rerun.md). |
-| 9 + 9b — WP-L1b/K-C2 and determinism control | Matched-N throughput evidence: MTP 1.12× at K=1 and 1.24× at K=3, ctx 32k. But no-MTP Vulkan launches agreed greedily on only 1/3 prompts, diverging at tokens 81 and 115. | MTP returns to consideration, pending D-M1 with KL/top-1 logits. Greedy agreement is invalid here; `llama-perplexity` has built-in `--kl-divergence`. Pin N with `--n-cpu-moe` for follow-up A/B runs. [Note](notes/2026-12-12-L1b-KC2.md). |
+| 9 + 9b — WP-L1b/K-C2 and determinism control | Provisional throughput ratios: MTP 1.12× at K=1 and 1.24× at K=3 versus the no-MTP r1–r2 mean, ctx 32k; actual matched N is unverified because client summaries omit selected N. Separate no-MTP launches disagreed on 2/3 prompts, diverging at tokens 81 and 115; placement changes were not controlled, so fixed-config nondeterminism is not isolated. | MTP returns to consideration, pending D-M1 with KL/top-1 logits. Greedy agreement is invalid here; `llama-perplexity` has built-in `--kl-divergence`. Pin N with `--n-cpu-moe` for follow-up A/B runs. [Note](notes/2026-12-12-L1b-KC2.md). |
 | 10 — WP-L4b | `iq2_s` layers 10–21 were 0.38% slower in tg128 and 3.90% slower in pp512 than first-N=10. | Retain first-N; no placement ranking change. [Note](notes/2026-12-12-L4b.md). |
 | 12 — WP-L2b | Sample trace proposed 0 n-gram drafts because it had no 24-token repeats; baseline-vs-baseline outputs matched 4/4. | N-gram remains untested, not killed. Get a real agent trace with repeated code/tool output. [Note](notes/2026-12-12-L2b.md). |
 
@@ -578,4 +578,4 @@ Raw result directories are gitignored. The four committed notes below contain th
 
 ### 12.2 Ranking update
 
-MTP is back in play, conditional on D-M1; it is not accepted as a default. N-gram remains untested because no draft was proposed. Warm-up moves from “held for warm_ranges budget/accounting fix” to “mechanism works, strict majflt pass criterion unresolved.” First-N placement remains selected over the tested layer set.
+MTP is back in play, conditional on a pinned-N throughput rerun and D-M1; it is not accepted as a default. N-gram remains untested because no draft was proposed. Warm-up moves from “held for warm_ranges budget/accounting fix” to “mechanism works, strict majflt pass criterion unresolved.” First-N placement remains selected over the tested layer set.
