@@ -136,6 +136,13 @@ constexpr MinNTypeName kMinNTypeNames[] = {
     { GGML_TYPE_F16,  "F16"  },
 };
 
+// Env suffixes for GGML_XDNA_T1_MAX_M_<TYPE>: the dtypes with a T1 (IRON) bundle family.
+constexpr MinNTypeName kMaxMTypeNames[] = {
+    { GGML_TYPE_Q4_K, "Q4K" },
+    { GGML_TYPE_Q5_K, "Q5K" },
+    { GGML_TYPE_Q6_K, "Q6K" },
+};
+
 size_t parse_env_size_mb(const char * val, size_t default_bytes, bool allow_zero) noexcept {
     if (!val || val[0] == '\0') {
         return default_bytes;
@@ -288,6 +295,39 @@ XdnaConfig XdnaConfig::from_env() {
         o.min_n = parsed;
     }
 
+    // Max-M gate: refuse NPU admission when M (token rows) exceeds the limit; 0 = no limit.
+    if (const char * v = std::getenv("GGML_XDNA_T1_MAX_M")) {
+        if (v[0] != '\0') {
+            int32_t parsed = 0;
+            if (parse_env_min_n(v, parsed)) {
+                cfg.max_m = parsed;
+            } else if (cfg.log_level >= static_cast<int32_t>(LogLevel::WARN)) {
+                std::fprintf(stderr,
+                             "[ggml-xdna] invalid GGML_XDNA_T1_MAX_M '%s' (expected 0..1048576); M gate disabled\n",
+                             v);
+            }
+        }
+    }
+    for (const MinNTypeName & e : kMaxMTypeNames) {
+        const std::string name = std::string("GGML_XDNA_T1_MAX_M_") + e.suffix;
+        const char * v = std::getenv(name.c_str());
+        if (!v || v[0] == '\0') {
+            continue;
+        }
+        int32_t parsed = 0;
+        if (!parse_env_min_n(v, parsed)) {
+            if (cfg.log_level >= static_cast<int32_t>(LogLevel::WARN)) {
+                std::fprintf(stderr,
+                             "[ggml-xdna] invalid %s '%s' (expected 0..1048576); override ignored\n",
+                             name.c_str(), v);
+            }
+            continue;
+        }
+        XdnaMaxMOverride & o = cfg.max_m_overrides[cfg.max_m_override_count++];
+        o.type  = e.type;
+        o.max_m = parsed;
+    }
+
     cfg.max_mem_bytes = parse_env_size_mb(std::getenv("GGML_XDNA_MAX_MEM_MB"), 0, false);
     if (cfg.max_mem_bytes == 0) {
         cfg.max_mem_bytes = detect_half_system_mem_bytes();
@@ -360,6 +400,26 @@ XdnaConfig XdnaConfig::from_env() {
             line += suffix;
             line += "=";
             line += std::to_string(o.min_n);
+        }
+        std::fprintf(stderr, "[ggml-xdna] INFO %s\n", line.c_str());
+    }
+
+    if (cfg.max_m_enabled() && cfg.log_level >= static_cast<int32_t>(LogLevel::INFO)) {
+        std::string line = "ACCEL M gate: MUL_MAT goes to CPU when M > " + std::to_string(cfg.max_m) + " (default; 0 = no limit)";
+        for (int32_t i = 0; i < cfg.max_m_override_count; ++i) {
+            const XdnaMaxMOverride & o = cfg.max_m_overrides[i];
+            const char * suffix = "?";
+            for (const MinNTypeName & e : kMaxMTypeNames) {
+                if (e.type == o.type) {
+                    suffix = e.suffix;
+                    break;
+                }
+            }
+            line += i == 0 ? "; overrides:" : ",";
+            line += " ";
+            line += suffix;
+            line += "=";
+            line += std::to_string(o.max_m);
         }
         std::fprintf(stderr, "[ggml-xdna] INFO %s\n", line.c_str());
     }
@@ -951,18 +1011,23 @@ enum ggml_status ggml_backend_xdna_graph_compute(ggml_backend_t backend, struct 
                     const bool hadamard = ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD;
                     const bool n_gated  = !hadamard && M >= threshold &&
                                           xdna::mul_mat_n_below_gate(cfg, node);
+                    // Max-M gate (GGML_XDNA_T1_MAX_M[_<TYPE>]): same HAX-CPU treatment as the N
+                    // gate, for prefill-sized M where the dequant-bound NPU kernel loses to CPU.
+                    const bool m_gated  = !hadamard && M >= threshold && !n_gated &&
+                                          xdna::mul_mat_m_above_gate(cfg, node, M);
                     if (!hadamard &&
                         M >= threshold &&
                         !n_gated &&
+                        !m_gated &&
                         bctx->exec_engine->supports_mul_mat_shape(node, &no_npu_kernel)) {
                         route = NodeRoute::NPU_MUL_MAT;
                     }
                     if (no_npu_kernel) {
                         // In T1 mode no_npu_kernel is the documented "no bundle" CPU fallback.
                         xdna::xdna_stats_record_fallback(cfg.accel_mode && cfg.t1.profile != "off");
-                    } else if (n_gated) {
+                    } else if (n_gated || m_gated) {
                         // An N-gated node runs on HAX by policy, not for lack of a bundle, so it
-                        // counts as cpu_fallbacks_other. Only reachable with GGML_XDNA_MIN_N set,
+                        // counts as cpu_fallbacks_other. Only reachable with GGML_XDNA_MIN_N / GGML_XDNA_T1_MAX_M set,
                         // so the default stats JSON is unchanged.
                         xdna::xdna_stats_record_fallback(false);
                     }
@@ -1688,6 +1753,17 @@ XDNA_INTERNAL_API bool mul_mat_n_below_gate(const XdnaConfig & cfg, const struct
     }
     const int32_t min_n = cfg.min_n_for(op->src[0]->type);
     return min_n > 0 && op->src[0]->ne[1] < static_cast<int64_t>(min_n);
+}
+
+// Max-M gate: true when the MUL_MAT's token rows `m` exceed the limit configured for its weight
+// dtype (GGML_XDNA_T1_MAX_M_<TYPE> wins over GGML_XDNA_T1_MAX_M; 0 = no limit).
+XDNA_INTERNAL_API bool mul_mat_m_above_gate(const XdnaConfig & cfg, const struct ggml_tensor * op,
+                                            int64_t m) noexcept {
+    if (!op || op->op != GGML_OP_MUL_MAT || !op->src[0]) {
+        return false;
+    }
+    const int32_t max_m = cfg.max_m_for(op->src[0]->type);
+    return max_m > 0 && m > static_cast<int64_t>(max_m);
 }
 
 } // namespace xdna

@@ -86,6 +86,13 @@ struct XdnaMinNOverride {
     int32_t   min_n = 0;
 };
 
+// Per-dtype override for the ACCEL max-M gate (GGML_XDNA_T1_MAX_M_<TYPE>, e.g.
+// GGML_XDNA_T1_MAX_M_Q6K). An override wins over the global GGML_XDNA_T1_MAX_M; 0 = no limit.
+struct XdnaMaxMOverride {
+    ggml_type type  = GGML_TYPE_COUNT;
+    int32_t   max_m = 0;
+};
+
 struct XdnaConfig {
     bool        disabled          = false; // GGML_XDNA_DISABLE=1
     bool        accel_mode        = false; // GGML_XDNA_MODE=accel -> ACCEL, else IGPU (R-1)
@@ -103,6 +110,27 @@ struct XdnaConfig {
     int32_t     min_n_override_count = 0;
 
     bool min_n_enabled() const noexcept { return min_n > 0 || min_n_override_count > 0; }
+
+    // Max-M gate. M is the token rows of a MUL_MAT (src1->ne[1]). Refuse NPU admission when
+    // M > max_m: the T1 q6k kernel is dequant-bound (cost ~ weight bytes, independent of M),
+    // so past a dtype-specific M the in-process CPU path is faster. 0 = no limit (default;
+    // routing is bit-identical to builds without the gate).
+    int32_t     max_m             = 0;     // GGML_XDNA_T1_MAX_M
+    XdnaMaxMOverride max_m_overrides[8];   // GGML_XDNA_T1_MAX_M_<TYPE> (per-quant override wins)
+    int32_t     max_m_override_count = 0;
+
+    bool max_m_enabled() const noexcept { return max_m > 0 || max_m_override_count > 0; }
+
+    // Per-dtype limit: a matching override wins even when it is 0 (no limit for that type),
+    // otherwise fall back to the global GGML_XDNA_T1_MAX_M.
+    int32_t max_m_for(ggml_type type) const noexcept {
+        for (int32_t i = 0; i < max_m_override_count; ++i) {
+            if (max_m_overrides[i].type == type) {
+                return max_m_overrides[i].max_m;
+            }
+        }
+        return max_m;
+    }
 
     // Per-dtype threshold: a matching override wins even when it is 0 (gate off for that type),
     // otherwise fall back to the global GGML_XDNA_MIN_N.
@@ -138,6 +166,8 @@ struct XdnaConfig {
 #    define XDNA_INTERNAL_API
 #endif
 XDNA_INTERNAL_API bool mul_mat_n_below_gate(const XdnaConfig & cfg, const struct ggml_tensor * op) noexcept;
+// Max-M gate predicate: true when `m` (token rows, src1->ne[1]) exceeds the dtype's limit.
+XDNA_INTERNAL_API bool mul_mat_m_above_gate(const XdnaConfig & cfg, const struct ggml_tensor * op, int64_t m) noexcept;
 
 #define XDNA_LOG(lvl, fmt, ...)                                                        \
     do {                                                                               \

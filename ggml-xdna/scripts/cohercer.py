@@ -71,6 +71,14 @@ PRESETS: dict[str, dict[str, Any]] = {
         "ctx_checkpoints": 1,
         # WP-O5: KV slot persistence stays off until K-S1 passes.
         "slot_dir": None,
+        # Preset-pinned GGML_XDNA_* defaults (a value the user already exports wins).
+        # The T1 q6k kernel is dequant-bound (~0.23 TFLOP/s on silicon, independent
+        # of M) while the in-process CPU path runs q6k at ~2.4 TFLOP/s (2026-12-13
+        # microbench, docs/notes/2026-12-13-t1-max-m-gate.md). q6k was 69.7% of the
+        # 27b NPU T1 wall time (2026-12-12 row 17), so route every q6k matmul to
+        # the CPU: ACCEL only claims M >= 32, so a max-M of 31 gates all of it.
+        # q4k stays on the NPU (3.5 TFLOP/s at M=512).
+        "xdna_env": {"GGML_XDNA_T1_MAX_M_Q6K": "31"},
         # WP-L1a: MTP/NextN speculative decoding with the draft block's expert
         # weights on the CPU. Off by default; --mtp turns it on for one launch.
         "mtp_experts_cpu": False,
@@ -403,6 +411,10 @@ XDNA_ENV_KEYS: tuple[str, ...] = (
     "GGML_XDNA_MIN_N_Q8_0",
     "GGML_XDNA_MIN_N_BF16",
     "GGML_XDNA_MIN_N_F16",
+    "GGML_XDNA_T1_MAX_M",
+    "GGML_XDNA_T1_MAX_M_Q4K",
+    "GGML_XDNA_T1_MAX_M_Q5K",
+    "GGML_XDNA_T1_MAX_M_Q6K",
     "GGML_XDNA_T2_STREAM_CACHE",
 )
 
@@ -3734,8 +3746,13 @@ def build_serve_command(
     mtp_layer: int | None = None,
     spec_draft_n_max: int = MTP_SPEC_DRAFT_N_MAX_DEFAULT,
     env: Mapping[str, str] | None = None,
+    xdna_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Build exact llama-server argv and GGML_XDNA_* environment for hybrid Vulkan0+XDNA0 serving."""
+    """Build exact llama-server argv and GGML_XDNA_* environment for hybrid Vulkan0+XDNA0 serving.
+
+    ``xdna_env`` carries preset-pinned GGML_XDNA_* defaults (e.g. the 27b per-dtype
+    max-M gate). A key the caller already set in ``env`` is left to the user.
+    """
     sdir = Path(state_dir)
     stats_out = sdir / "stats.json"
 
@@ -3877,6 +3894,12 @@ def build_serve_command(
         }
         if moe:
             server_env["GGML_XDNA_CLAIM_MUL_MAT_ID"] = "0"
+        user_env = env if env is not None else os.environ
+        for key, value in (xdna_env or {}).items():
+            if key not in XDNA_ENV_KEYS:
+                raise CohercerError(f"preset xdna_env key {key!r} is not a known GGML_XDNA_* key")
+            if not str(user_env.get(key, "")).strip():
+                server_env[key] = str(value)
     return {
         "argv": argv,
         "env": server_env,
@@ -5473,6 +5496,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         mtp_layer=mtp_layer,
         spec_draft_n_max=mtp_plan.n_max,
         env=os.environ,
+        xdna_env=(preset.get("xdna_env") if preset else None),
     )
     if moe_mode or requires_mmap:
         guard_warnings.extend(
