@@ -197,11 +197,16 @@ PRESETS: dict[str, dict[str, Any]] = {
         # weights on the CPU. Off by default; --mtp turns it on for one launch.
         "mtp_experts_cpu": False,
         # WP-O5: qwen4exp keeps recurrent (GDN) state in 30 of its 40 layers, so
-        # slot restore needs context checkpoints. Pinned to llama.cpp's upstream
-        # default of 32 (-ctxcp/--ctx-checkpoints in ~/llama.cpp-qwen4
-        # common/arg.cpp:1689; n_ctx_checkpoints = 32 in common/common.h:662).
-        # Emitted only while slot persistence is enabled.
-        "ctx_checkpoints": 32,
+        # slot restore needs context checkpoints (-ctxcp/--ctx-checkpoints in
+        # ~/llama.cpp-qwen4 common/arg.cpp:1689; upstream default 32,
+        # n_ctx_checkpoints in common/common.h:662).
+        # 2026-12-13 (docs/notes/2026-12-13-guard-refusals.md): the guard charges
+        # every checkpoint at its worst case (63.1 MiB each, 1.97 GiB for 32) and
+        # that alone pushed the qwen4 default 0.2-0.8 GiB under the launch-guard
+        # floor at 18-19 GiB MemAvailable. 8 keeps 0.49 GiB, always emitted, so
+        # the server and the budget agree. Pass --extra-arg=--ctx-checkpoints=32
+        # on a machine with free RAM for more prefix-reuse points.
+        "ctx_checkpoints": 8,
     },
 }
 
@@ -5187,6 +5192,71 @@ def dense_offload_warning(
     )
 
 
+def explain_guard_refusal(
+    reason: str,
+    refusal: Any,
+    *,
+    label: str,
+    mem_avail: int | None,
+    gtt_need: int,
+    anon_need: int,
+    hot_cpu_file: int,
+    cache_ram_bytes: int = 0,
+    ctx_checkpoints: int = 0,
+    checkpoint_each_bytes: int = 0,
+    spec_host_bytes: int = 0,
+    parallel: int = 1,
+    margin: int = GUARD_MARGIN_BYTES,
+) -> str:
+    """Refusal text that names each budget component and the knob that closes the gap.
+
+    The §7.1 gate needs ``MemAvailable >= gtt + anon + hot + 2 x margin`` (the
+    1 GiB margin is taken once inside ``scope_phys`` and once in the floor, and
+    ``anon`` carries its own 0.5 GiB RAM margin).  ``--n-cpu-moe`` cannot close
+    the gap: moving experts to the CPU moves bytes from ``gtt`` to ``hot``.
+    """
+    shortfall = int(getattr(refusal, "shortfall_bytes", 0) or 0)
+    ckpt_total = checkpoint_each_bytes * max(int(ctx_checkpoints), 0) * max(int(parallel), 1)
+    other_anon = max(anon_need - cache_ram_bytes - ckpt_total - spec_host_bytes - MOE_RAM_MARGIN_BYTES, 0)
+    parts = [
+        f"{label} budget (live MemAvailable "
+        f"{_fmt_gib(mem_avail) if mem_avail is not None else 'unreadable'}): "
+        f"GTT need {_fmt_gib(gtt_need)} + free margin {_fmt_gib(margin)} leave scope_phys "
+        f"{_fmt_gib(int(getattr(refusal, 'scope_phys_bytes', 0)))}; the floor "
+        f"{_fmt_gib(int(getattr(refusal, 'required_floor_bytes', 0)))} = anonymous RAM "
+        f"{_fmt_gib(anon_need)} [--cache-ram {_fmt_gib(cache_ram_bytes)}, "
+        f"{int(ctx_checkpoints)} ctx-checkpoints x {max(int(parallel), 1)} slot x "
+        f"{_fmt_mib(checkpoint_each_bytes)} = {_fmt_gib(ckpt_total)}, "
+        f"speculation {_fmt_gib(spec_host_bytes)}, RAM margin {_fmt_gib(MOE_RAM_MARGIN_BYTES)}, "
+        f"KV/other {_fmt_gib(other_anon)}] + hot CPU file {_fmt_gib(hot_cpu_file)} + margin "
+        f"{_fmt_gib(margin)}."
+    ]
+    knobs: list[str] = []
+    remaining = shortfall
+    if checkpoint_each_bytes > 0 and ctx_checkpoints > 0 and remaining > 0:
+        per_count = checkpoint_each_bytes * max(int(parallel), 1)
+        drop = min(int(ctx_checkpoints), -(-remaining // per_count))
+        knobs.append(
+            f"--extra-arg=--ctx-checkpoints={int(ctx_checkpoints) - drop} "
+            f"(frees {_fmt_gib(drop * per_count)})"
+        )
+        remaining -= drop * per_count
+    if cache_ram_bytes > 0 and remaining > 0:
+        take = min(cache_ram_bytes, remaining)
+        knobs.append(
+            f"--cache-ram {max((cache_ram_bytes - take) // _MIB, 0)} (frees {_fmt_gib(take)})"
+        )
+        remaining -= take
+    advice: list[str] = []
+    if knobs:
+        advice.append("shrink " + " and ".join(knobs))
+    advice.append(f"or free {_fmt_gib(max(shortfall, 0))} of MemAvailable")
+    advice.append(
+        "raising --n-cpu-moe does not help (it moves bytes from GTT need to the hot CPU file)"
+    )
+    return f"{reason} " + " ".join(parts) + " To fit: " + "; ".join(advice) + "."
+
+
 def _moe_guard_needs(
     moe_report: dict[str, Any] | None,
     n_cpu_moe: int | None,
@@ -5593,6 +5663,25 @@ def cmd_serve(args: argparse.Namespace) -> int:
         )
         hot_cpu_file = 0
 
+    def _explain_refusal(refusal: Any, label: str) -> str:
+        return explain_guard_refusal(
+            refusal.reason,
+            refusal,
+            label=label,
+            mem_avail=mem_avail,
+            gtt_need=gtt_need,
+            anon_need=anon_need,
+            hot_cpu_file=hot_cpu_file,
+            # The preflight report sized the checkpoints the guard actually charged.
+            cache_ram_bytes=cache_ram_bytes,
+            ctx_checkpoints=ctx_checkpoints,
+            checkpoint_each_bytes=int(
+                (moe_report or {}).get("ctx_checkpoint_each_bytes") or checkpoint_each_bytes
+            ),
+            parallel=serve_parallel,
+            margin=GUARD_MARGIN_BYTES,
+        )
+
     if guard_calibrate:
         if is_moe_preset and not args.force:
             # Calibration relaxes the cgroup limits, not the §7.1 live-memory gate.
@@ -5607,18 +5696,33 @@ def cmd_serve(args: argparse.Namespace) -> int:
             )
             if not gate.ok:
                 label = preset["name"] if preset else "dense"
-                raise CohercerError(f"Launch guard refused ({label}, calibrate): {gate.reason}")
+                raise CohercerError(
+                    f"Launch guard refused ({label}, calibrate): "
+                    + _explain_refusal(gate, label)
+                )
         limits = guard.calibration_limits(uma_budget, swap_max=swap_max)
+        warn_msg = (
+            "warning: --guard-calibrate launches with MemoryHigh=infinity (unbounded soft limit); "
+            f"MemoryMax={limits.memory_max_bytes} is the only cap."
+        )
+        print(warn_msg, file=sys.stderr)
+        notices.append(warn_msg)
     elif mem_avail is None:
         if (is_moe_preset or guard_strict) and not args.force:
             raise CohercerError(
                 "Launch guard refused: live MemAvailable is unreadable; cannot verify §7.1 gate "
                 "(pass --force to override)."
             )
-        warn_msg = "warning: live MemAvailable is unreadable; launching with calibration guard limits."
+        limits = guard.forced_limits(
+            uma_budget, gtt_need, None, anon_need, hot_cpu_file,
+            margin=GUARD_MARGIN_BYTES, gtt_charged=gtt_charged, swap_max=swap_max,
+        )
+        warn_msg = (
+            "warning: live MemAvailable is unreadable; launching with numeric limits derived from the "
+            f"UMA budget only (MemoryHigh={limits.memory_high_bytes}, MemoryMax={limits.memory_max_bytes})."
+        )
         print(warn_msg, file=sys.stderr)
         notices.append(warn_msg)
-        limits = guard.calibration_limits(uma_budget, swap_max=swap_max)
     else:
         scope_res = guard.scope_limits(
             uma_budget,
@@ -5631,13 +5735,26 @@ def cmd_serve(args: argparse.Namespace) -> int:
             swap_max=swap_max,
         )
         if not scope_res.ok:
+            label = preset["name"] if preset else "dense"
             if (is_moe_preset or guard_strict) and not args.force:
-                label = preset["name"] if preset else "dense"
-                raise CohercerError(f"Launch guard refused ({label}): {scope_res.reason}")
-            warn_msg = f"warning: launch guard gate missed: {scope_res.reason}"
+                raise CohercerError(
+                    f"Launch guard refused ({label}): " + _explain_refusal(scope_res, label)
+                )
+            # --force (or a non-strict dense launch) overrides the refusal but
+            # never drops the cgroup limits: they stay numeric, derived from
+            # live MemAvailable, and the miss is announced loudly.
+            limits = guard.forced_limits(
+                uma_budget, gtt_need, mem_avail, anon_need, hot_cpu_file,
+                margin=GUARD_MARGIN_BYTES, gtt_charged=gtt_charged, swap_max=swap_max,
+            )
+            warn_msg = (
+                f"warning: launch guard gate missed ({label}, short by "
+                f"{_fmt_gib(limits.forced_shortfall_bytes)}); launching anyway with numeric limits "
+                f"MemoryHigh={limits.memory_high_bytes} MemoryMax={limits.memory_max_bytes} "
+                f"derived from MemAvailable {_fmt_gib(mem_avail)}. {scope_res.reason}"
+            )
             print(warn_msg, file=sys.stderr)
             notices.append(warn_msg)
-            limits = guard.calibration_limits(uma_budget, swap_max=swap_max)
         else:
             limits = scope_res
 
@@ -5758,6 +5875,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "systemd_used": guarded.systemd_used,
                 "calibrate": guard_calibrate,
                 "gtt_charged": limits.gtt_charged,
+                "forced": limits.forced,
+                "forced_shortfall_bytes": limits.forced_shortfall_bytes,
+                "memory_high_unbounded": limits.memory_high_unbounded,
                 "gtt_need_bytes": gtt_need,
                 "anon_need_bytes": anon_need,
                 "hot_cpu_file_bytes": hot_cpu_file,

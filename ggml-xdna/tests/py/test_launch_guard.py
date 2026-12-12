@@ -207,6 +207,59 @@ class TestCalibrationLimits(_NoSubprocessMixin, _GiBAssertions, unittest.TestCas
         self.assertEqual(limits.memory_swap_max_bytes, 4 * GIB)
 
 
+class TestForcedLimits(_NoSubprocessMixin, _GiBAssertions, unittest.TestCase):
+    """--force must keep numeric MemoryHigh/MemoryMax derived from live memory."""
+
+    def _args(self, live_gib):
+        return (
+            int(UMA_GIB * GIB), int(GTT_GIB * GIB), None if live_gib is None else int(live_gib * GIB),
+            int(ANON_GIB * GIB), int(HOT_GIB * GIB),
+        )
+
+    def test_forced_limits_are_numeric_and_follow_mem_available(self):
+        # live 12.5 GiB < gtt+floor: gate fails (scope_phys 1.2, floor 5.0).
+        limits = _guard().forced_limits(*self._args(12.5))
+        self.assertTrue(limits.ok)
+        self.assertTrue(limits.forced)
+        self.assertFalse(limits.memory_high_unbounded)
+        self.assertIsNotNone(limits.memory_high_bytes)
+        # phys cap min(18.25, 12.5) - margin 1.0 = 11.5 >= floor 5.0
+        self.assertGiB(limits.memory_max_bytes, 11.5)
+        self.assertGiB(limits.memory_high_bytes, 10.5)
+        self.assertGiB(limits.scope_phys_bytes, 1.2)
+        self.assertGiB(limits.forced_shortfall_bytes, 3.8)
+
+    def test_forced_limits_never_below_the_floor(self):
+        limits = _guard().forced_limits(*self._args(6.0))
+        # cap 6.0-1.0 = 5.0 equals the floor (0.5 + 3.5 + 1.0 = 5.0)
+        self.assertGreaterEqual(limits.memory_max_bytes, int(5.0 * GIB) - MIB)
+        self.assertGreater(limits.memory_high_bytes, 0)
+
+    def test_forced_limits_when_mem_available_is_unreadable_use_uma_only(self):
+        limits = _guard().forced_limits(*self._args(None))
+        self.assertFalse(limits.memory_high_unbounded)
+        self.assertGiB(limits.memory_max_bytes, 17.25)
+        self.assertGiB(limits.memory_high_bytes, 16.25)
+
+    def test_forced_limits_shift_by_gtt_when_charged(self):
+        limits = _guard().forced_limits(*self._args(12.5), gtt_charged=True)
+        self.assertGiB(limits.memory_max_bytes, 11.5 + GTT_GIB)
+        self.assertGiB(limits.memory_high_bytes, 10.5 + GTT_GIB)
+
+    def test_forced_limits_never_render_infinity(self):
+        guard = _guard()
+        for live in (3.0, 12.5, 40.0, None):
+            limits = guard.forced_limits(*self._args(live))
+            cmd = guard.build_guarded_command(["llama-server"], limits, use_systemd=True)
+            self.assertNotIn("MemoryHigh=infinity", cmd.argv, live)
+            self.assertTrue(any(a.startswith("MemoryHigh=") and a[11:].isdigit() for a in cmd.argv))
+
+    def test_calibration_is_the_only_unbounded_scope(self):
+        limits = _guard().calibration_limits(int(UMA_GIB * GIB))
+        self.assertTrue(limits.memory_high_unbounded)
+        self.assertFalse(limits.forced)
+
+
 class TestSystemdProbe(_NoSubprocessMixin, unittest.TestCase):
     def test_injected_probe_true_and_false(self):
         guard = _guard()

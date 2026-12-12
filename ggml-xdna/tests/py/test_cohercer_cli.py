@@ -1629,6 +1629,8 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
         gtt_free_bytes: int = int(10.0 * GIB),
         systemd_available: bool = True,
         inhibit_available: bool = False,
+        zero_checkpoints: bool = True,
+        server: Path | None = None,
     ) -> tuple[int, dict, str]:
         hdr = self._fixture(fixture_name)
         out, err = io.StringIO(), io.StringIO()
@@ -1661,7 +1663,10 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
                 mock.patch.object(
                     self.coh,
                     "select_serve_toolchain",
-                    return_value=(Path("/opt/llama-inkling/llama-server"), Path("/repo/build-v3/libggml-xdna.so")),
+                    return_value=(
+                        server or Path("/opt/llama-inkling/llama-server"),
+                        Path("/repo/build-v3/libggml-xdna.so"),
+                    ),
                 ),
                 mock.patch.object(
                     self.coh, "derive_physical_core_affinity", return_value=None
@@ -1679,7 +1684,7 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
                     # synthetic 4-byte GGUF; the host prompt-cache/checkpoint budget
                     # has its own tests (test_prompt_cache_budget). Disable the
                     # checkpoints so this contract keeps its pre-budget numbers.
-                    "--extra-arg=--ctx-checkpoints=0",
+                    *(["--extra-arg=--ctx-checkpoints=0"] if zero_checkpoints else []),
                     *(extra_cli or []),
                 ])
         plan = json.loads(out.getvalue()) if rc == 0 else {}
@@ -1834,6 +1839,109 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
         )
         self.assertEqual(rc, 1)
         self.assertIn("shortfall", err)
+
+    def _qwen4_server_tree(self, *, ngram: bool = True) -> Path:
+        """A fake llama.cpp-qwen4 tree whose build advertises --cache-ram (and ngram-mod)."""
+        td = tempfile.TemporaryDirectory(prefix="cohercer_q4_tree_")
+        self.addCleanup(td.cleanup)
+        tree = Path(td.name) / "llama.cpp-qwen4"
+        (tree / "common").mkdir(parents=True)
+        (tree / "build" / "bin").mkdir(parents=True)
+        server = tree / "build" / "bin" / "llama-server"
+        server.write_text("", encoding="utf-8")
+        flags = '{"-cram", "--cache-ram"}\n'
+        lib = b"ELF {--cache-ram}"
+        if ngram:
+            flags += '{"--spec-ngram-mod-n-match"}\n'
+            lib += b" {--spec-ngram-mod-n-match}"
+        (tree / "common" / "arg.cpp").write_text(flags, encoding="utf-8")
+        (tree / "build" / "bin" / "libllama-common.so").write_bytes(lib)
+        self.coh._CACHE_RAM_FLAG_SUPPORT_CACHE.clear()
+        self.addCleanup(self.coh._CACHE_RAM_FLAG_SUPPORT_CACHE.clear)
+        return server
+
+    def test_qwen4_default_checkpoints_fit_at_the_observed_mem_available(self) -> None:
+        # Runs 18-20 (2026-12-13) were refused at 18.18 and 18.51 GiB with the
+        # old 32-checkpoint default; the pinned 8 must launch there without --force.
+        server = self._qwen4_server_tree()
+        for mem_gib in (18.18, 18.51):
+            for ctx in ("4096", "8192"):
+                with self.subTest(mem_gib=mem_gib, ctx=ctx):
+                    rc, plan, err = self._run_qwen4_dry_run(
+                        "qwen4_35b_a3b_iq2_m.header.json", int(mem_gib * GIB),
+                        ["--ctx", ctx], zero_checkpoints=False, server=server,
+                    )
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual(plan["ctx_checkpoints"], 8)
+                    self.assertFalse(plan["guard"]["forced"])
+                    self.assertFalse(plan["guard"]["memory_high_unbounded"])
+                    self.assertTrue(
+                        any(a.startswith("MemoryHigh=") and a[11:].isdigit() for a in plan["argv"])
+                    )
+
+    def test_qwen4_refusal_names_each_component_and_the_knob_to_shrink(self) -> None:
+        server = self._qwen4_server_tree()
+        rc, _, err = self._run_qwen4_dry_run(
+            "qwen4_35b_a3b_iq2_m.header.json", int(18.18 * GIB),
+            ["--ctx", "8192", "--extra-arg=--ctx-checkpoints=32"],
+            zero_checkpoints=False, server=server,
+        )
+        self.assertEqual(rc, 1, err)
+        self.assertIn("Launch guard refused (qwen4-35b)", err)
+        self.assertIn("shortfall", err)
+        self.assertIn("32 ctx-checkpoints", err)
+        self.assertIn("--cache-ram 0.50 GiB", err)
+        self.assertIn("hot CPU file", err)
+        self.assertIn("GTT need", err)
+        self.assertIn("shrink --extra-arg=--ctx-checkpoints=", err)
+        self.assertIn("raising --n-cpu-moe does not help", err)
+        # The suggested count must actually close the gap.
+        suggested = int(err.split("--ctx-checkpoints=")[1].split(" ")[0])
+        rc2, _, err2 = self._run_qwen4_dry_run(
+            "qwen4_35b_a3b_iq2_m.header.json", int(18.18 * GIB),
+            ["--ctx", "8192", f"--extra-arg=--ctx-checkpoints={suggested}"],
+            zero_checkpoints=False, server=server,
+        )
+        self.assertEqual(rc2, 0, err2)
+
+    def test_force_keeps_numeric_limits_and_warns_loudly(self) -> None:
+        rc, plan, err = self._run_qwen4_dry_run(
+            "qwen4_35b_a3b_iq2_m.header.json", int(12.5 * GIB), ["--force"]
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("MemoryHigh=infinity", plan["argv"])
+        high = next(a for a in plan["argv"] if a.startswith("MemoryHigh="))
+        mx = next(a for a in plan["argv"] if a.startswith("MemoryMax="))
+        self.assertTrue(high[11:].isdigit(), high)
+        self.assertTrue(mx[10:].isdigit(), mx)
+        # Derived from MemAvailable (12.5 GiB), not the 18.25 GiB UMA budget.
+        self.assertLess(int(mx[10:]), int(12.5 * GIB))
+        guard = plan["guard"]
+        self.assertTrue(guard["forced"])
+        self.assertGreater(guard["forced_shortfall_bytes"], 0)
+        self.assertFalse(guard["memory_high_unbounded"])
+        self.assertIn("launch guard gate missed", err)
+        self.assertIn("numeric limits", err)
+        self.assertTrue(any("launch guard gate missed" in n for n in plan["notices"]), plan["notices"])
+
+    def test_force_with_unreadable_mem_available_stays_numeric(self) -> None:
+        rc, plan, err = self._run_qwen4_dry_run(
+            "qwen4_35b_a3b_iq2_m.header.json", None, ["--force"]  # type: ignore[arg-type]
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("MemoryHigh=infinity", plan["argv"])
+        self.assertTrue(plan["guard"]["forced"])
+        self.assertIn("unreadable", err)
+
+    def test_guard_calibrate_stays_unbounded_but_says_so(self) -> None:
+        rc, plan, err = self._run_qwen4_dry_run(
+            "qwen4_35b_a3b_iq2_m.header.json", int(17.5 * GIB), ["--guard-calibrate"]
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("MemoryHigh=infinity", plan["argv"])
+        self.assertTrue(plan["guard"]["memory_high_unbounded"])
+        self.assertFalse(plan["guard"]["forced"])
+        self.assertIn("MemoryHigh=infinity", err)
 
     def test_calibrate_does_not_bypass_moe_live_gate(self) -> None:
         argv = ["--guard-calibrate", "--guard-swap", "0"]
