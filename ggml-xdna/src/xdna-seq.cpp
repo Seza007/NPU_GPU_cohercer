@@ -63,6 +63,8 @@
 //   OP_WRITE      (0)   6 words : hdr, pad, RegOff.lo, RegOff.hi, Value, Size(=24)
 //   OP_BLOCKWRITE (1)   4 words + payload : hdr, pad, RegOff, Size(bytes incl. hdr), data...
 //   OP_MASKWRITE  (3)   7 words : hdr, pad, RegOff.lo, RegOff.hi, Value, Mask, Size(=28)
+//   OP_MASKPOLL   (4)   7 words : same layout as MASKWRITE (a read/poll, not a write)
+//   OP_NOOP       (5)   1 word
 //   OP_TCT        (128) 4 words : hdr, Size(=16), dir | row << 8 | col << 16,
 //                                 row_num << 8 | col_num << 16 | channel << 24
 //   OP_DDR_PATCH  (129) 12 words: hdr, Size(=48), 4 reserved, RegAddr (u64),
@@ -852,6 +854,19 @@ private:
             const uint64_t reg = uint64_t(w_[off + 2]) | (uint64_t(w_[off + 3]) << 32);
             return on_reg_write(reg, w_[off + 4], w_[off + 5], "MASKWRITE");
         }
+        case txn::OP_MASKPOLL: {
+            pkt = txn::MASK_WORDS;
+            if (!need(off, pkt, idx, op)) return false;
+            if (w_[off + 6] != txn::MASK_WORDS * 4) {
+                return fail(fmt_str("corrupt MASKPOLL op %u: Size=%u", idx, w_[off + 6]));
+            }
+            const uint64_t reg = uint64_t(w_[off + 2]) | (uint64_t(w_[off + 3]) << 32);
+            // A poll is a read: it must not register a write on the target register.
+            return check_col(reg >> txn::COL_SHIFT, "MASKPOLL");
+        }
+        case txn::OP_NOOP:
+            pkt = txn::NOOP_WORDS;
+            return true;
         case txn::OP_TCT: {
             pkt = V01_TCT_WORDS;
             if (!need(off, pkt, idx, op)) return false;
