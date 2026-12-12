@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 import contextlib
-import dataclasses
 import datetime as _dt
 import fcntl
 import importlib.util
@@ -39,7 +38,7 @@ import struct
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, NamedTuple
 import urllib.error
 import urllib.request
 
@@ -60,6 +59,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "moe_cache_cpu_share": None,
         # WP-O5: KV slot persistence stays off until K-S1 passes.
         "slot_dir": None,
+        # WP-L1a: MTP/NextN speculative decoding with the draft block's expert
+        # weights on the CPU. Off by default; --mtp turns it on for one launch.
+        "mtp_experts_cpu": False,
     },
     "9b": {
         "name": "9b",
@@ -75,6 +77,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
         "slot_dir": None,
+        # WP-L1a: MTP/NextN speculative decoding with the draft block's expert
+        # weights on the CPU. Off by default; --mtp turns it on for one launch.
+        "mtp_experts_cpu": False,
     },
     "9b-npu": {
         "name": "9b-npu",
@@ -90,6 +95,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "moe_cache_mib": 0,
         "moe_cache_cpu_share": None,
         "slot_dir": None,
+        # WP-L1a: MTP/NextN speculative decoding with the draft block's expert
+        # weights on the CPU. Off by default; --mtp turns it on for one launch.
+        "mtp_experts_cpu": False,
     },
     "inkling": {
         "name": "inkling", "preferred_filename": "Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf",
@@ -113,6 +121,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "moe_cache_cpu_share": None,
         "cpu_moe_layers": None,
         "slot_dir": None,
+        # WP-L1a: MTP/NextN speculative decoding with the draft block's expert
+        # weights on the CPU. Off by default; --mtp turns it on for one launch.
+        "mtp_experts_cpu": False,
     },
     "qwen4-35b": {
         "name": "qwen4-35b",
@@ -150,6 +161,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         # selects an explicit expert-layer set and emits -ot instead.
         "cpu_moe_layers": None,
         "slot_dir": None,
+        # WP-L1a: MTP/NextN speculative decoding with the draft block's expert
+        # weights on the CPU. Off by default; --mtp turns it on for one launch.
+        "mtp_experts_cpu": False,
         # WP-O5: qwen4exp keeps recurrent (GDN) state in 30 of its 40 layers, so
         # slot restore needs context checkpoints. Pinned to llama.cpp's upstream
         # default of 32 (-ctxcp/--ctx-checkpoints in ~/llama.cpp-qwen4
@@ -2105,6 +2119,165 @@ def resolve_moe_cache(
     return moe_cache_mib, share
 
 
+MTP_SPEC_TYPE: str = "draft-mtp"
+# Upstream common_params_speculative_draft::n_max defaults to 3
+# (common/common.h:346); --spec-draft-n-max only overrides it.
+MTP_SPEC_DRAFT_N_MAX_DEFAULT: int = 3
+
+
+class MtpPlan(NamedTuple):
+    """Resolved WP-L1a MTP settings shared by preflight and server argv."""
+
+    enabled: bool
+    n_max: int
+    spec_types: tuple[str, ...]
+
+    @property
+    def load_mtp(self) -> bool:
+        """True when llama-server will load the MTP block (common.cpp:1727)."""
+        return self.enabled or MTP_SPEC_TYPE in self.spec_types
+
+    @property
+    def emit_spec_type(self) -> bool:
+        """True when ``--spec-type draft-mtp`` must be added to argv.
+
+        ``--spec-type`` appends to ``params.speculative.types`` upstream
+        (common/arg.cpp:4357-4365), so a passthrough type list that omits
+        ``draft-mtp`` would leave MTP unloaded even though ``--mtp`` was asked
+        for.  Appending is enough; a list that already carries it is kept as is.
+        """
+        return self.enabled and MTP_SPEC_TYPE not in self.spec_types
+
+
+def effective_spec_types(
+    extra_args: list[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Effective ``--spec-type`` list, mirroring upstream accumulation.
+
+    Upstream applies ``LLAMA_ARG_SPEC_TYPE`` first and then appends every
+    ``--spec-type`` occurrence, splitting each value on commas
+    (common/arg.cpp:798-831, 4357-4365).  Types are not deduplicated upstream;
+    this helper keeps the first occurrence only so membership checks are stable.
+    """
+    raw_values: list[str] = []
+    env_raw = (env or {}).get("LLAMA_ARG_SPEC_TYPE")
+    if env_raw is not None:
+        raw_values.append(str(env_raw))
+
+    tokens = list(extra_args or ())
+    for idx, token in enumerate(tokens):
+        flag, eq, inline = token.partition("=")
+        norm = flag.replace("_", "-") if flag.startswith("--") else flag
+        if norm != "--spec-type":
+            continue
+        if eq:
+            raw_values.append(inline)
+        elif idx + 1 < len(tokens):
+            raw_values.append(tokens[idx + 1])
+        else:
+            raise CohercerError("--spec-type requires a value")
+
+    types: list[str] = []
+    for value in raw_values:
+        for part in value.split(","):
+            name = part.strip()
+            if name and name not in types:
+                types.append(name)
+    return tuple(types)
+
+
+def resolve_mtp_settings(
+    preset: dict[str, Any] | None,
+    cli_mtp: bool | None,
+    cli_n_max: int | None,
+    *,
+    extra_args: list[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> MtpPlan:
+    """Resolve WP-L1a ``--mtp`` / ``--spec-draft-n-max K``.
+
+    ``mtp_experts_cpu`` is off on every built-in preset, so MTP stays inert
+    unless the preset or ``--mtp`` turns it on.  ``K`` follows llama-server's
+    own precedence (extra args > cohercer CLI > preset > LLAMA_ARG_* env >
+    upstream default 3) so preflight sizes exactly what the server will run.
+    """
+    preset_enabled = bool(preset.get("mtp_experts_cpu")) if preset else False
+    enabled = bool(cli_mtp) or preset_enabled
+    k_setting = effective_server_setting(
+        ("--spec-draft-n-max",),
+        ("LLAMA_ARG_SPEC_DRAFT_N_MAX",),
+        extra_args=extra_args,
+        env=env,
+        cli_value=cli_n_max,
+    )
+    raw_n_max = k_setting["value"]
+    if raw_n_max is None:
+        n_max = MTP_SPEC_DRAFT_N_MAX_DEFAULT
+    else:
+        try:
+            n_max = int(raw_n_max)
+        except (TypeError, ValueError) as exc:
+            raise CohercerError(
+                f"--spec-draft-n-max expects an integer, got {raw_n_max!r}"
+            ) from exc
+        # Upstream rejects only negative values (common/arg.cpp:4223-4231).
+        if n_max < 0:
+            raise CohercerError(f"--spec-draft-n-max needs a non-negative integer, got {n_max}")
+    return MtpPlan(
+        enabled=enabled,
+        n_max=n_max,
+        spec_types=effective_spec_types(extra_args, env),
+    )
+
+
+def mtp_expert_pattern(layer: int) -> str:
+    """Regex for the MTP block's expert tensors.
+
+    Mirrors upstream ``llm_ffn_block_regex`` over ``LLM_FFN_EXPS_REGEX``
+    (common/common.h:1296-1300), whose FFN alternation accepts the channelized
+    ``*_chexps`` spelling as well as ``*_exps``.  ``std::regex_search`` is used
+    upstream (src/llama-model-loader.cpp:1392-1393), so a substring match is
+    enough, but the block index stays anchored to the exact layer.
+    """
+    return f"blk\\.{int(layer)}\\.ffn_(up|down|gate|gate_up)_(ch|)exps"
+
+
+def mtp_expert_override(layer: int) -> str:
+    """``-ot`` value that keeps the MTP block's experts on the CPU."""
+    return f"{mtp_expert_pattern(layer)}=CPU"
+
+
+def resolve_mtp_kv_type(
+    extra_args: list[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Effective KV type of the MTP draft context.
+
+    llama.cpp sizes the draft context from ``speculative.draft.cache_type_k/v``
+    (default F16, ``common/common.h:344-345``), *not* from ``-ctk/-ctv``.  Both
+    draft flags and their ``LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_*`` env vars are
+    honoured; the wider type is used, mirroring the trunk estimate.
+    """
+    env_map = os.environ if env is None else env
+    tokens = list(extra_args or [])
+    types = (
+        _last_flag_value(
+            tokens, ("--spec-draft-type-k", "-ctkd", "--cache-type-k-draft"),
+            env_map.get("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K", "f16"),
+        ),
+        _last_flag_value(
+            tokens, ("--spec-draft-type-v", "-ctvd", "--cache-type-v-draft"),
+            env_map.get("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V", "f16"),
+        ),
+    )
+    wider = max(types, key=lambda name: KV_BPE.get(name, KV_BPE["f16"]))
+    if wider not in KV_BPE:
+        print(f"warning: MTP draft KV type {wider!r} is sized as f16.", file=sys.stderr)
+        return "f16"
+    return wider
+
+
 def require_moe_cache_flags(
     llama_server: str | Path | None,
     moe_cache_mib: int,
@@ -2329,21 +2502,27 @@ def compute_moe_preflight(
     xdna: bool = False,
     lazy_mode: str = "auto",
     load_mtp: bool = False,
+    mtp_experts_cpu: bool = False,
     repack: bool = True,
     repack_types: frozenset[str] | None = None,
     claim_mul_mat_id: bool = False,
     spec_n_max: int = 0,
     moe_cache_mib: int = 0,
     cpu_moe_layers: frozenset[int] | None = None,
+    mtp_kv_type: str = "f16",
 ) -> dict[str, Any]:
     """Estimate GTT/RAM needs for every ``--n-cpu-moe`` N and pick the smallest that fits.
 
     Routes placement through ``moe_place.place_tensors`` (Q1) and KV/state
     sizing through ``hybrid_kv.estimate`` (Q2), computing §7.1 ``gtt_need``,
-    ``anon_need``, and ``hot_cpu_file``. ``moe_cache_mib`` adds the upstream
+    ``anon_need``, and ``hot_cpu_file``. With MTP loading on it also adds the
+    MTP draft context's own attention/indexer KV (``hybrid_kv.estimate_mtp``)
+    to the pool of the MTP layer. ``moe_cache_mib`` adds the upstream
     moe-cache arena plus a fixed slack to GTT need. ``cpu_moe_layers`` selects
     an explicit expert-layer set (WP-L4a ``-ot`` placement) instead of the
     first-N rule; its row is reported under ``layer_set`` and drives ``fits``.
+    ``mtp_experts_cpu`` additionally places the MTP layer's experts on the CPU;
+    both placements union and each layer is counted once.
     Returns ``{"applicable": False}`` without MoE expert tensors.
     """
     if moe_cache_mib < 0:
@@ -2375,10 +2554,26 @@ def compute_moe_preflight(
                 f"0-{block_count_all - 1}, got {format_layer_ranges(layer_set)}"
             )
     n_layer, n_layer_all = moe_place._layer_counts(tensors, meta)
+    # WP-L1a: an MTP expert override is only meaningful when the MTP block is
+    # loaded, so it turns MTP loading on by itself.
+    if mtp_experts_cpu:
+        load_mtp = True
     n_slots = n_layer_all if load_mtp else n_layer
     experts = {layer: size for layer, size in all_experts.items() if layer < n_slots}
     if not experts:
         return {"applicable": False}
+
+    # MTP block accounting for the report: expert bytes stay on the host, the
+    # remaining (attention/nextn/norm) bytes are the GTT increase.
+    mtp_tensors = [
+        t for t in tensors
+        if (m := re.match(r"^blk\.(\d+)\.", str(t.get("name", "")))) and int(m.group(1)) >= n_layer
+    ]
+    mtp_expert_tensors = [
+        t for t in mtp_tensors if _MOE_EXPERT_TENSOR_RE.match(str(t.get("name", "")))
+    ]
+    mtp_expert_bytes = sum(int(t["nbytes"]) for t in mtp_expert_tensors)
+    mtp_bytes = sum(int(t["nbytes"]) for t in mtp_tensors)
 
     kv_est = hybrid_kv.estimate(
         meta,
@@ -2439,6 +2634,64 @@ def compute_moe_preflight(
     if moe_cache_mib > 0:
         moe_cache_bytes = int(moe_cache_mib) * _MIB + MOE_CACHE_SLACK_BYTES
 
+    # WP-L1a: llama.cpp serves MTP from a *second* context that holds only the
+    # NextN block (common/speculative.cpp:3243-3251; llama-model.cpp:3489-3498),
+    # so its attention/indexer KV is additional to the trunk estimate.  It is
+    # allocated on the device of the MTP layer (llama-kv-cache.cpp:214-220) and
+    # never holds recurrent/PLE state (n_rs_seq = 0, filter_recr = false).
+    mtp_kv = hybrid_kv.estimate_mtp(
+        meta,
+        ctx=ctx,
+        kv_type=mtp_kv_type,
+        n_seq_max=parallel,
+        ubatch=ubatch,
+        kv_unified=kv_unified,
+        swa_full=swa_full,
+    )
+    mtp_first_gpu = _i_gpu_start(n_slots, ngl)
+    # The MTP block is layer n_layer; it sits on the GPU when the offload window
+    # reaches it (llama.cpp picks the cache buffer from model.dev_layer()).
+    mtp_kv_on_gpu = n_layer >= mtp_first_gpu
+    mtp_kv_gpu_bytes = int(mtp_kv["total_bytes"]) if (load_mtp and mtp_kv_on_gpu) else 0
+    mtp_kv_cpu_bytes = int(mtp_kv["total_bytes"]) - mtp_kv_gpu_bytes if load_mtp else 0
+
+    # WP-L1a: where the -ot CPU override actually parks the MTP experts.  The
+    # placement is llama.cpp's: repackable CPU weights become anonymous
+    # CPU_REPACK buffers (RAM), not file-backed pages.
+    repack_set = repack_types
+    if repack_set is None:
+        repack_set = moe_place.host_repack_types()
+    mtp_expert_pools = {
+        "cpu_repack_anon": 0,
+        "cpu_file": 0,
+        "cpu_anon": 0,
+        "vulkan_host": 0,
+        "xdna_host_pinned": 0,
+    }
+    for tensor in (mtp_expert_tensors if mtp_experts_cpu else []):
+        name = str(tensor.get("name", ""))
+        dtype = str(tensor.get("type", ""))
+        nbytes = int(tensor["nbytes"])
+        repackable = bool(repack) and dtype in repack_set
+        if (
+            xdna_types
+            and dtype in xdna_types
+            and name.endswith(".weight")
+            and claim_mul_mat_id
+        ):
+            pool = "xdna_host_pinned"
+        elif mmap:
+            pool = "cpu_repack_anon" if repackable else "cpu_file"
+        elif no_host:
+            pool = "cpu_repack_anon" if repackable else "cpu_anon"
+        else:
+            # No mmap and a host buffer is allowed: llama.cpp chooses
+            # Vulkan_Host, a pinned host buffer (moe_place.place_tensors).
+            pool = "vulkan_host"
+        mtp_expert_pools[pool] += nbytes
+    mtp_expert_repacked = mtp_expert_pools["cpu_repack_anon"] > 0
+    mtp_expert_file_bytes = mtp_expert_pools["cpu_file"]
+
     def _row(n: int, layers: frozenset[int] | None = None) -> dict[str, Any]:
         placed = moe_place.place_tensors(
             tensors,
@@ -2450,6 +2703,7 @@ def compute_moe_preflight(
             no_host=no_host,
             lazy_mode=lazy_mode,
             load_mtp=load_mtp,
+            mtp_experts_cpu=mtp_experts_cpu,
             xdna_types=xdna_types,
             claim_mul_mat_id=claim_mul_mat_id,
             repack=repack,
@@ -2460,6 +2714,7 @@ def compute_moe_preflight(
             placed["vulkan0"]
             + placed["vulkan_host"]
             + kv["gpu_bytes"]
+            + mtp_kv_gpu_bytes
             + MOE_COMPUTE_MARGIN_BYTES
             + moe_cache_bytes
         )
@@ -2468,6 +2723,7 @@ def compute_moe_preflight(
             + placed["cpu_repack_anon"]
             + placed["xdna_host_pinned"]
             + kv["cpu_bytes"]
+            + mtp_kv_cpu_bytes
             + MOE_RAM_MARGIN_BYTES
         )
         hot_cpu_file = placed["hot_cpu_file"]
@@ -2496,6 +2752,8 @@ def compute_moe_preflight(
             "skipped_mtp_bytes": placed["skipped_mtp"],
             "gtt_need_bytes": gtt,
             "moe_cache_bytes": moe_cache_bytes,
+            "mtp_kv_gpu_bytes": mtp_kv_gpu_bytes,
+            "mtp_kv_cpu_bytes": mtp_kv_cpu_bytes,
             "anon_need_bytes": anon_need,
             "ram_need_bytes": anon_need,
             "gtt_short_bytes": gtt_short,
@@ -2526,6 +2784,7 @@ def compute_moe_preflight(
             no_host=no_host,
             lazy_mode=lazy_mode,
             load_mtp=load_mtp,
+            mtp_experts_cpu=mtp_experts_cpu,
             xdna_types=xdna_types,
             claim_mul_mat_id=claim_mul_mat_id,
             repack=repack,
@@ -2571,6 +2830,32 @@ def compute_moe_preflight(
                 f"--cpu-moe-layers: layer(s) {format_layer_ranges(missing)} have no expert "
                 "tensors in the modeled trunk (skipped)."
             )
+
+    if load_mtp and mtp_kv["total_bytes"]:
+        mtp_kv_pool = "Vulkan0 GTT" if mtp_kv_gpu_bytes else "host RAM"
+        notes.append(
+            f"MTP draft context: llama.cpp runs a second context that caches only "
+            f"blk.{n_layer} ({mtp_kv['attn_layers']} attention + {mtp_kv['indexer_layers']} "
+            f"indexer layer), adding {_fmt_mib(mtp_kv['total_bytes'])} of {mtp_kv_type} KV "
+            f"to {mtp_kv_pool}; it holds no recurrent state."
+        )
+
+    if mtp_experts_cpu:
+        places = ", ".join(
+            f"{_fmt_mib(size)} {pool}" for pool, size in mtp_expert_pools.items() if size
+        ) or "no bytes"
+        if mtp_expert_repacked and mtp_expert_file_bytes == 0:
+            detail = "all in anonymous CPU repack buffers counted in RAM need, not file-backed"
+        elif mtp_expert_bytes and mtp_expert_file_bytes == mtp_expert_bytes:
+            detail = "file-backed host bytes"
+        else:
+            detail = "split across host pools (see mtp_expert_pools)"
+        notes.append(
+            f"MTP (--spec-type {MTP_SPEC_TYPE}): blk.{n_layer} expert weights "
+            f"({_fmt_mib(mtp_expert_bytes)}) stay host-resident via "
+            f"-ot '{mtp_expert_override(n_layer)}' -> {places}; {detail}. Only the remaining "
+            f"{_fmt_mib(mtp_bytes - mtp_expert_bytes)} non-expert bytes raise GTT need."
+        )
 
     warnings: list[str] = []
     if gtt_free_bytes is None:
@@ -2634,7 +2919,20 @@ def compute_moe_preflight(
         "xdna": xdna,
         "lazy_mode": lazy_mode,
         "load_mtp": load_mtp,
+        "mtp_experts_cpu": mtp_experts_cpu,
+        "mtp_layer": n_layer if n_layer < n_layer_all else None,
+        "mtp_bytes": mtp_bytes,
+        "mtp_expert_bytes": mtp_expert_bytes,
+        "mtp_nonexpert_bytes": mtp_bytes - mtp_expert_bytes,
+        "mtp_expert_pools": mtp_expert_pools,
+        "mtp_expert_repacked": mtp_expert_repacked,
+        "mtp_expert_file_bytes": mtp_expert_file_bytes,
+        "mtp_kv_type": mtp_kv_type,
+        "mtp_kv": mtp_kv,
+        "mtp_kv_gpu_bytes": mtp_kv_gpu_bytes,
+        "mtp_kv_cpu_bytes": mtp_kv_cpu_bytes,
         "repack": repack,
+        "spec_n_max": spec_n_max,
         "claim_mul_mat_id": claim_mul_mat_id,
         "notes": notes,
         "compute_margin_bytes": MOE_COMPUTE_MARGIN_BYTES,
@@ -2962,6 +3260,10 @@ def build_serve_command(
     moe_cache_cpu_share: float | None = None,
     slot_save_path: str | Path | None = None,
     ctx_checkpoints: int | None = None,
+    mtp_experts_cpu: bool = False,
+    mtp_layer: int | None = None,
+    spec_draft_n_max: int = MTP_SPEC_DRAFT_N_MAX_DEFAULT,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build exact llama-server argv and GGML_XDNA_* environment for hybrid Vulkan0+XDNA0 serving."""
     sdir = Path(state_dir)
@@ -3024,6 +3326,25 @@ def build_serve_command(
             extra_args, "--moe-cache-cpu-share"
         ):
             argv.extend(["--moe-cache-cpu-share", _fmt_share(moe_cache_cpu_share)])
+    if mtp_experts_cpu:
+        # WP-L1a: ``--spec-type draft-mtp`` is what makes llama-server load the
+        # MTP block (common/common.cpp:1727 sets mparams.load_mtp for the
+        # DRAFT_MTP type). ``--nextn`` exists but is IMATRIX-only
+        # (common/arg.cpp:3201-3207) and ``--mtp`` is download-only
+        # (common/arg.cpp:3101-3107), so neither belongs in the server argv.
+        if mtp_layer is None:
+            raise CohercerError(
+                "MTP expert CPU offload needs the model's MTP layer index from the "
+                "MoE preflight n_layer; see --mtp."
+            )
+        # --spec-type accumulates upstream, so a passthrough list (CLI or
+        # LLAMA_ARG_SPEC_TYPE) that omits draft-mtp would silently disable MTP.
+        # Add it only when the effective list lacks it.
+        if MTP_SPEC_TYPE not in effective_spec_types(extra_args, env):
+            argv.extend(["--spec-type", MTP_SPEC_TYPE])
+        if not _extra_has_flag(extra_args, "--spec-draft-n-max"):
+            argv.extend(["--spec-draft-n-max", str(int(spec_draft_n_max))])
+        argv.extend(["-ot", mtp_expert_override(mtp_layer)])
     if load_mode is not None:
         argv.extend(["-lm", str(load_mode)])
     if lazy_mode is not None:
@@ -3051,12 +3372,12 @@ def build_serve_command(
                 raise CohercerError("--mlock is forbidden for unified-memory APU hybrid serving")
             argv.append(item)
 
-    env: dict[str, str] = {}
+    server_env: dict[str, str] = {}
     if xdna:
         eff_log_level = (
             str(log_level) if log_level is not None else os.environ.get("GGML_XDNA_LOG_LEVEL", "2")
         )
-        env = {
+        server_env = {
             "GGML_BACKEND_PATH": str(backend_so),
             "GGML_XDNA_MODE": "accel",
             "GGML_XDNA_PROFILE": profile or "auto",
@@ -3066,10 +3387,10 @@ def build_serve_command(
             "GGML_XDNA_LOG_LEVEL": eff_log_level,
         }
         if moe:
-            env["GGML_XDNA_CLAIM_MUL_MAT_ID"] = "0"
+            server_env["GGML_XDNA_CLAIM_MUL_MAT_ID"] = "0"
     return {
         "argv": argv,
-        "env": env,
+        "env": server_env,
         "stats_out": str(stats_out),
         "xdna": bool(xdna),
     }
@@ -3930,6 +4251,14 @@ def _resolve_serve_cpu_moe(
     )
     require_moe_cache_flags(llama_server, moe_cache_mib, preset=preset, cpu_share=moe_cache_share)
     extra = list(args.extra_arg)
+    mtp_plan = resolve_mtp_settings(
+        preset,
+        getattr(args, "mtp", False),
+        getattr(args, "spec_draft_n_max", None),
+        extra_args=extra,
+        env=os.environ,
+    )
+    mtp_kv_type = resolve_mtp_kv_type(extra, os.environ)
     try:
         eff_ctx = int(_last_flag_value(extra, ("-c", "--ctx-size"), str(ctx)))
         parallel = int(_last_flag_value(extra, ("-np", "--parallel"), str(args.parallel)))
@@ -3953,7 +4282,9 @@ def _resolve_serve_cpu_moe(
         default_lzm = os.environ.get("LLAMA_ARG_LAZY_MODE", "auto")
     lazy_mode = _last_flag_value(extra, ("-lzm", "--lazy-mode"), default_lzm)
     no_repack = any(t in ("-nr", "--no-repack") for t in extra) or bool(preset and preset.get("no_repack"))
-    load_mtp = bool(preset and preset.get("load_mtp"))
+    # WP-L1a: --mtp loads the MTP block and keeps its experts on the host.  A
+    # passthrough --spec-type draft-mtp also loads it (upstream appends types).
+    load_mtp = bool(preset and preset.get("load_mtp")) or mtp_plan.load_mtp
     no_host = "--no-host" in extra or bool(os.environ.get("LLAMA_ARG_NO_HOST", "").strip())
     if args.assume_vulkan_nvfp4_scale:
         capable, reason = True, "--assume-vulkan-nvfp4-scale"
@@ -3990,6 +4321,9 @@ def _resolve_serve_cpu_moe(
                 xdna=xdna_backend_active(backend_so) if xdna is None else xdna,
                 lazy_mode=lazy_mode,
                 load_mtp=load_mtp,
+                mtp_experts_cpu=mtp_plan.enabled,
+                spec_n_max=mtp_plan.n_max if load_mtp else 0,
+                mtp_kv_type=mtp_kv_type,
                 repack=not no_repack,
                 moe_cache_mib=moe_cache_mib,
                 cpu_moe_layers=layer_set,
@@ -4075,7 +4409,14 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     xdna = xdna_wanted and xdna_backend_active(backend_so)
     load_mode = str(preset.get("load_mode", "auto")) if preset else "auto"
     lazy_mode = str(preset.get("lazy_mode", "auto")) if preset else "auto"
-    load_mtp = bool(preset.get("load_mtp", False)) if preset else False
+    mtp_plan = resolve_mtp_settings(
+        preset,
+        getattr(args, "mtp", False),
+        getattr(args, "spec_draft_n_max", None),
+        extra_args=getattr(args, "extra_arg", None),
+        env=os.environ,
+    )
+    load_mtp = (bool(preset.get("load_mtp", False)) if preset else False) or mtp_plan.load_mtp
     repack = not bool(preset.get("no_repack", False)) if preset else True
     moe_cache_mib, moe_cache_share = resolve_moe_cache(
         preset,
@@ -4105,6 +4446,9 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         xdna=xdna,
         lazy_mode=lazy_mode,
         load_mtp=load_mtp,
+        mtp_experts_cpu=mtp_plan.enabled,
+        spec_n_max=mtp_plan.n_max if load_mtp else 0,
+        mtp_kv_type=resolve_mtp_kv_type(getattr(args, "extra_arg", None), os.environ),
         repack=repack,
     )
     report = run_moe_preflight(
@@ -4267,25 +4611,23 @@ def warm_experts_command(
 
     ``layer_spec`` is an explicit ``--cpu-moe-layers`` spec and wins over
     ``n_cpu_moe``; it warms exactly that set (``-ot`` keeps exactly those expert
-    rows in the CPU buffer, and an MTP block index selected in the set is warmed
-    with it). ``n_cpu_moe`` is the already-resolved effective N, where
-    ``CPU_MOE_ALL`` means every trunk MoE block; only that form takes the extra
-    ``mtp_layer`` block.
+    rows in the CPU buffer). ``mtp_layer`` is a separate, additional ``-ot`` for
+    the MTP block, so it is warmed alongside either selection when MTP experts
+    are CPU-resident. ``n_cpu_moe`` is the already-resolved effective N, where
+    ``CPU_MOE_ALL`` means every trunk MoE block.
     """
     script = Path(__file__).resolve().parent / "warm_ranges.py"
     head = ["python3", str(script), str(model_path)]
     tail = ["--wait-health", health_url] if health_url else []
+    mtp_args = ["--mtp-layer", str(int(mtp_layer))] if mtp_layer is not None else []
     if layer_spec:
         layers = parse_cpu_moe_layers(layer_spec)
         if not layers:
             return None
-        return head + ["--layers", format_layer_ranges(layers)] + tail
+        return head + ["--layers", format_layer_ranges(layers)] + mtp_args + tail
     if not n_cpu_moe or int(n_cpu_moe) <= 0:
         return None
-    argv = head + ["--n-cpu-moe", str(int(n_cpu_moe))]
-    if mtp_layer is not None:
-        argv.extend(["--mtp-layer", str(int(mtp_layer))])
-    return argv + tail
+    return head + ["--n-cpu-moe", str(int(n_cpu_moe))] + mtp_args + tail
 
 
 def _warm_moe_block_count(
@@ -4341,6 +4683,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
         extra_args=args.extra_arg,
         env=os.environ,
     )
+    mtp_plan = resolve_mtp_settings(
+        preset,
+        getattr(args, "mtp", False),
+        getattr(args, "spec_draft_n_max", None),
+        extra_args=args.extra_arg,
+        env=os.environ,
+    )
 
     ctx_force_above = preset.get("ctx_force_above") if preset else None
     if ctx_force_above is not None and ctx > int(ctx_force_above) and not args.force:
@@ -4354,6 +4703,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     notices: list[str] = []
     guard_warnings: list[str] = []
+    if not mtp_plan.enabled and getattr(args, "spec_draft_n_max", None) is not None:
+        notices.append("--spec-draft-n-max only applies with --mtp (or a preset mtp_experts_cpu=true); ignored.")
+    if mtp_plan.enabled and mtp_plan.emit_spec_type and mtp_plan.spec_types:
+        notices.append(
+            f"--mtp appends {MTP_SPEC_TYPE} to the passthrough --spec-type list "
+            f"({', '.join(mtp_plan.spec_types)}); llama-server accumulates types, so both run."
+        )
     llama_server, backend_so = select_serve_toolchain(preset, repo_root, notices=notices)
     moe_mode = is_moe_model_mode(preset, model_path)
     cpu_moe_layers_spec = _cpu_moe_layers_from_args(args, preset)
@@ -4383,6 +4739,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
         # CPU-MoE flag is still validated and passed through to llama-server.
         _user_cpu_moe_from_args(args.n_cpu_moe, args.extra_arg)
         n_cpu_moe, moe_report = args.n_cpu_moe, None
+
+    # WP-L1a: the MTP block index is the model's trunk layer count, never a
+    # hard-coded 40. Take it from the preflight report (moe_place._layer_counts:
+    # block_count - nextn_predict_layers).
+    mtp_layer: int | None = None
+    if mtp_plan.enabled:
+        if moe_report is not None and moe_report.get("n_layer") is not None:
+            mtp_layer = int(moe_report["n_layer"])
+        else:
+            raise CohercerError(
+                "--mtp needs the MoE preflight's n_layer to place the MTP experts; "
+                "the model header was not read. Pass a readable GGUF --model."
+            )
 
     if not moe_mode:
         offload_warning = dense_offload_warning(model_path, ngl=ngl, ctx=ctx, kv_type=kv_type)
@@ -4486,6 +4855,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
         moe_cache_cpu_share=moe_cache_cpu_share,
         slot_save_path=slot_dir,
         ctx_checkpoints=slot_ctx_checkpoints,
+        mtp_experts_cpu=mtp_plan.enabled,
+        mtp_layer=mtp_layer,
+        spec_draft_n_max=mtp_plan.n_max,
+        env=os.environ,
     )
     if moe_mode or requires_mmap:
         guard_warnings.extend(
@@ -4571,19 +4944,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
         warm_layers_spec = _cpu_moe_layers_from_args(args, preset)
         if moe_report is not None and moe_report.get("cpu_moe_layers"):
             warm_layers_spec = format_layer_ranges(moe_report["cpu_moe_layers"])
-        mtp_layer: int | None = None
-        if (
-            preset
-            and preset.get("load_mtp")
-            and moe_report is not None
-            and moe_report.get("n_layer") is not None
-        ):
-            mtp_layer = int(moe_report["n_layer"])
+        # ``mtp_layer`` is set only when --mtp/preset mtp_experts_cpu emitted the
+        # MTP -ot, so warming it follows the actual CPU placement. It is warmed
+        # in addition to an explicit layer set (both -ot regexes are live).
         health_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
         health_url = f"http://{health_host}:{int(args.port)}/health"
         if warm_layers_spec:
             warm_cmd = warm_experts_command(
-                model_path, layer_spec=warm_layers_spec, health_url=health_url
+                model_path,
+                layer_spec=warm_layers_spec,
+                mtp_layer=mtp_layer,
+                health_url=health_url,
             )
         else:
             warm_setting = effective_n_cpu_moe(
@@ -4632,6 +5003,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "dir": str(slot_dir) if slot_dir is not None else None,
                 "quota_mib": int(getattr(args, "slot_quota_mib", SLOT_QUOTA_MIB_DEFAULT)),
                 "ctx_checkpoints": slot_ctx_checkpoints,
+            },
+            "mtp": {
+                "enabled": mtp_plan.enabled,
+                "layer": mtp_layer,
+                "spec_type": MTP_SPEC_TYPE if mtp_plan.enabled else None,
+                "spec_draft_n_max": mtp_plan.n_max if mtp_plan.enabled else None,
+                "spec_types": list(mtp_plan.spec_types),
             },
             "guard": {
                 "systemd_used": guarded.systemd_used,
@@ -5319,6 +5697,15 @@ def build_parser() -> argparse.ArgumentParser:
         help='Check an explicit expert-layer set instead of N (e.g. "10-21" or "3,5,10-12"); '
         "models the serve -ot placement.",
     )
+    p_pre.add_argument(
+        "--mtp", action="store_true", default=False,
+        help="Model MTP/NextN drafting with the MTP block's experts on the CPU "
+        "(preset mtp_experts_cpu=true, or this flag).",
+    )
+    p_pre.add_argument(
+        "--spec-draft-n-max", type=int, default=None, metavar="K",
+        help="Draft tokens per speculative pass when MTP is on (llama.cpp default: 3).",
+    )
     p_pre.add_argument("--ngl", type=int, help="GPU offload layers (default: preset, else all).")
     p_pre.add_argument("--no-host", action="store_true", help="Model llama-server --no-host (no Vulkan_Host buffer).")
     p_pre.add_argument("--llama-dir", help="llama.cpp tree to probe for Vulkan NVFP4+scale support.")
@@ -5441,6 +5828,16 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SPEC",
         help='Keep an explicit expert-layer set on CPU via -ot (e.g. "10-21" or "3,5,10-12"); '
         "mutually exclusive with --n-cpu-moe/-ncmoe.",
+    )
+    p_srv.add_argument(
+        "--mtp", action="store_true", default=False,
+        help="Enable MTP/NextN speculative decoding with the draft block's experts on the CPU: "
+        "emits llama-server --spec-type draft-mtp, --spec-draft-n-max K and "
+        "-ot 'blk.N.ffn_.*_exps=CPU' for the model's MTP layer (default: preset mtp_experts_cpu, off).",
+    )
+    p_srv.add_argument(
+        "--spec-draft-n-max", type=int, default=None, metavar="K",
+        help="Tokens to draft per MTP pass (llama-server --spec-draft-n-max; default: 3, llama.cpp's own).",
     )
     p_srv.add_argument(
         "--moe-cache-mib", type=int, default=None,

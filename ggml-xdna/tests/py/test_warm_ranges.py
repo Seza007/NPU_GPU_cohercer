@@ -170,12 +170,18 @@ class TestWarmRanges(unittest.TestCase):
             [(r["start"], r["end"]) for r in ranges],
             [ext["blk.2.ffn_up_exps.weight"]],
         )
-        # A layer set is not widened by a stray first-N value or MTP block.
+        # A layer set is not widened by a stray first-N value; the MTP block is
+        # the one addition, because cohercer emits a separate -ot for it.
         same = self.warm.compute_expert_ranges(
             gguf_path, n_cpu_moe=0, mtp_layer=40, layers=frozenset({1})
         )
-        self.assertEqual([(r["start"], r["end"]) for r in same],
-                         [ext["blk.1.ffn_gate_exps.weight"]])
+        self.assertEqual(
+            [(r["start"], r["end"]) for r in same],
+            [
+                ext["blk.1.ffn_gate_exps.weight"],
+                ext["blk.40.ffn_gate_exps.weight"],
+            ],
+        )
 
     def test_explicit_layer_set_includes_chexps_branching_tensors(self) -> None:
         """The -ot regex covers ``*_chexps``; the warm-up must page those in too."""
@@ -214,16 +220,31 @@ class TestWarmRanges(unittest.TestCase):
         self.assertIsNone(payload["n_cpu_moe"])
         self.assertEqual(payload["total_bytes"], 96)
 
-    def test_cli_rejects_huge_or_conflicting_layer_specs(self) -> None:
+    def test_cli_rejects_huge_layer_specs(self) -> None:
         gguf_path, _data_offset, _ext = self._build_fixture()
         err = io.StringIO()
         with mock.patch("sys.stderr", err), self.assertRaises(SystemExit):
             self.warm.main([str(gguf_path), "--layers", "0-999999999", "--dry-run"])
         self.assertIn("more than", err.getvalue())
-        err2 = io.StringIO()
-        with mock.patch("sys.stderr", err2), self.assertRaises(SystemExit):
-            self.warm.main([str(gguf_path), "--layers", "1", "--mtp-layer", "40"])
-        self.assertIn("--mtp-layer", err2.getvalue())
+
+    def test_cli_layers_plus_mtp_layer_warms_both(self) -> None:
+        gguf_path, _data_offset, ext = self._build_fixture()
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            rc = self.warm.main(
+                [str(gguf_path), "--layers", "1", "--mtp-layer", "40", "--dry-run"]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["layers"], [1])
+        self.assertEqual(payload["mtp_layer"], 40)
+        self.assertEqual(
+            [(r["start"], r["end"]) for r in payload["ranges"]],
+            [
+                ext["blk.1.ffn_gate_exps.weight"],
+                ext["blk.40.ffn_gate_exps.weight"],
+            ],
+        )
 
     def test_file_opened_rdonly_only_and_no_writes_or_fadvise(self) -> None:
         gguf_path, _data_offset, _ext = self._build_fixture()

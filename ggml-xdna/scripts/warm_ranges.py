@@ -47,10 +47,11 @@ def compute_expert_ranges(
 ) -> list[dict[str, Any]]:
     """Compute merged ``[start, end)`` byte ranges for CPU MoE expert tensors.
 
-    Exactly one selection is required: ``n_cpu_moe`` (first-N rule, plus the
-    optional ``mtp_layer`` block) or ``layers`` (an explicit block-index set, as
-    emitted for ``cohercer --cpu-moe-layers``). The explicit set wins when both
-    are given so a caller cannot silently widen it.
+    ``n_cpu_moe`` selects the first-N rule and ``layers`` an explicit block-index
+    set (as emitted for ``cohercer --cpu-moe-layers``). At least one of them is
+    required; the explicit set wins over N. ``mtp_layer`` adds that block on top
+    of either selection, because cohercer emits a second ``-ot`` for the MTP
+    block and llama.cpp applies both.
     """
     if layers is None:
         if n_cpu_moe is None:
@@ -60,6 +61,7 @@ def compute_expert_ranges(
     if mtp_layer is not None and mtp_layer < 0:
         raise ValueError(f"mtp_layer must be >= 0, got {mtp_layer}")
     selected = frozenset(int(layer) for layer in layers) if layers is not None else None
+    mtp_block = int(mtp_layer) if mtp_layer is not None else None
 
     parsed = cohercer.read_gguf_model_tensors(gguf_path)
     default_path = str(parsed.get("path", gguf_path))
@@ -72,10 +74,12 @@ def compute_expert_ranges(
         if not match:
             continue
         blk_idx = int(match.group(1))
-        if selected is not None:
+        if mtp_block is not None and blk_idx == mtp_block:
+            pass
+        elif selected is not None:
             if blk_idx not in selected:
                 continue
-        elif blk_idx >= n_cpu_moe and (mtp_layer is None or blk_idx != mtp_layer):
+        elif blk_idx >= n_cpu_moe:
             continue
         nbytes = int(tensor["nbytes"])
         if nbytes <= 0:
@@ -284,7 +288,12 @@ def build_parser() -> argparse.ArgumentParser:
         help='Explicit CPU expert layer set such as "10-21" or "3,5,10-12" '
         "(wins over --n-cpu-moe).",
     )
-    parser.add_argument("--mtp-layer", type=int, default=None, help="Optional MTP block index to also warm.")
+    parser.add_argument(
+        "--mtp-layer",
+        type=int,
+        default=None,
+        help="Optional MTP block index; added on top of --n-cpu-moe or --layers.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print merged byte ranges JSON and exit.")
     parser.add_argument(
         "--wait-health",
@@ -304,10 +313,11 @@ def main(argv: list[str] | None = None) -> int:
             layers = cohercer.parse_cpu_moe_layers(args.layers)
         except cohercer.CohercerError as exc:
             parser.error(str(exc))
-        if args.mtp_layer is not None:
-            # The N form adds the MTP block on top; an explicit set never does.
-            parser.error("--layers already selects blocks; drop --mtp-layer")
-        ranges = compute_expert_ranges(args.gguf, layers=layers)
+        # An explicit set plus the MTP block: cohercer emits both -ot regexes,
+        # so both stay CPU-resident and both are warmed here.
+        ranges = compute_expert_ranges(
+            args.gguf, layers=layers, mtp_layer=args.mtp_layer
+        )
     elif args.n_cpu_moe is not None:
         ranges = compute_expert_ranges(args.gguf, args.n_cpu_moe, mtp_layer=args.mtp_layer)
     else:
