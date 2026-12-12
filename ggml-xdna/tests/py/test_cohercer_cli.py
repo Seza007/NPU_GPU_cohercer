@@ -1914,8 +1914,9 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
         mx = next(a for a in plan["argv"] if a.startswith("MemoryMax="))
         self.assertTrue(high[11:].isdigit(), high)
         self.assertTrue(mx[10:].isdigit(), mx)
-        # Derived from MemAvailable (12.5 GiB), not the 18.25 GiB UMA budget.
-        self.assertLess(int(mx[10:]), int(12.5 * GIB))
+        # A non-GTT scope sized from MemAvailable and the floor, not the 18.25 GiB UMA budget.
+        self.assertLess(int(mx[10:]), 9 * GIB)
+        self.assertGreater(int(mx[10:]), int(high[11:]))
         guard = plan["guard"]
         self.assertTrue(guard["forced"])
         self.assertGreater(guard["forced_shortfall_bytes"], 0)

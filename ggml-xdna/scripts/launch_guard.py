@@ -264,12 +264,14 @@ def forced_limits(
 
     ``--force`` used to fall back to :func:`calibration_limits`, which renders
     ``MemoryHigh=infinity`` and a ``MemoryMax`` that ignores live memory, so a
-    forced run was silently unbounded.  Here both limits stay numeric and are
-    derived from what the machine has: the physical cap is ``min(uma_budget,
-    MemAvailable)`` minus the free margin (``uma_budget`` alone when
-    ``MemAvailable`` is unreadable), never below the §7.1 floor so the model's
-    own working set is not throttled.  ``MemoryHigh`` sits one margin below
-    ``MemoryMax``.  The shortfall against the floor is recorded in
+    forced run was silently unbounded.  Here both limits stay numeric and keep
+    the §7.1 meaning: the scope holds the non-GTT bytes, so ``MemoryMax`` is
+    ``scope_phys = min(uma - gtt, MemAvailable - gtt - margin)`` (``uma - gtt``
+    alone when ``MemAvailable`` is unreadable), raised to the §7.1 floor
+    ``anon + hot + margin`` when the gate failed so the model's own working set
+    is not throttled below what it needs.  ``MemoryHigh`` sits one margin below
+    ``MemoryMax``.  Both shift up by ``gtt_need`` when GTT is charged to the
+    scope.  The shortfall against the floor is recorded in
     ``forced_shortfall_bytes`` (0 when the gate would have passed).
     """
     uma = _coerce_bytes("uma_budget", uma_budget)
@@ -280,17 +282,14 @@ def forced_limits(
     swap = _coerce_bytes("swap_max", swap_max)
     charged = bool(gtt_charged)
 
-    if mem_available_live is None:
-        phys_cap = uma
-        scope_phys = uma - gtt
-    else:
+    scope_phys = uma - gtt
+    if mem_available_live is not None:
         live = _coerce_bytes("mem_available_live", mem_available_live)
-        phys_cap = min(uma, live)
-        scope_phys = min(uma - gtt, live - gtt - margin_bytes)
+        scope_phys = min(scope_phys, live - gtt - margin_bytes)
     required_floor = anon + hot + margin_bytes
     shortfall = max(required_floor - scope_phys, 0)
     gtt_shift = gtt if charged else 0
-    memory_max = max(phys_cap - margin_bytes, required_floor) + gtt_shift
+    memory_max = max(scope_phys, required_floor) + gtt_shift
     memory_high = max(memory_max - margin_bytes, 1)
     return ScopeLimits(
         memory_high_bytes=memory_high,

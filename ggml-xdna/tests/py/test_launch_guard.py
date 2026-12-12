@@ -216,35 +216,42 @@ class TestForcedLimits(_NoSubprocessMixin, _GiBAssertions, unittest.TestCase):
             int(ANON_GIB * GIB), int(HOT_GIB * GIB),
         )
 
-    def test_forced_limits_are_numeric_and_follow_mem_available(self):
-        # live 12.5 GiB < gtt+floor: gate fails (scope_phys 1.2, floor 5.0).
+    def test_forced_limits_hold_non_gtt_bytes_only_like_a_passing_scope(self):
+        # live 12.5 GiB: scope_phys = 12.5-10.3-1.0 = 1.2 < floor 5.0, so the
+        # scope is raised to the floor (max 5.0, high 4.0), never to ~11 GiB.
         limits = _guard().forced_limits(*self._args(12.5))
         self.assertTrue(limits.ok)
         self.assertTrue(limits.forced)
         self.assertFalse(limits.memory_high_unbounded)
-        self.assertIsNotNone(limits.memory_high_bytes)
-        # phys cap min(18.25, 12.5) - margin 1.0 = 11.5 >= floor 5.0
-        self.assertGiB(limits.memory_max_bytes, 11.5)
-        self.assertGiB(limits.memory_high_bytes, 10.5)
+        self.assertGiB(limits.memory_max_bytes, 5.0)
+        self.assertGiB(limits.memory_high_bytes, 4.0)
         self.assertGiB(limits.scope_phys_bytes, 1.2)
         self.assertGiB(limits.forced_shortfall_bytes, 3.8)
 
-    def test_forced_limits_never_below_the_floor(self):
-        limits = _guard().forced_limits(*self._args(6.0))
-        # cap 6.0-1.0 = 5.0 equals the floor (0.5 + 3.5 + 1.0 = 5.0)
-        self.assertGreaterEqual(limits.memory_max_bytes, int(5.0 * GIB) - MIB)
-        self.assertGreater(limits.memory_high_bytes, 0)
+    def test_forced_limits_equal_the_passing_scope_when_the_gate_would_pass(self):
+        guard = _guard()
+        passing = guard.scope_limits(*self._args(20.0))
+        forced = guard.forced_limits(*self._args(20.0))
+        self.assertEqual(forced.memory_max_bytes, passing.memory_max_bytes)
+        self.assertEqual(forced.memory_high_bytes, passing.memory_high_bytes)
+        self.assertEqual(forced.forced_shortfall_bytes, 0)
+
+    def test_forced_limits_are_far_below_live_memory_when_gtt_is_large(self):
+        # Regression: 18.18 GiB live must not give a ~17 GiB cap (that never
+        # trips before the system OOM); it is bounded by the floor.
+        limits = _guard().forced_limits(*self._args(18.18))
+        self.assertLess(limits.memory_max_bytes, 9 * GIB)
 
     def test_forced_limits_when_mem_available_is_unreadable_use_uma_only(self):
         limits = _guard().forced_limits(*self._args(None))
         self.assertFalse(limits.memory_high_unbounded)
-        self.assertGiB(limits.memory_max_bytes, 17.25)
-        self.assertGiB(limits.memory_high_bytes, 16.25)
+        self.assertGiB(limits.memory_max_bytes, 18.25 - 10.3)
+        self.assertGiB(limits.memory_high_bytes, 18.25 - 10.3 - 1.0)
 
     def test_forced_limits_shift_by_gtt_when_charged(self):
         limits = _guard().forced_limits(*self._args(12.5), gtt_charged=True)
-        self.assertGiB(limits.memory_max_bytes, 11.5 + GTT_GIB)
-        self.assertGiB(limits.memory_high_bytes, 10.5 + GTT_GIB)
+        self.assertGiB(limits.memory_max_bytes, 5.0 + GTT_GIB)
+        self.assertGiB(limits.memory_high_bytes, 4.0 + GTT_GIB)
 
     def test_forced_limits_never_render_infinity(self):
         guard = _guard()
@@ -253,6 +260,7 @@ class TestForcedLimits(_NoSubprocessMixin, _GiBAssertions, unittest.TestCase):
             cmd = guard.build_guarded_command(["llama-server"], limits, use_systemd=True)
             self.assertNotIn("MemoryHigh=infinity", cmd.argv, live)
             self.assertTrue(any(a.startswith("MemoryHigh=") and a[11:].isdigit() for a in cmd.argv))
+            self.assertGreater(limits.memory_high_bytes, 0)
 
     def test_calibration_is_the_only_unbounded_scope(self):
         limits = _guard().calibration_limits(int(UMA_GIB * GIB))
