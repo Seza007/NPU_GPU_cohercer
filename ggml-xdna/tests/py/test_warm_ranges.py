@@ -162,6 +162,69 @@ class TestWarmRanges(unittest.TestCase):
             ],
         )
 
+    def test_explicit_layer_set_warms_exactly_that_set(self) -> None:
+        """WP-L4a review: --layers warms the -ot set, never the first N blocks."""
+        gguf_path, _data_offset, ext = self._build_fixture()
+        ranges = self.warm.compute_expert_ranges(gguf_path, layers=frozenset({2}))
+        self.assertEqual(
+            [(r["start"], r["end"]) for r in ranges],
+            [ext["blk.2.ffn_up_exps.weight"]],
+        )
+        # A layer set is not widened by a stray first-N value or MTP block.
+        same = self.warm.compute_expert_ranges(
+            gguf_path, n_cpu_moe=0, mtp_layer=40, layers=frozenset({1})
+        )
+        self.assertEqual([(r["start"], r["end"]) for r in same],
+                         [ext["blk.1.ffn_gate_exps.weight"]])
+
+    def test_explicit_layer_set_includes_chexps_branching_tensors(self) -> None:
+        """The -ot regex covers ``*_chexps``; the warm-up must page those in too."""
+        meta = {
+            "general.architecture": "qwen35moe",
+            "general.alignment": 32,
+            "qwen35moe.block_count": 4,
+        }
+        tensors = [
+            ("blk.0.ffn_up_exps.weight", F32, [8], 0),
+            ("blk.3.ffn_gate_chexps.weight", F32, [8], 32),
+            ("blk.3.ffn_up_chexps.weight", F32, [8], 64),
+        ]
+        path, _offset, ext = _write_synthetic_gguf_with_data(
+            self.tmp / "chexps.gguf", meta, tensors
+        )
+        ranges = self.warm.compute_expert_ranges(path, layers=frozenset({3}))
+        self.assertEqual(
+            [(r["start"], r["end"]) for r in ranges],
+            [(ext["blk.3.ffn_gate_chexps.weight"][0], ext["blk.3.ffn_up_chexps.weight"][1])],
+        )
+
+    def test_selection_is_required(self) -> None:
+        gguf_path, _data_offset, _ext = self._build_fixture()
+        with self.assertRaises(ValueError):
+            self.warm.compute_expert_ranges(gguf_path)
+
+    def test_cli_layers_dry_run(self) -> None:
+        gguf_path, _data_offset, ext = self._build_fixture()
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            rc = self.warm.main([str(gguf_path), "--layers", "1,40", "--dry-run"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["layers"], [1, 40])
+        self.assertIsNone(payload["n_cpu_moe"])
+        self.assertEqual(payload["total_bytes"], 96)
+
+    def test_cli_rejects_huge_or_conflicting_layer_specs(self) -> None:
+        gguf_path, _data_offset, _ext = self._build_fixture()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.assertRaises(SystemExit):
+            self.warm.main([str(gguf_path), "--layers", "0-999999999", "--dry-run"])
+        self.assertIn("more than", err.getvalue())
+        err2 = io.StringIO()
+        with mock.patch("sys.stderr", err2), self.assertRaises(SystemExit):
+            self.warm.main([str(gguf_path), "--layers", "1", "--mtp-layer", "40"])
+        self.assertIn("--mtp-layer", err2.getvalue())
+
     def test_file_opened_rdonly_only_and_no_writes_or_fadvise(self) -> None:
         gguf_path, _data_offset, _ext = self._build_fixture()
         resolved_model = str(gguf_path.resolve())
@@ -616,6 +679,45 @@ class TestCohercerWarmExpertsWrapper(unittest.TestCase):
         script = self._warm_script(plan)
         self.assertIsNotNone(script)
         self.assertIn("--n-cpu-moe 14", script)
+
+    def test_warm_experts_warms_the_explicit_layer_set(self) -> None:
+        """WP-L4a review: --warm-experts must warm the -ot set, not first-N."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plan = self._run_dry_run(
+                root,
+                ["--warm-experts", "--cpu-moe-layers", "10-12,15"],
+                n_cpu_moe=None,
+            )
+        script = self._warm_script(plan)
+        self.assertIsNotNone(script)
+        self.assertIn("--layers 10-12,15", script)
+        self.assertNotIn("--n-cpu-moe", script)
+        self.assertNotIn("--mtp-layer", script)
+
+    def test_warm_experts_layer_set_comes_from_the_preflight_report(self) -> None:
+        report = {
+            "applicable": True,
+            "fits": True,
+            "rows": [],
+            "selected_n": 8,
+            "best_effort_n": 8,
+            "cpu_moe_layers": [3, 4, 5, 9],
+            "n_layer": 32,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plan = self._run_dry_run(
+                root,
+                ["--warm-experts", "--cpu-moe-layers", "3-5"],
+                n_cpu_moe=None,
+                moe=True,
+                resolve_cpu_moe=(None, report),
+            )
+        script = self._warm_script(plan)
+        self.assertIsNotNone(script)
+        self.assertIn("--layers 3-5,9", script)
+        self.assertNotIn("--n-cpu-moe", script)
 
     def test_zero_n_cpu_moe_skips_the_warm_up(self) -> None:
         with tempfile.TemporaryDirectory() as td:

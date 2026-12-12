@@ -18,6 +18,7 @@ import re
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1453,6 +1454,26 @@ class CpuMoeLayersTests(_Base):
         with self.assertRaises(self.coh.CohercerError):
             parse("0-3", max_layer=2)
 
+    def test_huge_range_is_rejected_before_expansion(self) -> None:
+        """WP-L4a review: bounds are validated before any set materialization."""
+        started = time.monotonic()
+        with self.assertRaises(self.coh.CohercerError) as ctx:
+            self.coh.parse_cpu_moe_layers("0-999999999")
+        self.assertIn("more than", str(ctx.exception))
+        with self.assertRaises(self.coh.CohercerError) as ctx:
+            self.coh.parse_cpu_moe_layers("0-999999999999")
+        self.assertIn("more than", str(ctx.exception))
+        # Model-bounded callers get the out-of-range message instead.
+        with self.assertRaises(self.coh.CohercerError) as ctx:
+            self.coh.parse_cpu_moe_layers("0-999999999", max_layer=22)
+        self.assertIn("out of range", str(ctx.exception))
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_serve_rejects_a_huge_layer_range(self) -> None:
+        rc, _, err = self._serve("--cpu-moe-layers", "0-999999999")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("more than", err)
+
     def test_regex_matches_exactly_the_layer_set(self) -> None:
         pattern = re.compile(
             self.coh.cpu_moe_layers_regex(self.coh.parse_cpu_moe_layers("10-21"))
@@ -1510,6 +1531,38 @@ class CpuMoeLayersTests(_Base):
         self.assertFalse(pattern.fullmatch("blk.22.ffn_up_exps.weight"))
         self.assertEqual(plan["moe_preflight"]["layer_set"]["layers"], list(range(10, 22)))
 
+    def test_serve_refuses_extra_ot_passthrough(self) -> None:
+        """WP-L4a review: another -ot wins in llama.cpp and invalidates the estimate."""
+        for extra in (
+            ("--extra-arg=-ot", "--extra-arg=blk.0.ffn_up_exps.weight=Vulkan0"),
+            ("--extra-arg=--override-tensor=blk.0.ffn_up_exps.weight=Vulkan0",),
+            ("--extra-arg=--override_tensor", "--extra-arg=blk.0.attn_q.weight=CPU"),
+        ):
+            with self.subTest(extra=extra):
+                rc, _, err = self._serve("--cpu-moe-layers", "10-21", *extra)
+                self.assertEqual(rc, 1, err)
+                self.assertIn("tensor overrides", err)
+
+    def test_serve_refuses_override_tensor_env(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"LLAMA_ARG_OVERRIDE_TENSOR": "blk.0.ffn_up_exps.weight=Vulkan0"},
+        ):
+            rc, _, err = self._serve("--cpu-moe-layers", "10-21")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("LLAMA_ARG_OVERRIDE_TENSOR", err)
+
+    def test_preflight_refuses_override_tensor_env(self) -> None:
+        model = str(self._small_model(22))
+        with self._fake_host(64 * GIB, 64 * GIB), mock.patch.dict(
+            os.environ, {"LLAMA_ARG_OVERRIDE_TENSOR": "blk.0.ffn_up_exps.weight=CPU"}
+        ):
+            rc, _, err = self._main(
+                ["preflight", "--model", model, "--cpu-moe-layers", "10-21", "--json"]
+            )
+        self.assertEqual(rc, 1, err)
+        self.assertIn("tensor overrides", err)
+
     def test_serve_rejects_layer_set_with_n_cpu_moe(self) -> None:
         for extra in (("--n-cpu-moe", "1"), ("--", "--n-cpu-moe", "1")):
             with self.subTest(extra=extra):
@@ -1529,6 +1582,32 @@ class CpuMoeLayersTests(_Base):
         self.assertLessEqual(
             report["layer_set"]["gtt_need_bytes"], report["rows"][10]["gtt_need_bytes"]
         )
+
+    @staticmethod
+    def _warm_script(plan: dict) -> str | None:
+        argv = plan["argv"]
+        for idx in range(len(argv) - 2):
+            if argv[idx] == "sh" and argv[idx + 1] == "-c" and "warm_ranges.py" in argv[idx + 2]:
+                return argv[idx + 2]
+        return None
+
+    def test_warm_experts_warms_the_served_layer_set(self) -> None:
+        """WP-L4a review: --warm-experts follows --cpu-moe-layers exactly."""
+        rc, plan, err = self._serve("--cpu-moe-layers", "10-21", "--warm-experts")
+        self.assertEqual(rc, 0, err)
+        script = self._warm_script(plan)
+        self.assertIsNotNone(script)
+        self.assertIn("--layers 10-21", script)
+        self.assertNotIn("--n-cpu-moe", script)
+        self.assertNotIn("--mtp-layer", script)
+
+    def test_warm_experts_without_a_layer_set_is_unchanged(self) -> None:
+        rc, plan, err = self._serve("--n-cpu-moe", "6", "--warm-experts")
+        self.assertEqual(rc, 0, err)
+        script = self._warm_script(plan)
+        self.assertIsNotNone(script)
+        self.assertIn("--n-cpu-moe 6", script)
+        self.assertNotIn("--layers", script)
 
 
 if __name__ == "__main__":

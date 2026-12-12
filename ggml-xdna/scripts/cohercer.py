@@ -283,6 +283,15 @@ GUARD_MARGIN_BYTES = _GIB
 DEFAULT_GUARD_SWAP_BYTES = 2 * _GIB
 GTT_CHARGED_DEFAULT = False
 CPU_MOE_ALL = -1
+# WP-L4a: cap for --cpu-moe-layers leaves parsed before the GGUF header is read.
+# Real trunks are far smaller (Qwen4 27B: 64 blocks), so an explicit set above
+# this is a typo such as "0-999999999" and must fail cheaply.
+CPU_MOE_LAYERS_MAX_EXPLICIT = 1024
+# llama.cpp applies the first ``-ot`` that matches (env first, then argv, each
+# with std::regex_search). An extra user override therefore changes placement
+# behind the preflight's back (WP-L4a review: High).
+_OVERRIDE_TENSOR_FLAGS = ("-ot", "--override-tensor")
+_OVERRIDE_TENSOR_ENV = ("LLAMA_ARG_OVERRIDE_TENSOR",)
 # Present only in a llama.cpp tree whose Vulkan backend can run NVFP4 weights with .scale.
 VULKAN_NVFP4_SCALE_MARKER = Path("ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_scale.comp")
 # Matmul weight types ggml-xdna claims in accel mode (is_npu_supported_weight_dtype in
@@ -1850,6 +1859,12 @@ def parse_cpu_moe_layers(spec: str, *, max_layer: int | None = None) -> frozense
     Items are inclusive layer ranges or single zero-based block indices. The
     result is a de-duplicated set. ``max_layer`` is optional: when given, any
     layer above it raises ``CohercerError`` (an out-of-range set).
+
+    Bounds are validated on the range endpoints before the layers are
+    materialized, so ``"0-999999999"`` fails cheaply instead of exhausting
+    memory. Callers that have not read the GGUF header yet (the serve path
+    parses before metadata and validates later) get the
+    ``CPU_MOE_LAYERS_MAX_EXPLICIT`` cardinality cap instead.
     """
     if spec is None:
         raise CohercerError('--cpu-moe-layers needs a spec like "10-21" or "3,5,10-12"')
@@ -1865,7 +1880,8 @@ def parse_cpu_moe_layers(spec: str, *, max_layer: int | None = None) -> frozense
             )
         return int(token)
 
-    layers: set[int] = set()
+    intervals: list[tuple[int, int]] = []
+    total = 0
     for raw in text.split(","):
         part = raw.strip()
         if not part:
@@ -1877,18 +1893,28 @@ def parse_cpu_moe_layers(spec: str, *, max_layer: int | None = None) -> frozense
                 raise CohercerError(
                     f"--cpu-moe-layers range {part!r} in {spec!r} is descending"
                 )
-            layers.update(range(lo, hi + 1))
         else:
-            layers.add(_layer(part))
-    if not layers:
-        raise CohercerError("--cpu-moe-layers needs at least one layer")
-    if max_layer is not None:
-        out_of_range = sorted(layer for layer in layers if layer > max_layer)
-        if out_of_range:
+            lo = hi = _layer(part)
+        if max_layer is not None and hi > max_layer:
             raise CohercerError(
-                f"--cpu-moe-layers layer {out_of_range[0]} is out of range: "
+                f"--cpu-moe-layers range {part!r} in {spec!r} is out of range: "
                 f"the model has layers 0-{max_layer}"
             )
+        if max_layer is None:
+            # No model bound yet: refuse before expanding anything large.
+            total += hi - lo + 1
+            if total > CPU_MOE_LAYERS_MAX_EXPLICIT:
+                raise CohercerError(
+                    f"--cpu-moe-layers {spec!r} expands to more than "
+                    f"{CPU_MOE_LAYERS_MAX_EXPLICIT} layers; give a smaller set"
+                )
+        intervals.append((lo, hi))
+
+    layers: set[int] = set()
+    for lo, hi in intervals:
+        layers.update(range(lo, hi + 1))
+    if not layers:
+        raise CohercerError("--cpu-moe-layers needs at least one layer")
     return frozenset(layers)
 
 
@@ -2728,6 +2754,54 @@ def parse_user_cpu_moe(extra_args: list[str] | None, env: dict[str, str] | None 
     return max(values) if values else None
 
 
+def user_tensor_overrides(
+    extra_args: list[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Return tensor overrides (``-ot`` / ``LLAMA_ARG_OVERRIDE_TENSOR``) the user adds.
+
+    ``llama.cpp`` checks overrides in order (``src/llama-model-loader.cpp``:
+    environment first, then argv) and the first ``std::regex_search`` match wins,
+    so a user override can move tensors between Vulkan0, Vulkan_Host, CPU and
+    XDNA_Host. The preflight only models the placement cohercer emits, so the
+    layer-set path refuses these instead of reporting a stale GTT estimate.
+    """
+    found: list[str] = []
+    env_map = os.environ if env is None else env
+    for env_name in _OVERRIDE_TENSOR_ENV:
+        raw = str(env_map.get(env_name, "") or "").strip()
+        if raw:
+            found.append(f"env {env_name}={raw!r}")
+    tokens = list(extra_args or ())
+    for idx, token in enumerate(tokens):
+        flag, eq, inline = token.partition("=")
+        norm = flag.replace("_", "-") if flag.startswith("--") else flag
+        if norm not in _OVERRIDE_TENSOR_FLAGS:
+            continue
+        if eq:
+            found.append(f"argv {token!r}")
+        else:
+            value = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+            found.append(f"argv {flag} {value!r}".strip())
+    return found
+
+
+def refuse_extra_tensor_overrides(
+    extra_args: list[str] | None,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Raise when a ``--cpu-moe-layers`` launch also carries other ``-ot`` overrides."""
+    overrides = user_tensor_overrides(extra_args, env)
+    if not overrides:
+        return
+    raise CohercerError(
+        "--cpu-moe-layers cannot be combined with other llama-server tensor overrides "
+        f"({', '.join(overrides)}): llama.cpp applies the first matching -ot, so the "
+        "preflight could not model the real placement. Fold those tensors into "
+        "--cpu-moe-layers, or drop the extra -ot/LLAMA_ARG_OVERRIDE_TENSOR."
+    )
+
+
 def effective_n_cpu_moe(
     extra_args: list[str] | None = None,
     env: Mapping[str, str] | None = None,
@@ -2936,6 +3010,8 @@ def build_serve_command(
                 "--cpu-moe-layers is mutually exclusive with --n-cpu-moe/-ncmoe/--cpu-moe; "
                 "give one placement or the other."
             )
+        # The emitted regex is only correct when nothing else overrides placement.
+        refuse_extra_tensor_overrides(extra_args, os.environ)
         layers = parse_cpu_moe_layers(cpu_moe_layers)
         argv.extend(["-ot", f"{cpu_moe_layers_regex(layers)}=CPU"])
     elif n_cpu_moe is not None and parse_user_cpu_moe(extra_args) is None:
@@ -3829,7 +3905,9 @@ def _resolve_serve_cpu_moe(
     (``None`` probes the plugin). MoE presets (Inkling, Qwen4) refuse a no-fit
     launch unless ``--force``; unknown MoE GGUFs warn unless ``--strict-preflight``.
     ``--cpu-moe-layers`` selects an explicit expert-layer set instead of N; it is
-    mutually exclusive with ``--n-cpu-moe``/``--cpu-moe`` passthrough.
+    mutually exclusive with ``--n-cpu-moe``/``--cpu-moe`` passthrough and with any
+    other ``-ot``/``LLAMA_ARG_OVERRIDE_TENSOR`` override (llama.cpp applies the
+    first match, which the estimate cannot model).
     """
     cpu_moe_layers_spec = _cpu_moe_layers_from_args(args, preset)
     user_n = _user_cpu_moe_from_args(args.n_cpu_moe, args.extra_arg)
@@ -3839,6 +3917,10 @@ def _resolve_serve_cpu_moe(
             "give one placement or the other."
         )
     layer_set = parse_cpu_moe_layers(cpu_moe_layers_spec) if cpu_moe_layers_spec is not None else None
+    if layer_set is not None:
+        # Any other -ot (argv or inherited env) can win over the emitted regex and
+        # move tensors the layer-set estimate does not model.
+        refuse_extra_tensor_overrides(args.extra_arg, os.environ)
     moe_cache_mib, moe_cache_share = resolve_moe_cache(
         preset,
         getattr(args, "moe_cache_mib", None),
@@ -4011,6 +4093,8 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             "give one placement or the other."
         )
     layer_set = parse_cpu_moe_layers(cpu_moe_layers_spec) if cpu_moe_layers_spec is not None else None
+    if layer_set is not None:
+        refuse_extra_tensor_overrides(getattr(args, "extra_arg", None), os.environ)
     placement = dict(
         parallel=args.parallel,
         ngl=args.ngl if args.ngl is not None else (int(preset["ngl"]) if preset else None),
@@ -4169,6 +4253,39 @@ def _moe_guard_needs(
         int(anon_need),
         int(row.get("hot_cpu_file_bytes", row.get("file_backed_bytes", 0))),
     )
+
+
+def warm_experts_command(
+    model_path: str | Path,
+    *,
+    layer_spec: str | None = None,
+    n_cpu_moe: int | None = None,
+    mtp_layer: int | None = None,
+    health_url: str = "",
+) -> list[str] | None:
+    """Return the ``warm_ranges.py`` argv for the served CPU expert set, or ``None``.
+
+    ``layer_spec`` is an explicit ``--cpu-moe-layers`` spec and wins over
+    ``n_cpu_moe``; it warms exactly that set (``-ot`` keeps exactly those expert
+    rows in the CPU buffer, and an MTP block index selected in the set is warmed
+    with it). ``n_cpu_moe`` is the already-resolved effective N, where
+    ``CPU_MOE_ALL`` means every trunk MoE block; only that form takes the extra
+    ``mtp_layer`` block.
+    """
+    script = Path(__file__).resolve().parent / "warm_ranges.py"
+    head = ["python3", str(script), str(model_path)]
+    tail = ["--wait-health", health_url] if health_url else []
+    if layer_spec:
+        layers = parse_cpu_moe_layers(layer_spec)
+        if not layers:
+            return None
+        return head + ["--layers", format_layer_ranges(layers)] + tail
+    if not n_cpu_moe or int(n_cpu_moe) <= 0:
+        return None
+    argv = head + ["--n-cpu-moe", str(int(n_cpu_moe))]
+    if mtp_layer is not None:
+        argv.extend(["--mtp-layer", str(int(mtp_layer))])
+    return argv + tail
 
 
 def _warm_moe_block_count(
@@ -4449,29 +4566,39 @@ def cmd_serve(args: argparse.Namespace) -> int:
     argv_list = list(guarded.argv)
     if getattr(args, "warm_experts", False):
         # Warm exactly what llama-server will keep on the CPU: the final argv passthrough
-        # and LLAMA_ARG_* env override the cohercer-emitted (possibly preflight-picked) N.
-        warm_setting = effective_n_cpu_moe(
-            extra_args=args.extra_arg,
-            env=os.environ,
-            cli_value=n_cpu_moe,
-        )
-        if warm_setting == CPU_MOE_ALL:
-            warm_n = _warm_moe_block_count(model_path, moe_report)
+        # and LLAMA_ARG_* env override the cohercer-emitted (possibly preflight-picked) N,
+        # and an explicit --cpu-moe-layers set is warmed as that set, never as first-N.
+        warm_layers_spec = _cpu_moe_layers_from_args(args, preset)
+        if moe_report is not None and moe_report.get("cpu_moe_layers"):
+            warm_layers_spec = format_layer_ranges(moe_report["cpu_moe_layers"])
+        mtp_layer: int | None = None
+        if (
+            preset
+            and preset.get("load_mtp")
+            and moe_report is not None
+            and moe_report.get("n_layer") is not None
+        ):
+            mtp_layer = int(moe_report["n_layer"])
+        health_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+        health_url = f"http://{health_host}:{int(args.port)}/health"
+        if warm_layers_spec:
+            warm_cmd = warm_experts_command(
+                model_path, layer_spec=warm_layers_spec, health_url=health_url
+            )
         else:
-            warm_n = int(warm_setting or 0)
-        if warm_n > 0:
-            warm_script = Path(__file__).resolve().parent / "warm_ranges.py"
-            health_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
-            warm_cmd = [
-                "python3",
-                str(warm_script),
-                str(model_path),
-                "--n-cpu-moe",
-                str(warm_n),
-            ]
-            if preset and preset.get("load_mtp") and moe_report is not None:
-                warm_cmd.extend(["--mtp-layer", str(int(moe_report["n_layer"]))])
-            warm_cmd.extend(["--wait-health", f"http://{health_host}:{int(args.port)}/health"])
+            warm_setting = effective_n_cpu_moe(
+                extra_args=args.extra_arg,
+                env=os.environ,
+                cli_value=n_cpu_moe,
+            )
+            if warm_setting == CPU_MOE_ALL:
+                warm_n = _warm_moe_block_count(model_path, moe_report)
+            else:
+                warm_n = int(warm_setting or 0)
+            warm_cmd = warm_experts_command(
+                model_path, n_cpu_moe=warm_n, mtp_layer=mtp_layer, health_url=health_url
+            )
+        if warm_cmd:
             quoted_warm = " ".join(shlex.quote(part) for part in warm_cmd)
             for idx in range(len(argv_list) - 2):
                 if argv_list[idx] == "sh" and argv_list[idx + 1] == "-c":

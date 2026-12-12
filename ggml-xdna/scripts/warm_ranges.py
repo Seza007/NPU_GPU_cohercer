@@ -33,19 +33,33 @@ HEADROOM_BYTES = 256 * 1024 * 1024
 DEFAULT_HEALTH_TIMEOUT_S = 600.0
 HEALTH_POLL_INTERVAL_S = 0.25
 
-_EXPERT_WEIGHT_RE = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
+# Mirrors the tensors cohercer's ``--cpu-moe-layers`` regex selects, including the
+# Qwen3.5 MoE ``*_chexps`` and ``gate_up`` variants (WP-L4a review: warm the same set).
+_EXPERT_WEIGHT_RE = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down|gate_up)_(?:ch)?exps\.weight$")
 
 
 def compute_expert_ranges(
     gguf_path: str | Path,
-    n_cpu_moe: int,
+    n_cpu_moe: int | None = None,
     mtp_layer: int | None = None,
+    *,
+    layers: frozenset[int] | set[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Compute merged ``[start, end)`` byte ranges for CPU MoE expert tensors."""
-    if n_cpu_moe < 0:
-        raise ValueError(f"n_cpu_moe must be >= 0, got {n_cpu_moe}")
+    """Compute merged ``[start, end)`` byte ranges for CPU MoE expert tensors.
+
+    Exactly one selection is required: ``n_cpu_moe`` (first-N rule, plus the
+    optional ``mtp_layer`` block) or ``layers`` (an explicit block-index set, as
+    emitted for ``cohercer --cpu-moe-layers``). The explicit set wins when both
+    are given so a caller cannot silently widen it.
+    """
+    if layers is None:
+        if n_cpu_moe is None:
+            raise ValueError("compute_expert_ranges needs n_cpu_moe or layers")
+        if n_cpu_moe < 0:
+            raise ValueError(f"n_cpu_moe must be >= 0, got {n_cpu_moe}")
     if mtp_layer is not None and mtp_layer < 0:
         raise ValueError(f"mtp_layer must be >= 0, got {mtp_layer}")
+    selected = frozenset(int(layer) for layer in layers) if layers is not None else None
 
     parsed = cohercer.read_gguf_model_tensors(gguf_path)
     default_path = str(parsed.get("path", gguf_path))
@@ -58,7 +72,10 @@ def compute_expert_ranges(
         if not match:
             continue
         blk_idx = int(match.group(1))
-        if blk_idx >= n_cpu_moe and (mtp_layer is None or blk_idx != mtp_layer):
+        if selected is not None:
+            if blk_idx not in selected:
+                continue
+        elif blk_idx >= n_cpu_moe and (mtp_layer is None or blk_idx != mtp_layer):
             continue
         nbytes = int(tensor["nbytes"])
         if nbytes <= 0:
@@ -254,7 +271,19 @@ def build_parser() -> argparse.ArgumentParser:
         description="Warm CPU MoE expert GGUF byte ranges into page cache within cgroup limits.",
     )
     parser.add_argument("gguf", help="Path to the GGUF model file.")
-    parser.add_argument("--n-cpu-moe", type=int, required=True, help="Number of CPU MoE layers (blk.0..N-1).")
+    parser.add_argument(
+        "--n-cpu-moe",
+        type=int,
+        default=None,
+        help="Number of CPU MoE layers (blk.0..N-1); required unless --layers is given.",
+    )
+    parser.add_argument(
+        "--layers",
+        default=None,
+        metavar="SPEC",
+        help='Explicit CPU expert layer set such as "10-21" or "3,5,10-12" '
+        "(wins over --n-cpu-moe).",
+    )
     parser.add_argument("--mtp-layer", type=int, default=None, help="Optional MTP block index to also warm.")
     parser.add_argument("--dry-run", action="store_true", help="Print merged byte ranges JSON and exit.")
     parser.add_argument(
@@ -268,14 +297,29 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
-    args = build_parser().parse_args(argv)
-    ranges = compute_expert_ranges(args.gguf, args.n_cpu_moe, mtp_layer=args.mtp_layer)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.layers is not None:
+        try:
+            layers = cohercer.parse_cpu_moe_layers(args.layers)
+        except cohercer.CohercerError as exc:
+            parser.error(str(exc))
+        if args.mtp_layer is not None:
+            # The N form adds the MTP block on top; an explicit set never does.
+            parser.error("--layers already selects blocks; drop --mtp-layer")
+        ranges = compute_expert_ranges(args.gguf, layers=layers)
+    elif args.n_cpu_moe is not None:
+        ranges = compute_expert_ranges(args.gguf, args.n_cpu_moe, mtp_layer=args.mtp_layer)
+    else:
+        parser.error("one of --n-cpu-moe or --layers is required")
+        return 2
     if args.dry_run:
         print(
             json.dumps(
                 {
                     "gguf": str(args.gguf),
                     "n_cpu_moe": args.n_cpu_moe,
+                    "layers": sorted(layers) if args.layers is not None else None,
                     "mtp_layer": args.mtp_layer,
                     "total_bytes": sum(r["bytes"] for r in ranges),
                     "ranges": ranges,
