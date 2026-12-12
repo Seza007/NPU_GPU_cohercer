@@ -26,6 +26,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -1581,6 +1582,102 @@ class CohercerMoeCacheCliTests(unittest.TestCase):
             args = parser.parse_args([sub, "--moe-cache-mib", "960", "--moe-cache-cpu-share", "0.5"])
             self.assertEqual((args.moe_cache_mib, args.moe_cache_cpu_share), (960, 0.5), sub)
         self.assertTrue(parser.parse_args(["preflight", "--pair-search"]).pair_search)
+
+
+class CohercerMtpCliTests(unittest.TestCase):
+    """WP-L1a: ``mtp_experts_cpu`` presets and ``--mtp`` serve argv."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.coh = _load_cohercer()
+
+    def _argv(self, **kw) -> list[str]:
+        return self.coh.build_serve_command(
+            "llama-server", "m.gguf", "b.so", Path("/tmp/state"), 99, 1024, **kw
+        )["argv"]
+
+    def test_presets_default_mtp_off(self) -> None:
+        for name, preset in self.coh.PRESETS.items():
+            self.assertFalse(preset.get("mtp_experts_cpu", False), name)
+
+    def test_argv_emits_mtp_flags_at_default_k(self) -> None:
+        argv = self._argv(mtp_experts_cpu=True, mtp_layer=40)
+        self.assertTrue(_has_pair(argv, "--spec-type", "draft-mtp"))
+        self.assertTrue(_has_pair(argv, "--spec-draft-n-max", "1"))
+        self.assertTrue(_has_pair(argv, "-ot", r"blk\.40\.ffn_.*_exps=CPU"))
+        # --nextn is IMATRIX-only and --mtp is download-only upstream.
+        self.assertNotIn("--nextn", argv)
+        self.assertNotIn("--mtp", argv)
+
+    def test_argv_absent_when_mtp_off(self) -> None:
+        argv = self._argv()
+        for flag in ("--spec-type", "--spec-draft-n-max", "-ot", "--nextn"):
+            self.assertNotIn(flag, argv)
+        # A stray K without the feature stays a no-op at the builder level.
+        argv = self._argv(spec_draft_n_max=3)
+        self.assertNotIn("--spec-draft-n-max", argv)
+        self.assertNotIn("--spec-type", argv)
+
+    def test_mtp_layer_index_is_not_hard_coded(self) -> None:
+        argv = self._argv(mtp_experts_cpu=True, mtp_layer=4, spec_draft_n_max=2)
+        self.assertTrue(_has_pair(argv, "--spec-draft-n-max", "2"))
+        self.assertTrue(_has_pair(argv, "-ot", r"blk\.4\.ffn_.*_exps=CPU"))
+
+    def test_user_spec_flags_win(self) -> None:
+        argv = self._argv(
+            mtp_experts_cpu=True,
+            mtp_layer=40,
+            spec_draft_n_max=2,
+            extra_args=["--spec-type", "ngram", "--spec-draft-n-max", "3"],
+        )
+        self.assertEqual(argv.count("--spec-type"), 1)
+        self.assertEqual(argv[argv.index("--spec-type") + 1], "ngram")
+        self.assertEqual(argv.count("--spec-draft-n-max"), 1)
+        self.assertEqual(argv[argv.index("--spec-draft-n-max") + 1], "3")
+        # The CPU placement override is still required for the MTP block.
+        self.assertIn(r"blk\.40\.ffn_.*_exps=CPU", argv)
+
+    def test_missing_layer_is_rejected(self) -> None:
+        with self.assertRaises(self.coh.CohercerError):
+            self._argv(mtp_experts_cpu=True)
+
+    def test_regex_matches_exactly_the_mtp_experts(self) -> None:
+        pattern = re.compile(self.coh.mtp_expert_pattern(40))
+        for name in (
+            "blk.40.ffn_up_exps.weight",
+            "blk.40.ffn_down_exps.weight",
+            "blk.40.ffn_gate_exps.weight",
+            "blk.40.ffn_gate_up_exps.weight",
+            "blk.40.ffn_up_exps.scale",
+        ):
+            self.assertIsNotNone(pattern.search(name), name)
+        for name in (
+            "blk.39.ffn_up_exps.weight",
+            "blk.40.attn_q.weight",
+            "blk.40.ffn_gate_inp.weight",
+            "blk.40.ffn_gate_inp_shexp.weight",
+            "blk.40.ffn_up_shexp.weight",
+            "blk.40.ffn_norm.weight",
+        ):
+            self.assertIsNone(pattern.search(name), name)
+        self.assertEqual(self.coh.mtp_expert_override(40), r"blk\.40\.ffn_.*_exps=CPU")
+
+    def test_resolve_mtp_settings(self) -> None:
+        resolve = self.coh.resolve_mtp_settings
+        self.assertEqual(resolve(None, False, None), (False, 1))
+        self.assertEqual(resolve({}, True, None), (True, 1))
+        self.assertEqual(resolve({"mtp_experts_cpu": True}, False, 3), (True, 3))
+        self.assertEqual(resolve(None, True, 2), (True, 2))
+        for bad in (0, -1):
+            with self.assertRaises(self.coh.CohercerError):
+                resolve(None, True, bad)
+
+    def test_parser_accepts_the_mtp_flags(self) -> None:
+        parser = self.coh.build_parser()
+        for sub in ("serve", "preflight"):
+            args = parser.parse_args([sub, "--mtp", "--spec-draft-n-max", "2"])
+            self.assertTrue(args.mtp, sub)
+            self.assertEqual(args.spec_draft_n_max, 2, sub)
 
 
 if __name__ == "__main__":
