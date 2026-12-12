@@ -18,6 +18,7 @@ import re
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1401,6 +1402,214 @@ class EffectiveResolverTests(_Base):
                 eff(bad, {})
 
 
+class CpuMoeLayersTests(_Base):
+    """WP-L4a: explicit expert-layer sets via ``--cpu-moe-layers`` (``-ot``)."""
+
+    BLOCKS = 22
+    EXPERT_BYTES = 256 * 256 * 256 * 4  # 64 MiB per synthetic expert layer
+
+    def _small_model(self, blocks: int = BLOCKS) -> Path:
+        tensors = [("token_embd.weight", F32, [64, 64])]
+        for layer in range(blocks):
+            tensors.append((f"blk.{layer}.ffn_up_exps.weight", F32, [256, 256, 256]))
+        return _write_gguf(
+            self.tmp / f"small-moe-{blocks}.gguf", _moe_metadata(blocks), tensors
+        )
+
+    def _report(self, blocks: int = BLOCKS, **kw) -> dict:
+        kw.setdefault("ngl", 99)
+        kw.setdefault("mmap", True)
+        kw.setdefault("no_host", True)
+        return self.coh.compute_moe_preflight(
+            self.coh.read_gguf_model_tensors(self._small_model(blocks)),
+            ctx=1024,
+            kv_type="q8_0",
+            gtt_free_bytes=64 * GIB,
+            mem_available_bytes=64 * GIB,
+            **kw,
+        )
+
+    def _serve(self, *extra: str) -> tuple[int, dict, str]:
+        model = self._small_model()
+        with self._fake_host(64 * GIB, 64 * GIB):
+            rc, out, err = self._main(
+                ["serve", "--model", str(model), "--ctx", "1024", "--dry-run", "--json", *extra]
+            )
+        return rc, json.loads(out) if rc == 0 else {}, err
+
+    def test_parser_accepts_ranges_and_dedupes(self) -> None:
+        parse = self.coh.parse_cpu_moe_layers
+        self.assertEqual(parse("10-21"), frozenset(range(10, 22)))
+        self.assertEqual(parse("3,5,10-12"), frozenset({3, 5, 10, 11, 12}))
+        self.assertEqual(parse("5,5,10-10"), frozenset({5, 10}))
+        self.assertEqual(parse(" 3 , 5 "), frozenset({3, 5}))
+        self.assertEqual(parse("0-2", max_layer=2), frozenset({0, 1, 2}))
+
+    def test_parser_rejects_bad_specs(self) -> None:
+        parse = self.coh.parse_cpu_moe_layers
+        for bad in ("", "   ", "a", "10-", "-5", "5-3", "3,,5", "3.5", "1;2"):
+            with self.subTest(spec=bad):
+                with self.assertRaises(self.coh.CohercerError):
+                    parse(bad)
+        with self.assertRaises(self.coh.CohercerError):
+            parse("0-3", max_layer=2)
+
+    def test_huge_range_is_rejected_before_expansion(self) -> None:
+        """WP-L4a review: bounds are validated before any set materialization."""
+        started = time.monotonic()
+        with self.assertRaises(self.coh.CohercerError) as ctx:
+            self.coh.parse_cpu_moe_layers("0-999999999")
+        self.assertIn("more than", str(ctx.exception))
+        with self.assertRaises(self.coh.CohercerError) as ctx:
+            self.coh.parse_cpu_moe_layers("0-999999999999")
+        self.assertIn("more than", str(ctx.exception))
+        # Model-bounded callers get the out-of-range message instead.
+        with self.assertRaises(self.coh.CohercerError) as ctx:
+            self.coh.parse_cpu_moe_layers("0-999999999", max_layer=22)
+        self.assertIn("out of range", str(ctx.exception))
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_serve_rejects_a_huge_layer_range(self) -> None:
+        rc, _, err = self._serve("--cpu-moe-layers", "0-999999999")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("more than", err)
+
+    def test_regex_matches_exactly_the_layer_set(self) -> None:
+        pattern = re.compile(
+            self.coh.cpu_moe_layers_regex(self.coh.parse_cpu_moe_layers("10-21"))
+        )
+        for layer in range(22):
+            for kind in ("up", "down", "gate"):
+                name = f"blk.{layer}.ffn_{kind}_exps.weight"
+                self.assertEqual(bool(pattern.fullmatch(name)), 10 <= layer <= 21, name)
+        self.assertTrue(pattern.fullmatch("blk.15.ffn_gate_up_exps.weight"))
+        for name in (
+            "blk.15.ffn_gate_chexps.weight",
+            "blk.15.ffn_down_chexps.weight",
+            "blk.15.ffn_up_chexps.weight",
+        ):
+            self.assertTrue(pattern.fullmatch(name), name)
+        for name in (
+            "blk.9.ffn_up_exps.weight",
+            "blk.22.ffn_up_exps.weight",
+            "blk.15.ffn_gate_inp.weight",
+            "blk.15.ffn_norm_exps.weight",
+            "blk.15.ffn_norm_chexps.weight",
+            "blk.15.attn_q.weight",
+        ):
+            self.assertFalse(pattern.fullmatch(name), name)
+
+    def test_layer_set_frees_at_least_the_first_n(self) -> None:
+        report = self._report(cpu_moe_layers=frozenset(range(10, 22)))
+        self.assertEqual(report["cpu_moe_layers"], list(range(10, 22)))
+        row = report["layer_set"]
+        self.assertIsNotNone(row)
+        self.assertEqual(row["layers"], list(range(10, 22)))
+        self.assertEqual(row["expert_override_bytes"], 12 * self.EXPERT_BYTES)
+        # 12 explicit iq2_s-style layers free more than the first-N=10 set here.
+        self.assertLessEqual(row["gtt_need_bytes"], report["rows"][10]["gtt_need_bytes"])
+        self.assertEqual(report["fits"], row["fits"])
+        self.assertTrue(report["fits"])
+        text = self.coh.format_moe_preflight(report)
+        self.assertIn("--cpu-moe-layers 10-21", text)
+        self.assertIn("set", text)
+
+    def test_out_of_range_layer_set_is_rejected(self) -> None:
+        with self.assertRaises(self.coh.CohercerError):
+            self._report(blocks=4, cpu_moe_layers=frozenset({0, 4}))
+
+    def test_serve_emits_ot_and_no_n_cpu_moe(self) -> None:
+        rc, plan, err = self._serve("--cpu-moe-layers", "10-21")
+        self.assertEqual(rc, 0, err)
+        argv = plan["argv"]
+        self.assertNotIn("--n-cpu-moe", argv)
+        self.assertEqual(argv.count("-ot"), 1)
+        pattern = re.compile(argv[argv.index("-ot") + 1].rsplit("=", 1)[0])
+        self.assertTrue(pattern.fullmatch("blk.10.ffn_up_exps.weight"))
+        self.assertTrue(pattern.fullmatch("blk.21.ffn_down_exps.weight"))
+        self.assertFalse(pattern.fullmatch("blk.9.ffn_up_exps.weight"))
+        self.assertFalse(pattern.fullmatch("blk.22.ffn_up_exps.weight"))
+        self.assertEqual(plan["moe_preflight"]["layer_set"]["layers"], list(range(10, 22)))
+
+    def test_serve_refuses_extra_ot_passthrough(self) -> None:
+        """WP-L4a review: another -ot wins in llama.cpp and invalidates the estimate."""
+        for extra in (
+            ("--extra-arg=-ot", "--extra-arg=blk.0.ffn_up_exps.weight=Vulkan0"),
+            ("--extra-arg=--override-tensor=blk.0.ffn_up_exps.weight=Vulkan0",),
+            ("--extra-arg=--override_tensor", "--extra-arg=blk.0.attn_q.weight=CPU"),
+        ):
+            with self.subTest(extra=extra):
+                rc, _, err = self._serve("--cpu-moe-layers", "10-21", *extra)
+                self.assertEqual(rc, 1, err)
+                self.assertIn("tensor overrides", err)
+
+    def test_serve_refuses_override_tensor_env(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"LLAMA_ARG_OVERRIDE_TENSOR": "blk.0.ffn_up_exps.weight=Vulkan0"},
+        ):
+            rc, _, err = self._serve("--cpu-moe-layers", "10-21")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("LLAMA_ARG_OVERRIDE_TENSOR", err)
+
+    def test_preflight_refuses_override_tensor_env(self) -> None:
+        model = str(self._small_model(22))
+        with self._fake_host(64 * GIB, 64 * GIB), mock.patch.dict(
+            os.environ, {"LLAMA_ARG_OVERRIDE_TENSOR": "blk.0.ffn_up_exps.weight=CPU"}
+        ):
+            rc, _, err = self._main(
+                ["preflight", "--model", model, "--cpu-moe-layers", "10-21", "--json"]
+            )
+        self.assertEqual(rc, 1, err)
+        self.assertIn("tensor overrides", err)
+
+    def test_serve_rejects_layer_set_with_n_cpu_moe(self) -> None:
+        for extra in (("--n-cpu-moe", "1"), ("--", "--n-cpu-moe", "1")):
+            with self.subTest(extra=extra):
+                rc, _, err = self._serve("--cpu-moe-layers", "10-21", *extra)
+                self.assertEqual(rc, 1, err)
+                self.assertIn("mutually exclusive", err)
+
+    def test_preflight_cli_reports_the_layer_set(self) -> None:
+        model = str(self._small_model(22))
+        with self._fake_host(64 * GIB, 64 * GIB):
+            rc, out, err = self._main(
+                ["preflight", "--model", model, "--cpu-moe-layers", "10-21", "--json"]
+            )
+        self.assertEqual(rc, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["cpu_moe_layers"], list(range(10, 22)))
+        self.assertLessEqual(
+            report["layer_set"]["gtt_need_bytes"], report["rows"][10]["gtt_need_bytes"]
+        )
+
+    @staticmethod
+    def _warm_script(plan: dict) -> str | None:
+        argv = plan["argv"]
+        for idx in range(len(argv) - 2):
+            if argv[idx] == "sh" and argv[idx + 1] == "-c" and "warm_ranges.py" in argv[idx + 2]:
+                return argv[idx + 2]
+        return None
+
+    def test_warm_experts_warms_the_served_layer_set(self) -> None:
+        """WP-L4a review: --warm-experts follows --cpu-moe-layers exactly."""
+        rc, plan, err = self._serve("--cpu-moe-layers", "10-21", "--warm-experts")
+        self.assertEqual(rc, 0, err)
+        script = self._warm_script(plan)
+        self.assertIsNotNone(script)
+        self.assertIn("--layers 10-21", script)
+        self.assertNotIn("--n-cpu-moe", script)
+        self.assertNotIn("--mtp-layer", script)
+
+    def test_warm_experts_without_a_layer_set_is_unchanged(self) -> None:
+        rc, plan, err = self._serve("--n-cpu-moe", "6", "--warm-experts")
+        self.assertEqual(rc, 0, err)
+        script = self._warm_script(plan)
+        self.assertIsNotNone(script)
+        self.assertIn("--n-cpu-moe 6", script)
+        self.assertNotIn("--layers", script)
+
+
 class MtpExpertPreflightTests(_Base):
     """WP-L1a: MTP expert CPU placement and GTT accounting."""
 
@@ -1707,6 +1916,90 @@ class MtpExpertPreflightTests(_Base):
         pattern = self.coh.mtp_expert_pattern(40)
         self.assertIsNotNone(re.search(pattern, "blk.40.ffn_up_chexps.weight"))
         self.assertIsNone(re.search(pattern, "blk.40.ffn_up_shexp.weight"))
+
+    @staticmethod
+    def _warm_script(plan: dict) -> str | None:
+        argv = plan["argv"]
+        for idx in range(len(argv) - 2):
+            if argv[idx] == "sh" and argv[idx + 1] == "-c" and "warm_ranges.py" in argv[idx + 2]:
+                return argv[idx + 2]
+        return None
+
+    def test_cpu_moe_layers_and_mtp_place_both_sets(self) -> None:
+        """WP-L4a + WP-L1a: the layer set and the MTP block coexist, counted once."""
+        model = self._synth_mtp_model()  # 5 blocks, nextn=1 -> MTP is blk.4
+        parsed = self.coh.read_gguf_model_tensors(model)
+        common = dict(
+            ctx=1024,
+            kv_type="q8_0",
+            gtt_free_bytes=64 * GIB,
+            mem_available_bytes=64 * GIB,
+            ngl=99,
+            mmap=True,
+            no_host=True,
+            load_mtp=True,
+        )
+        report = self.coh.compute_moe_preflight(
+            parsed,
+            mtp_experts_cpu=True,
+            cpu_moe_layers=frozenset({1, 2}),
+            **common,
+        )
+        row = report["layer_set"]
+        self.assertEqual(row["layers"], [1, 2])
+        self.assertEqual(row["expert_override_bytes"], 2 * GIB)
+        self.assertEqual(report["mtp_layer"], 4)
+        self.assertGreaterEqual(report["mtp_expert_bytes"], GIB)
+
+        # Placing blk.4 through the layer set instead must produce the same
+        # pools: the union is counted once per tensor, never twice.
+        union = self.coh.compute_moe_preflight(
+            parsed,
+            mtp_experts_cpu=False,
+            cpu_moe_layers=frozenset({1, 2, 4}),
+            **common,
+        )
+        union_row = union["layer_set"]
+        for key in (
+            "gtt_need_bytes", "cpu_bytes", "hot_cpu_file_bytes",
+            "anon_need_bytes", "vulkan0_bytes",
+        ):
+            self.assertEqual(row[key], union_row[key], key)
+
+        with self._fake_host(64 * GIB, 64 * GIB):
+            rc, out, err = self._main(
+                ["preflight", "--model", model, "--no-host", "--json",
+                 "--cpu-moe-layers", "1-2", "--mtp"]
+            )
+            self.assertEqual(rc, 0, err)
+            cli_report = json.loads(out)
+            self.assertEqual(cli_report["layer_set"]["layers"], [1, 2])
+            self.assertEqual(cli_report["cpu_moe_layers"], [1, 2])
+            self.assertEqual(cli_report["mtp_layer"], 4)
+            self.assertTrue(cli_report["mtp_experts_cpu"])
+
+            rc, out, err = self._main(
+                ["serve", "--model", model, "--ctx", "1024", "--dry-run", "--json",
+                 "--extra-arg=--no-host", "--cpu-moe-layers", "1-2", "--mtp",
+                 "--warm-experts"]
+            )
+        self.assertEqual(rc, 0, err)
+        plan = json.loads(out)
+        argv = plan["argv"]
+        self.assertEqual(argv.count("-ot"), 2, argv)
+        values = [argv[i + 1] for i, part in enumerate(argv) if part == "-ot"]
+        set_pattern = re.compile(values[0].rsplit("=", 1)[0])
+        mtp_pattern = re.compile(values[1].rsplit("=", 1)[0])
+        self.assertTrue(set_pattern.fullmatch("blk.1.ffn_up_exps.weight"))
+        self.assertTrue(set_pattern.fullmatch("blk.2.ffn_down_exps.weight"))
+        self.assertFalse(set_pattern.fullmatch("blk.4.ffn_up_exps.weight"))
+        self.assertIsNotNone(mtp_pattern.search("blk.4.ffn_up_exps.weight"))
+        self.assertIsNone(mtp_pattern.search("blk.1.ffn_up_exps.weight"))
+        # warm-up covers both -ot placements, and neither was refused.
+        script = self._warm_script(plan)
+        self.assertIsNotNone(script)
+        self.assertIn("--layers 1-2", script)
+        self.assertIn("--mtp-layer 4", script)
 
 
 if __name__ == "__main__":

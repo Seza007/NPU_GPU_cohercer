@@ -239,6 +239,7 @@ def place_tensors(
     meta: dict[str, Any],
     *,
     n_cpu_moe: int = 0,
+    cpu_moe_layers: frozenset[int] | None = None,
     ngl: int = 0,
     mmap: bool = True,
     no_host: bool = False,
@@ -274,6 +275,14 @@ def place_tensors(
         Convenience alias for ``cpu_file`` for the §7.1 launch floor.
 
     ``skipped_mtp`` is reported separately and never counted in a pool.
+
+    Experts are kept on the CPU-list either by the llama.cpp first-N rule
+    (``layer < n_cpu_moe``) or, when ``cpu_moe_layers`` is given, only for the
+    layers in that explicit set (the ``-ot 'blk\\.(...)\\.ffn_.*_exps\\.weight=CPU'``
+    placement). ``cpu_moe_layers`` takes precedence over ``n_cpu_moe``.
+    With MTP loaded, ``mtp_experts_cpu`` additionally keeps the MTP block's
+    experts (``layer >= n_layer``) host-resident; the two rules union, and a
+    layer matched by both is still counted once.
     """
     if ("metadata" in meta and isinstance(meta.get("metadata"), dict)
             and "general.architecture" not in meta):
@@ -341,14 +350,21 @@ def place_tensors(
         if block is not None:
             layer = int(block.group(1))
             cpu_list = layer < first_gpu
-            if is_expert and layer < n_cpu_moe:
-                cpu_list = True
-            # WP-L1a: --mtp emits ``-ot 'blk.N.ffn_.*_exps=CPU'`` for the MTP
-            # block, so its experts stay host-resident even when N does not
-            # reach that layer.  They land in the same pool as an
-            # ``--n-cpu-moe 41`` placement, so the bytes are counted once.
-            if is_expert and mtp_experts_cpu and layer >= n_layer:
-                cpu_list = True
+            if is_expert:
+                # WP-L4a: an explicit --cpu-moe-layers set replaces the
+                # llama.cpp first-N rule; otherwise the first n_cpu_moe
+                # layers stay host-resident.
+                if cpu_moe_layers is not None:
+                    if layer in cpu_moe_layers:
+                        cpu_list = True
+                elif layer < n_cpu_moe:
+                    cpu_list = True
+                # WP-L1a: --mtp emits ``-ot 'blk.N.ffn_.*_exps=CPU'`` for the
+                # MTP block, so its experts stay host-resident even when N does
+                # not reach that layer.  They land in the same pool as an
+                # ``--n-cpu-moe 41`` placement, so the bytes are counted once.
+                if mtp_experts_cpu and layer >= n_layer:
+                    cpu_list = True
         elif is_input:
             cpu_list = True
         else:
