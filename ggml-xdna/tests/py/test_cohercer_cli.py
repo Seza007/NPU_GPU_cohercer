@@ -1462,6 +1462,11 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
                     "--model", str(model_path),
                     "--dry-run",
                     "--json",
+                    # These fixtures tune guard prefixing and N selection against a
+                    # synthetic 4-byte GGUF; the host prompt-cache/checkpoint budget
+                    # has its own tests (test_prompt_cache_budget). Disable the
+                    # checkpoints so this contract keeps its pre-budget numbers.
+                    "--extra-arg=--ctx-checkpoints=0",
                     *(extra_cli or []),
                 ])
         plan = json.loads(out.getvalue()) if rc == 0 else {}
