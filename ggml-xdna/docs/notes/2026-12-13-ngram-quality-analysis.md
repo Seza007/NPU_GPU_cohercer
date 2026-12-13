@@ -1,10 +1,10 @@
 # ngram-mod quality: what row 24 does and does not show
 
-Source: `docs/results/2026-12-13/24-ngram-DM1-large` (raw, gitignored) plus the private trace generations kept in `/tmp/r24_priv`. Only row ids (`json_2`, `trace_N`: synthetic), positions, token-id comparisons and numbers appear here; no prompt or output text. Arms: A = baseline, A2 = baseline repeat (D-M1 set only), B = `ngram-mod` 24/48/64. Verifier = `compare_logprobs.py argmax-check` on one baseline server (`A_verify`), one `n_predict=1` request per generated token with `cache_prompt: true` (`compare_logprobs.py:735-743`). The trace-A2 check never ran (ADATA unmounted).
+Source: `docs/results/2026-12-13/24-ngram-DM1-large` (raw, gitignored) plus private trace artifacts, deleted after checking. Only row ids (`json_2`, `trace_N`: synthetic), positions, token-id comparisons and numbers appear here; no prompt or output text. Arms: A = baseline, A2 = baseline repeat, B = `ngram-mod` 24/48/64. Verifier = `compare_logprobs.py argmax-check` on fresh baseline verifier instances (`A_verify`; A2 trace completed on resume with `A_verify_resume`), one `n_predict=1` request per generated token with `cache_prompt: true` (`compare_logprobs.py:735-743`). A2 trace verification completed on resume after the ADATA volume was remounted read-only.
 
 ## 1. Where the 6 clear errors sit
 
-Counts: clear (margin > 0.5) non-argmax tokens, B = 6 (D-M1 2, trace 4), A = 1, A2 = 1 (D-M1 only), all out of 7168 tokens per arm (A2: 2048).
+Counts: clear (margin > 0.5) non-argmax tokens, B = 6 (D-M1 2, trace 4), A = 1, A2 = 1 (D-M1 1, trace 0), all out of 7168 tokens per arm.
 
 | # | row | position | margin | first B-vs-A divergence in that row | acceptance of that row (accepted/drafted) |
 |---|---|---:|---:|---:|---|
@@ -31,7 +31,7 @@ What can be said from token ids alone (B generation vs A generation, same prompt
 
 ## 2. Is it significant?
 
-* Clear errors, 6 vs 1, equal exposure. Conditional exact binomial (7 events, H0 p = 0.5): P(B >= 6) = 8/128 = **0.0625 one-sided, 0.125 two-sided**. Not significant at 0.05. Against the A2 repeat on D-M1 only it is 2 vs 1 vs 1: nothing.
+* Clear errors, 6 vs 1, equal exposure. The illustrative token-level exact binomial calculation (7 events, H0 p = 0.5) gives P(B >= 6) = 8/128 = **0.0625 one-sided, 0.125 two-sided**, assuming independent token outcomes. Clear errors cluster by row, and verifier order/cache effects are observed, so this is not a calibrated significance test. Against the A2 repeat on D-M1 only it is 2 vs 1 vs 1: nothing.
 * All non-argmax tokens, 29 vs 11: one-sided exact binomial 0.0032. Rows with any non-argmax token: B 16 vs A 4 (one-sided 0.0059). Tokens are not independent (B's flips cluster after a divergence: all 29 B non-argmax tokens sit in the 17 diverging rows; the 31 identical rows hold 0), so these p-values overstate.
 * The checker is not a stable oracle. 31 rows have B text identical to A text. On exactly those tokens the verifier pass for A reports 8 non-argmax (1 clear) and the pass for B reports 0 (rows `code_1` 3 vs 0, `code_2` 3 vs 0, `trace_0` 2 vs 0). `trace_6` pos 63 is a B-pass non-argmax (margin 0.017) before B's first divergence at 78, where the A pass reports 0 for the same tokens. Same server, same token sequences, different answers: verifier output depends on pass order/cache state (prompt-cache reuse and prompt batch splits are the first suspects; not isolated). So the floor on this metric is not what A-vs-A2 shows (A and A2 agree, probably because both were verified in the same fixed order after B), and the margins of two B clear errors (0.530, 0.539) sit with the baseline's own noisy one (0.552, 0.591). Only #1 (1.040) and #3 (0.890) clearly exceed it.
 * 11 rows never drafted (`draft_n = 0`) and 2 of them still diverge from A (`prose_2` at 249, `math_2` at 153; flags are the only difference, dry-run argv diff is just the `--spec-*` set). So some divergence needs no accepted draft: merely running the speculative-enabled server perturbs plain decode. Draft rows diverge 15/37 vs 2/11 for non-draft rows (Fisher one-sided 0.158: not distinguishable).
@@ -62,3 +62,7 @@ Reasons the result can differ from one-token decoding:
 2. Fix the verifier order effect (A, B, A2 interleaved per row, or restart/clear cache between passes) so the baseline floor is measured the way B is.
 3. Run B with `LLAMA_TRACE=1` to get per-step acceptance and test "clear errors cluster right after a partial-accept replay".
 4. Add a drafting-free arm (ngram-mod enabled with a match length that never hits, or `--spec-ngram-mod-n-min` above `n-max`) to separate "server in spec mode" numerics from accepted-draft effects; 2 of 11 non-drafting rows already diverged.
+
+## 2026-12-13 update: A2 trace verification completed
+
+The resumed `A_verify_resume` pass ran on commit `7f78936` with ngram disabled and an identical baseline `llama_argv` to the first verifier. It teacher-forced all 40 × 128 A2 trace tokens at `--n-probs 20`; the check completed with `margin_filter_complete = true`, zero non-argmax tokens, and zero clear tokens. The A2 combined total is therefore 8 non-argmax and 1 clear out of 7,168, unchanged in the aggregate counts above. The illustrative token-level 6-vs-1 calculation remains `p = 0.0625` one-sided under an independence assumption; row clustering and verifier order/cache effects prevent treating it as calibrated significance. Follow-up 1 is partially complete: A2 trace is done, while uncapped B trace positions for clear errors #5/#6 remain unrecorded. See the [large-run note](2026-12-13-ngram-DM1-large.md) for the completed arm table and resume telemetry.
