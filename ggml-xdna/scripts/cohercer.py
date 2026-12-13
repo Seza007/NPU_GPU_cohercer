@@ -191,10 +191,12 @@ PRESETS: dict[str, dict[str, Any]] = {
         "cache_ram_mib": 512,  # 1024 left qwen4 N=11 0.14 GiB under the launch-guard floor at 19 GiB free (2026-12-12)
         # Run 20 (docs/results, 2026-12-13): `--spec-type ngram-mod` with n-match 24 /
         # n-min 48 / n-max 64 gave 1.21x aggregate decode on a real agent trace
-        # (53% acceptance, worst row 0.79x). On by default here only; --no-ngram-spec
-        # turns it off, --mtp (which wins nothing on this machine, see
-        # docs/notes/2026-12-13-MTP-32k.md) takes its place for that launch.
-        "ngram_spec": True,
+        # (53% acceptance, worst row 0.79x). Default REVERTED to off the same day:
+        # row 24 quality check found 6 clear (margin > 0.5) non-argmax tokens over
+        # 7168 generated vs 1 for the no-speculation baseline, so the compare
+        # contract (candidate <= baseline) failed (docs/notes/2026-12-13-ngram-spec-default.md).
+        # --ngram-spec stays an explicit opt-in (same 24/48/64 flags, same memory charge).
+        "ngram_spec": False,
         # WP-L4a: None keeps --n-cpu-moe first-N placement; a spec like "10-21"
         # selects an explicit expert-layer set and emits -ot instead.
         "cpu_moe_layers": None,
@@ -2783,7 +2785,8 @@ def resolve_ngram_spec(
 ) -> NgramSpecPlan:
     """Resolve ``--ngram-spec`` / ``--no-ngram-spec`` / preset ``ngram_spec``.
 
-    * Default on only where the preset says so (qwen4-35b).
+    * Default on only where the preset says so (no shipped preset: qwen4-35b was
+      reverted to off, row 24); ``--ngram-spec`` is the explicit opt-in.
     * Mutually exclusive with MTP (``--mtp``, preset ``mtp_experts_cpu`` or a
       passthrough ``draft-mtp`` type): asking for both explicitly is an error;
       an explicit MTP request turns the preset default off with a notice.
@@ -5734,7 +5737,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             f"({ngram_plan.source}); charged {_fmt_mib(ngram_host_bytes)} to RAM need "
             f"(ngram-mod table {_fmt_mib(ngram_plan.pool_bytes)} + {serve_parallel} rollback "
             f"checkpoint(s) x {_fmt_mib(spec_each_bytes)}). Run 20: 1.21x aggregate decode on a real "
-            "agent trace, worst rows 0.79x; --no-ngram-spec turns it off."
+            "agent trace, worst rows 0.79x, but the row 24 quality check found 6 vs 1 clear "
+            "non-argmax tokens against the no-speculation baseline (default off; opt-in only)."
         )
     if cache_ram_plan.mib is not None:
         notices.append(
@@ -6911,7 +6915,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument(
         "--ngram-spec", action=argparse.BooleanOptionalAction, default=None,
         help="Model n-gram speculation (ngram-mod table + rollback checkpoint) in the RAM need "
-        "(default: preset ngram_spec; on for qwen4-35b; mutually exclusive with --mtp).",
+        "(default: preset ngram_spec, off for every shipped preset; mutually exclusive with --mtp).",
     )
     p_pre.add_argument("--ngl", type=int, help="GPU offload layers (default: preset, else all).")
     p_pre.add_argument("--no-host", action="store_true", help="Model llama-server --no-host (no Vulkan_Host buffer).")
@@ -7065,7 +7069,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="n-gram speculative decoding: emits llama-server --spec-type ngram-mod "
         "--spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 48 --spec-ngram-mod-n-max 64 "
         "(run 20: 1.21x aggregate decode on a real agent trace). Default: preset ngram_spec "
-        "(on for qwen4-35b only). Mutually exclusive with --mtp; your own --spec-* "
+        "(off everywhere: row 24 quality check found 6 vs 1 clear non-argmax tokens vs baseline, "
+        "so this is opt-in). Mutually exclusive with --mtp; your own --spec-* "
         "passthrough wins and cohercer adds no duplicate flag.",
     )
     p_srv.add_argument(
