@@ -1944,7 +1944,7 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
         self.assertFalse(plan["guard"]["forced"])
         self.assertIn("MemoryHigh=infinity", err)
 
-    # ---- n-gram speculation (run 20: ngram-mod on by default for qwen4-35b) ----
+    # ---- n-gram speculation (run 20; default reverted to off after row 24, opt-in via --ngram-spec) ----
 
     NGRAM_ARGV = [
         "--spec-type", "ngram-mod",
@@ -1964,25 +1964,42 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
     def _spec_tokens(self, argv: list[str]) -> list[str]:
         return [a for a in argv if a.startswith("--spec") ]
 
-    def test_ngram_spec_default_on_for_qwen4_emits_the_run20_flags(self) -> None:
+    def test_ngram_spec_default_is_off_for_qwen4(self) -> None:
+        # Row 24 (2026-12-13): 6 vs 1 clear non-argmax tokens, default reverted.
+        self.assertFalse(self.coh.PRESETS["qwen4-35b"]["ngram_spec"])
         rc, plan, err = self._ngram_dry_run()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._spec_tokens(plan["argv"]), [])
+        self.assertNotIn("ngram-mod", plan["argv"])
+        ng = plan["ngram_spec"]
+        self.assertFalse(ng["enabled"])
+        self.assertEqual(ng["source"], "none")
+        self.assertEqual(ng["emitted_args"], [])
+        self.assertEqual(ng["charged_bytes"], 0)
+        self.assertEqual(plan["moe_preflight"]["spec_total_bytes"], 0)
+        self.assertNotIn("n-gram speculation", " ".join(plan["notices"]))
+
+    def test_ngram_spec_opt_in_for_qwen4_emits_the_run20_flags(self) -> None:
+        rc, plan, err = self._ngram_dry_run("--ngram-spec")
         self.assertEqual(rc, 0, err)
         argv = plan["argv"]
         start = argv.index("--spec-type")
         self.assertEqual(argv[start:start + 8], self.NGRAM_ARGV)
         ng = plan["ngram_spec"]
         self.assertTrue(ng["enabled"])
-        self.assertEqual(ng["source"], "preset")
+        self.assertEqual(ng["source"], "cli")
         self.assertTrue(ng["supported"])
         self.assertEqual((ng["n_match"], ng["n_min"], ng["n_max"]), (24, 48, 64))
         self.assertEqual(ng["emitted_args"], self.NGRAM_ARGV)
         self.assertEqual(ng["pool_bytes"], 16 * MIB)
-        self.assertIn("n-gram speculation", " ".join(plan["notices"]))
+        notices = " ".join(plan["notices"])
+        self.assertIn("n-gram speculation", notices)
+        self.assertIn("row 24", notices)
 
     def test_ngram_spec_charges_pool_and_rollback_checkpoint_in_preflight(self) -> None:
         # Even with --ctx-checkpoints=0 the slot keeps one rollback checkpoint.
-        _, on, err_on = self._ngram_dry_run("--extra-arg=--ctx-checkpoints=0")
-        _, off, err_off = self._ngram_dry_run("--extra-arg=--ctx-checkpoints=0", "--no-ngram-spec")
+        _, on, err_on = self._ngram_dry_run("--extra-arg=--ctx-checkpoints=0", "--ngram-spec")
+        _, off, err_off = self._ngram_dry_run("--extra-arg=--ctx-checkpoints=0")
         self.assertEqual(on["moe_preflight"]["spec_host_bytes"], 16 * MIB, err_on)
         spec_total = on["moe_preflight"]["spec_total_bytes"]
         self.assertGreater(spec_total, 16 * MIB)
@@ -1992,27 +2009,37 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
             on["guard"]["anon_need_bytes"] - off["guard"]["anon_need_bytes"], spec_total
         )
 
-    def test_ngram_spec_is_off_for_every_other_preset(self) -> None:
+    def test_ngram_spec_is_off_for_every_preset_by_default(self) -> None:
         server = self._qwen4_server_tree()
         for name, preset in self.coh.PRESETS.items():
             with self.subTest(preset=name):
                 plan = self.coh.resolve_ngram_spec(
                     preset, None, None, llama_server=server, extra_args=[], env={}
                 )
-                if name == "qwen4-35b":
-                    self.assertTrue(plan.enabled)
-                else:
-                    self.assertFalse(plan.enabled)
-                    self.assertEqual(plan.emit_args, ())
-                    self.assertEqual(plan.pool_bytes, 0)
+                self.assertFalse(plan.enabled)
+                self.assertEqual(plan.emit_args, ())
+                self.assertEqual(plan.pool_bytes, 0)
         # An explicit request still works on a non-qwen4 preset.
         plan = self.coh.resolve_ngram_spec(
             self.coh.PRESETS["27b"], True, None, llama_server=server, extra_args=[], env={}
         )
         self.assertEqual(plan.emit_args, tuple(self.NGRAM_ARGV))
 
+    def test_no_ngram_spec_overrides_a_default_on_preset(self) -> None:
+        # The qwen4 default is off now, but a preset with ngram_spec=True (or
+        # --no-ngram-spec on top of it) must still be switchable off.
+        server = self._qwen4_server_tree()
+        on_preset = dict(self.coh.PRESETS["qwen4-35b"], ngram_spec=True)
+        plan = self.coh.resolve_ngram_spec(on_preset, None, None, llama_server=server, extra_args=[], env={})
+        self.assertTrue(plan.enabled)
+        self.assertEqual(plan.source, "preset")
+        self.assertEqual(plan.emit_args, tuple(self.NGRAM_ARGV))
+        plan = self.coh.resolve_ngram_spec(on_preset, False, None, llama_server=server, extra_args=[], env={})
+        self.assertFalse(plan.enabled)
+        self.assertEqual(plan.source, "off-cli")
+
     def test_no_ngram_spec_removes_the_flags_and_the_charge(self) -> None:
-        rc, plan, err = self._ngram_dry_run("--no-ngram-spec")
+        rc, plan, err = self._ngram_dry_run("--ngram-spec", "--no-ngram-spec")
         self.assertEqual(rc, 0, err)
         self.assertEqual(self._spec_tokens(plan["argv"]), [])
         self.assertNotIn("ngram-mod", plan["argv"])
@@ -2031,7 +2058,7 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
         self.assertIn("mutually exclusive", err)
         # An explicit MTP request only switches the preset default off.
         server = self._qwen4_server_tree()
-        preset = self.coh.PRESETS["qwen4-35b"]
+        preset = dict(self.coh.PRESETS["qwen4-35b"], ngram_spec=True)  # hypothetical default-on preset
         plan = self.coh.resolve_ngram_spec(preset, None, True, llama_server=server, extra_args=[], env={})
         self.assertFalse(plan.enabled)
         self.assertEqual(plan.source, "mtp")
@@ -2075,8 +2102,8 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
     def test_ngram_spec_adds_no_recurrent_gtt_charge(self) -> None:
         # Review P2: llama.cpp enables n_rs_seq only for draft-model types, so
         # ngram-mod's draft depth must not grow the recurrent-state GTT need.
-        _, on, err_on = self._ngram_dry_run()
-        _, off, err_off = self._ngram_dry_run("--no-ngram-spec")
+        _, on, err_on = self._ngram_dry_run("--ngram-spec")
+        _, off, err_off = self._ngram_dry_run()
         self.assertEqual(
             on["guard"]["gtt_need_bytes"], off["guard"]["gtt_need_bytes"], err_on + err_off
         )
@@ -2087,7 +2114,7 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(plan["argv"].count("--spec-type"), 1)
         self.assertNotIn("--spec-ngram-mod-n-match", plan["argv"])
-        self.assertEqual(plan["ngram_spec"]["source"], "user-spec")
+        self.assertEqual(plan["ngram_spec"]["source"], "none")  # default is off now
         self.assertFalse(plan["ngram_spec"]["enabled"])
         self.assertEqual(plan["ngram_spec"]["user_spec_flags"], ["--spec-type"])
         # Same through the environment (upstream LLAMA_ARG_SPEC_TYPE).
@@ -2095,7 +2122,15 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
             rc, plan, err = self._ngram_dry_run()
         self.assertEqual(rc, 0, err)
         self.assertNotIn("--spec-type", plan["argv"])
-        self.assertEqual(plan["ngram_spec"]["source"], "user-spec")
+        self.assertEqual(plan["ngram_spec"]["source"], "none")
+        # A default-on preset still yields to user --spec-* arguments.
+        on_preset = dict(self.coh.PRESETS["qwen4-35b"], ngram_spec=True)
+        up = self.coh.resolve_ngram_spec(
+            on_preset, None, None, llama_server=self._qwen4_server_tree(),
+            extra_args=["--spec-type", "ngram-simple"], env={},
+        )
+        self.assertEqual(up.source, "user-spec")
+        self.assertFalse(up.enabled)
 
         # A user ngram-mod request is theirs: nothing of ours is emitted, but the
         # memory it needs is still charged (and their n-max is the one reported).
@@ -2135,15 +2170,21 @@ class Qwen4AndLaunchGuardCliTests(unittest.TestCase):
 
     def test_ngram_spec_is_skipped_with_a_notice_on_an_unsupported_build(self) -> None:
         server = self._qwen4_server_tree(ngram=False)
+        # qwen4 default is off: an old build changes nothing and prints nothing.
         rc, plan, err = self._ngram_dry_run(server=server)
         self.assertEqual(rc, 0, err)
         self.assertEqual(self._spec_tokens(plan["argv"]), [])
-        ng = plan["ngram_spec"]
-        self.assertFalse(ng["enabled"])
-        self.assertFalse(ng["supported"])
-        self.assertEqual(ng["source"], "unsupported")
-        self.assertTrue(any("n-gram speculation skipped" in n for n in plan["notices"]), plan["notices"])
-        self.assertEqual(ng["charged_bytes"], 0)
+        self.assertEqual(plan["ngram_spec"]["source"], "none")
+        # A default-on preset on an old build is skipped with a notice.
+        self.coh._NGRAM_SPEC_SUPPORT_CACHE.clear()
+        self.addCleanup(self.coh._NGRAM_SPEC_SUPPORT_CACHE.clear)
+        on_preset = dict(self.coh.PRESETS["qwen4-35b"], ngram_spec=True)
+        ng = self.coh.resolve_ngram_spec(on_preset, None, None, llama_server=server, extra_args=[], env={})
+        self.assertFalse(ng.enabled)
+        self.assertFalse(ng.supported)
+        self.assertEqual(ng.source, "unsupported")
+        self.assertIn("n-gram speculation skipped", ng.notice or "")
+        self.assertEqual(ng.emit_args, ())
         # Asking for it explicitly is an error, not a silent skip.
         rc, _, err = self._ngram_dry_run("--ngram-spec", server=server)
         self.assertEqual(rc, 1)
